@@ -1,0 +1,42 @@
+* text=auto
+
+*.md text eol=lf
+*.py text eol=lf
+*.toml text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+
+*.sqlite binary
+*.sqlite3 binary
+*.db binary
+*.wal binary
+*.shm binary
+
+*.jpg binary
+*.jpeg binary
+*.png binary
+*.webp binary
+*.gif binary
+*.bmp binary
+*.tif binary
+*.tiff binary
+*.heic binary
+*.heif binary
+*.avif binary
+*.mp4 binary
+*.mov binary
+*.mkv binary
+
+*.safetensors binary
+*.ckpt binary
+*.pt binary
+*.pth binary
+*.onnx binary
+*.gguf binary
+*.faiss binary
+*.hnsw binary
+*.npy binary
+*.npz binary

@@ -1,0 +1,61 @@
+# Context Index
+
+Future agents should always read:
+
+1. `AGENTS.md`
+2. `PROJECT_STATE.md`
+3. `docs/CONTEXT_INDEX.md`
+
+Then choose only task-specific documents from this index.
+
+## Current Implementation
+
+- `docs/API_CONTRACT_DRAFT.md`: current API surface, write-safety contracts, provider and relocation endpoints.
+- `docs/PHASE_2_IMPLEMENTATION_REPORT.md`: most recent implementation summary, validation, benchmark and safety results.
+- `docs/PROVIDER_ARCHITECTURE.md`: provider-neutral local/cloud model adapter rules.
+- `docs/RELOCATION_ARCHITECTURE.md`: relocation-safe contracts and fixture behavior.
+- `docs/FIFTYONE_PHASE_2.md`: read-only FiftyOne plugin scaffold status.
+
+## Face Search And Review
+
+- `docs/FACE_SEARCH_ARCHITECTURE.md`: exact face-search method and production embedding shape.
+- `docs/FACE_SEARCH_BENCHMARK.md`: bounded production benchmark and ANN recommendation.
+- `docs/FACE_SEARCH_REVIEW_UI.md`: review HTML artifacts, thumbnails, crops, and disabled actions.
+
+## Processing And Decode
+
+- `docs/DECODE_FAILURE_AUDIT.md`: Phase 1 decode-failure audit.
+- `docs/BROKEN_FILE_CLASSIFICATION.md`: Phase 2 broken-file classification findings.
+- `docs/IMAGE_LOADER_NOTES.md`: shared loader abstraction notes.
+- `docs/IMAGE_LOADER_POLICY.md`: central decode policy proposal and OpenCV probe status.
+
+## Profiles, Providers, Agents
+
+- `docs/IG_FOLDER_PROFILE_EXPORT.md`: derived IG folder profile design.
+- `docs/OLLAMA_TOOL_CONTRACTS.md`: read-only Ollama/local-agent tool contracts.
+- `docs/TOMBSTONE_DESIGN.md`: future tombstone/do-not-reingest design.
+
+## Historical Discovery And Planning
+
+These are historical/task-specific references, not mandatory context for every task:
+
+- `docs/DISCOVERY_REPORT.md`
+- `docs/ACTUAL_DATABASE_SCHEMA.md`
+- `docs/FIFTYONE_ENVIRONMENT.md`
+- `docs/BIG_DATASET_INVENTORY.md`
+- `docs/PHASE_1_PLAN.md`
+- `docs/PHASE_1_ENVIRONMENT.md`
+- `docs/PHASE_1_IMPLEMENTATION_REPORT.md`
+- `docs/PHASE_2_PLAN.md`
+- `docs/FiftyOne_Library_Manager_UI_Plan.md`
+- `docs/Image_Library_SQLite_Status_Rationale_and_Roadmap.md`
+
+## Common Task Routing
+
+- Git/release/import work: read `PROJECT_STATE.md`, this file, `.gitignore`, `.gitattributes`, and recent implementation report.
+- API work: read `docs/API_CONTRACT_DRAFT.md` and relevant router/module files.
+- Provider work: read `docs/PROVIDER_ARCHITECTURE.md`.
+- Relocation work: read `docs/RELOCATION_ARCHITECTURE.md`.
+- FiftyOne work: read `docs/FIFTYONE_PHASE_2.md` and `docs/FIFTYONE_ENVIRONMENT.md`.
+- Face search work: read `docs/FACE_SEARCH_ARCHITECTURE.md`, `docs/FACE_SEARCH_BENCHMARK.md`, and `docs/FACE_SEARCH_REVIEW_UI.md`.
+- Decode/loader work: read `docs/DECODE_FAILURE_AUDIT.md`, `docs/BROKEN_FILE_CLASSIFICATION.md`, and `docs/IMAGE_LOADER_POLICY.md`.

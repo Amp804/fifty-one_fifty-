@@ -1,0 +1,67 @@
+# Face Search Architecture
+
+## Current Production Shape
+
+Production `face_embeddings` stores a single primary-face embedding per file:
+
+- primary key: `file_id`
+- model: `buffalo_l`
+- embedding: float32 BLOB
+- dimension: `512`
+- bbox: `bbox_json`, a four-number JSON list
+- quality: `face_count`, `primary_face_score`, `primary_face_area_ratio`, `primary_face_center_score`, `extra_face_count`
+- status/error: `status`, `error`
+
+`identity_centroids` stores mean normalized identity centroids with `centroid_model='mean_unit_norm_v1'` and `source_embedding_model='buffalo_l'`.
+
+No production ANN table/cache was found. SQLite remains authoritative.
+
+## Phase 1 Method
+
+`FaceSearchRepository.find_similar()`:
+
+1. Loads the anchor by `anchor_file_id` or absolute path.
+2. Requires anchor `status='face_found'` and a non-null embedding.
+3. Decodes the float32 BLOB deterministically in Python/NumPy.
+4. Normalizes vectors and computes cosine similarity.
+5. Streams candidates in batches through the read-only SQLite adapter.
+6. Applies requested filters:
+   - exclude same file;
+   - exclude exact duplicate families;
+   - exclude same folder;
+   - exclude confirmed same identity;
+   - unassigned only;
+   - root filters.
+7. Returns evidence without confirming identity.
+
+The current `face_id` is `file_id` because production has one primary face row per file. A future multi-face table should introduce stable face IDs and keep this endpoint backward compatible.
+
+## Review Output
+
+`POST /face-search/similar/review-html` returns a read-only HTML review table with:
+
+- anchor path;
+- candidate root/relative/absolute/display path;
+- similarity score;
+- face bbox and detection quality;
+- identity evidence;
+- duplicate-family evidence;
+- disabled review action buttons.
+
+The HTML is a review artifact only. It does not persist decisions.
+
+## Performance
+
+Exact search is O(N) over matching model/dimension rows. It is deterministic and avoids loading all rows at once, but production-scale search may still be slow.
+
+If exact search is too slow, add a rebuildable ANN cache only after documenting:
+
+- model name and version;
+- embedding dimension;
+- normalization policy;
+- source table;
+- row count;
+- build timestamp;
+- database snapshot or high-water mark.
+
+Do not mix incompatible embeddings. Do not make ANN authoritative.

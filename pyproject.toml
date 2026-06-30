@@ -1,0 +1,18 @@
+[project]
+name = "library-manager"
+version = "0.1.0"
+description = "Read-only local image library management service."
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi",
+  "uvicorn",
+  "numpy",
+  "pillow",
+]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+

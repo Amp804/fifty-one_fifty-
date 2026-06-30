@@ -1,0 +1,6 @@
+name: library_manager_readonly
+label: Library Manager Read-Only
+description: Read-only FiftyOne panel for the local Image Library Manager API.
+version: 0.1.0
+fiftyone:
+  version: ">=1.17.0"

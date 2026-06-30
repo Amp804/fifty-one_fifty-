@@ -1,0 +1,121 @@
+from __future__ import annotations
+
+import os
+import unittest
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from library_manager.api.app import create_app
+from library_manager.config import AppConfig, ProviderConfig
+from library_manager.db.readonly import ReadOnlySQLite
+from library_manager.providers.registry import ProviderRegistry
+from library_manager.providers.routing import routing_preview
+from library_manager.relocation.service import RelocationPreviewRequest, RelocationService
+
+
+FIXTURE = Path(__file__).resolve().parent / "fixtures" / "synthetic_library_fixture.sqlite"
+
+
+class ProviderTests(unittest.TestCase):
+    def test_local_ollama_disabled_by_default_but_configured(self) -> None:
+        registry = ProviderRegistry(AppConfig.defaults())
+        provider = registry.get("local_ollama")
+        self.assertIsNotNone(provider)
+        info = provider.describe()
+        self.assertFalse(info.enabled)
+        self.assertTrue(info.configured)
+        self.assertTrue(info.local)
+        self.assertTrue(info.capabilities.text_generation)
+
+    def test_cloud_provider_missing_api_key_is_disabled(self) -> None:
+        os.environ.pop("LIBRARY_MANAGER_TEST_PROVIDER_KEY", None)
+        config = AppConfig(
+            providers=[
+                ProviderConfig(
+                    provider_id="cloud_test",
+                    provider_type="openai_compatible",
+                    enabled=True,
+                    base_url="https://example.invalid/v1",
+                    api_key_env="LIBRARY_MANAGER_TEST_PROVIDER_KEY",
+                    local=False,
+                )
+            ]
+        )
+        info = ProviderRegistry(config).get("cloud_test").describe()
+        self.assertFalse(info.enabled)
+        self.assertFalse(info.api_key_present)
+
+    def test_routing_preview_redacts_paths_and_bounds_images(self) -> None:
+        preview = routing_preview(
+            {
+                "policy_id": "cloud_preview_only",
+                "provider_id": "cloud_openai_compatible",
+                "text": r"look at G:\photo_data\working_sets\ig\a\b.jpg",
+                "images": [{"file_id": 1, "absolute_path": r"G:\photo_data\a.jpg"} for _ in range(10)],
+            },
+            registry=ProviderRegistry(AppConfig.defaults()),
+        )
+        self.assertIn("<redacted_path>", preview["would_send"]["text"])
+        self.assertLessEqual(len(preview["would_send"]["images"]), 4)
+        self.assertEqual(preview["provisional_result_status"], "preview_only")
+
+    def test_provider_api_routes(self) -> None:
+        client = TestClient(create_app())
+        providers = client.get("/providers")
+        self.assertEqual(providers.status_code, 200)
+        self.assertTrue(providers.json()["ok"])
+        policies = client.get("/routing/policies")
+        self.assertEqual(policies.status_code, 200)
+        preview = client.post("/routing/preview", json={"text": r"G:\secret\file.jpg"})
+        self.assertEqual(preview.status_code, 200)
+        self.assertIn("<redacted_path>", preview.json()["data"]["would_send"]["text"])
+
+
+class RelocationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.service = RelocationService(ReadOnlySQLite(FIXTURE))
+
+    def test_root_locations_and_readiness(self) -> None:
+        locations = self.service.root_locations("ig")
+        self.assertGreaterEqual(len(locations["locations"]), 2)
+        readiness = self.service.relocation_readiness("ig")
+        self.assertFalse(readiness["ready_for_apply"])
+        self.assertTrue(readiness["stable_id_checks"]["file_ids_preserved"])
+
+    def test_relocation_preview_preserves_stable_evidence(self) -> None:
+        preview = self.service.relocation_preview(
+            "ig",
+            RelocationPreviewRequest(
+                new_base_path=r"H:\image_library\ig",
+                destination_files=[r"joialexandri\img_001.jpg"],
+                destination_collisions=[r"joialexandri\img_001_copy.jpg"],
+                max_samples=5,
+            ),
+        )
+        self.assertFalse(preview["apply_enabled"])
+        self.assertTrue(preview["preserves_relative_paths"])
+        self.assertTrue(preview["regenerates_absolute_paths"])
+        self.assertGreaterEqual(preview["collision_count"], 1)
+        self.assertIn(r"H:\image_library\ig", preview["samples"][0]["new_absolute_path"])
+        self.assertGreaterEqual(preview["stable_id_checks"]["face_embeddings_rows_for_root"], 1)
+        self.assertGreaterEqual(preview["stable_id_checks"]["image_tags_rows_for_root"], 1)
+        self.assertGreaterEqual(preview["stable_id_checks"]["asset_family_members_rows_for_root"], 1)
+        self.assertGreaterEqual(preview["stable_id_checks"]["dataset_memberships_rows"], 1)
+        self.assertGreaterEqual(preview["stable_id_checks"]["tombstones_rows"], 1)
+
+    def test_relocation_api_routes(self) -> None:
+        client = TestClient(create_app())
+        response = client.get("/roots/ig/relocation-readiness?profile=fixture")
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["data"]["exists"])
+        preview = client.post(
+            "/roots/ig/relocation/preview?profile=fixture",
+            json={"new_base_path": r"H:\image_library\ig", "max_samples": 2},
+        )
+        self.assertEqual(preview.status_code, 200)
+        self.assertFalse(preview.json()["data"]["apply_enabled"])
+
+
+if __name__ == "__main__":
+    unittest.main()

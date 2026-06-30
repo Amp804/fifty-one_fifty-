@@ -1,0 +1,54 @@
+# Project State
+
+## Current Phase
+
+This repository contains the local Image Library Manager application through Phase 2.
+
+Implemented:
+
+- read-only FastAPI/OpenAPI service over authoritative SQLite;
+- strict production SQLite read-only adapter using URI `mode=ro` and `PRAGMA query_only=ON`;
+- root, file, schema, processing, People evidence, duplicate, dataset, model inventory, provider, routing, relocation, and face-search endpoints;
+- deterministic exact-cosine face search over existing Buffalo-L embeddings;
+- read-only face-search review HTML with optional regenerated thumbnails/crops in reports;
+- decode-failure and broken-file classification tools;
+- bounded face-search benchmark tool;
+- provider-neutral local/cloud adapter contracts;
+- relocation-safe fixture contracts;
+- read-only FiftyOne plugin scaffold under `fiftyone_plugins/library_manager_readonly`;
+- synthetic SQLite fixture required by tests.
+
+Not implemented:
+
+- production migrations or production writes;
+- write-enabled FiftyOne operators;
+- production relocation apply/rollback;
+- source-image move/delete/rename/repair/quarantine;
+- EXIF writeback;
+- caption rewrites;
+- universal model inference;
+- ANN index creation.
+
+## Safety Rules
+
+- SQLite production data remains authoritative and read-only by default.
+- Do not commit production SQLite databases, WAL/SHM files, source images, model weights, generated reports, local configs, API keys, or caches.
+- Generated reports live under `reports/` and are ignored.
+- The synthetic fixture `tests/fixtures/synthetic_library_fixture.sqlite` is intentionally versioned because tests require it.
+- The FiftyOne virtual environment at `G:\Programs\fiftyone\venv` is read-only and outside this repo.
+
+## Test Command
+
+```powershell
+$env:PYTHONPATH = "G:\Programs\library_manager\src"
+python -m unittest discover -s tests
+```
+
+## Local Service
+
+```powershell
+$env:PYTHONPATH = "G:\Programs\library_manager\src"
+python -m library_manager.api.app
+```
+
+Default bind is `127.0.0.1:8000`.

@@ -1,0 +1,309 @@
+# API Contract Draft
+
+This draft now includes the Phase 1 implemented read-only surface. Write contracts remain draft-only and must not be implemented until reviewed.
+
+## Goals
+
+- Provide a local FastAPI/OpenAPI service between SQLite and clients.
+- Keep SQLite authoritative.
+- Give FiftyOne, scripts, local agents, and optional cloud agents the same controlled read/propose/write path.
+- Make write operations dry-run-first, auditable, idempotent where required, and reversible or compensating.
+- Prevent UI or agent clients from directly editing production SQLite.
+
+## Permission Levels
+
+| level | meaning |
+| --- | --- |
+| `read` | Query current state and evidence. |
+| `propose` | Build previews, manifests, and suggested changes without applying them. |
+| `metadata_write` | Apply approved tag/person/label metadata writes through operation contracts. |
+| `dataset_write` | Register datasets, versions, memberships, captions, and training runs. |
+| `filesystem_write` | Move, rename, delete, or alter source files only after explicit confirmation. |
+| `administration` | Migrations, config changes, and privileged maintenance. |
+
+Cloud agents should normally receive `read` plus `propose`.
+
+The local FastAPI service is the control and policy boundary. Model providers may be local or cloud, but they must use provider adapters and controlled tool contracts. Cloud providers never receive unrestricted SQLite, filesystem, shell, Python, or write access.
+
+Absolute paths and drive letters are operational configuration only. A future SSD relocation must preserve stable IDs, relative paths, embeddings, identities, aliases, exclusions, tags, duplicate relationships, model outputs, captions, datasets, reviews, tombstones, and history.
+
+## Common Response Envelope
+
+```json
+{
+  "ok": true,
+  "data": {},
+  "warnings": [],
+  "errors": [],
+  "request_id": "req_...",
+  "schema_version": "phase1.readonly.v1"
+}
+```
+
+## Pagination
+
+List endpoints should use explicit pagination:
+
+```json
+{
+  "limit": 100,
+  "cursor": "opaque-or-null",
+  "items": [],
+  "next_cursor": null,
+  "total_estimate": null
+}
+```
+
+## Path Representation
+
+Every file or location response should prefer logical path data:
+
+```json
+{
+  "root_id": "ig",
+  "root_name": "ig",
+  "relative_path": "joialexandri/image001.jpg",
+  "absolute_path": "G:\\photo_data\\working_sets\\ig\\joialexandri\\image001.jpg",
+  "display_path": "ig:joialexandri/image001.jpg"
+}
+```
+
+`absolute_path` is operational evidence, not identity.
+
+## Write Operation Envelope
+
+All mutating endpoints must accept:
+
+```json
+{
+  "dry_run": true,
+  "operation_id": "client-generated-idempotency-key",
+  "requested_by": "local_user_or_agent",
+  "reason": "why this change is requested",
+  "confirmation_token": null
+}
+```
+
+All mutating endpoints must return:
+
+```json
+{
+  "operation_id": "client-generated-idempotency-key",
+  "dry_run": true,
+  "affected_asset_count": 0,
+  "preview": [],
+  "manifest_path": null,
+  "human_report_path": null,
+  "confirmation_token": "token-required-to-apply",
+  "audit_record_id": null,
+  "undo_plan": null,
+  "status": "preview"
+}
+```
+
+Non-idempotent POST requests must not be retried unless `operation_id` makes the retry safe.
+
+## Read Endpoints
+
+### Health and Environment
+
+- `GET /health`
+- `GET /environment`
+- `GET /schema/summary`
+- `GET /schema/objects/{name}`
+- `GET /schema/columns?pattern=...`
+- `GET /models/inventory`
+
+### Providers And Routing
+
+- `GET /providers`
+- `GET /providers/{provider_id}`
+- `GET /providers/{provider_id}/capabilities`
+- `GET /routing/policies`
+- `POST /routing/preview`
+- `POST /provider-jobs/preview`
+
+Provider and routing preview endpoints are read/proposal-only. Providers are disabled unless configured. API keys are referenced by environment-variable name only and are never returned by the API.
+
+### Roots and Files
+
+- `GET /roots`
+- `GET /roots/{root_id}`
+- `GET /files`
+- `GET /files/{file_id}`
+- `GET /files/{file_id}/faces`
+- `GET /processing/gaps`
+- `GET /processing/decode-failures`
+- `GET /processing/decode-failures/summary`
+
+Phase 1 can map these to current `roots`, `files`, and `v_search_processing_gaps`.
+
+### Relocation
+
+- `GET /roots/{root_id}/locations`
+- `GET /roots/{root_id}/relocation-readiness`
+- `POST /roots/{root_id}/relocation/preview`
+- `POST /roots/{root_id}/relocation/validate-destination`
+
+Relocation endpoints are read/proposal-only in Phase 2. They regenerate absolute paths from a proposed root path and existing relative paths, but do not apply relocation, update production rows, copy files, move files, or create rollback state.
+
+### People, Duplicates, And Datasets
+
+- `GET /people`
+- `GET /people/{person_id}`
+- `GET /people/{person_id}/candidates`
+- `GET /duplicates/exact-families`
+- `GET /duplicates/perceptual-candidates`
+- `GET /datasets`
+
+`/datasets` returns a valid read-only response if no production dataset registry exists and may include current path-role hints.
+
+### Face Search
+
+- `POST /face-search/similar`
+- `POST /face-search/similar/review-html`
+- `GET /faces/{face_id}/neighbors`
+
+Request fields:
+
+```json
+{
+  "anchor_file_id": 101,
+  "anchor_path": null,
+  "face_index": 0,
+  "top_k": 25,
+  "minimum_similarity": 0.0,
+  "exclude_same_file": true,
+  "exclude_exact_duplicates": false,
+  "exclude_same_folder": false,
+  "exclude_confirmed_same_identity": false,
+  "unassigned_only": false,
+  "root_filters": ["ig"]
+}
+```
+
+Responses include candidate file ID, face ID/index, root, relative path, absolute path, display path, similarity, detection confidence, face bbox, quality metrics, identity evidence, duplicate evidence, same-folder flag, embedding model, and processing status.
+
+No similarity threshold confirms identity automatically.
+
+### Assets
+
+The asset model does not exist in production yet. Phase 1 should expose a draft read model that can be fixture-backed:
+
+- `GET /assets`
+- `GET /assets/{asset_id}`
+- `GET /assets/{asset_id}/versions`
+- `GET /assets/{asset_id}/locations`
+- `GET /assets/{asset_id}/events`
+
+Production adapter may initially derive an asset-like view from current `files` and hash evidence, clearly marked as provisional.
+
+### People
+
+- `GET /people`
+- `GET /people/{person_id}`
+- `GET /people/{person_id}/aliases`
+- `GET /people/{person_id}/confirmed`
+- `GET /people/{person_id}/candidates`
+- `GET /people/{person_id}/excluded`
+- `GET /people/{person_id}/history`
+- `GET /faces/{file_id}/candidates`
+
+Phase 1 production reads can wrap `identities`, `identity_aliases`, `identity_centroids`, `file_identity_links`, `face_identity_matches`, and `candidate_identity_evidence`. Returned statuses must distinguish confirmed manual evidence from unreviewed model/folder evidence. Current production evidence is mostly unreviewed.
+
+### Tags
+
+- `GET /tags/search`
+- `GET /tags/canonical`
+- `GET /tags/{tag_id}`
+- `GET /files/{file_id}/tags`
+- `POST /tags/normalize/preview`
+
+`POST /tags/normalize/preview` is allowed in Phase 1 if it reads only and produces a preview. Applying normalization is out of scope until schema and audits exist.
+
+### Duplicates
+
+- `GET /duplicates/exact-families`
+- `GET /duplicates/exact-families/{family_id}`
+- `GET /duplicates/perceptual-candidates`
+- `GET /duplicates/policies`
+
+Phase 1 can use `asset_families`, `asset_family_members`, `asset_hashes`, `perceptual_hashes`, `perceptual_duplicate_candidates`, and `v_search_exact_families`.
+
+### Datasets
+
+Dataset registry tables do not exist yet. Phase 1 should define fixture-backed read contracts:
+
+- `GET /datasets`
+- `GET /datasets/{dataset_id}`
+- `GET /datasets/{dataset_id}/versions`
+- `GET /datasets/{dataset_id}/versions/{version_id}/members`
+- `GET /datasets/{dataset_id}/usage`
+
+Production responses should state that no dataset registry exists, while preserving path-role hints if requested.
+
+## Draft Mutating Endpoints
+
+These endpoints are contracts only until reviewed:
+
+- `POST /people/{person_id}/aliases`
+- `POST /identity-assignments/preview`
+- `POST /identity-assignments/apply`
+- `POST /identity-exclusions/preview`
+- `POST /identity-exclusions/apply`
+- `POST /tags/normalize/preview`
+- `POST /tags/normalize/apply`
+- `POST /datasets/draft`
+- `POST /datasets/{dataset_id}/versions`
+- `POST /processing/queue-missing-embeddings`
+- `POST /tombstones`
+- `POST /files/move-plan`
+- `POST /files/move-apply`
+
+No apply endpoint should be implemented before:
+
+- target schema exists in a synthetic fixture;
+- OpenAPI schema is reviewed;
+- dry run produces a report and manifest;
+- confirmation token flow exists;
+- audit record schema exists;
+- partial failure and undo/compensation semantics are defined.
+
+## Error Model
+
+Recommended error shape:
+
+```json
+{
+  "code": "read_only_production",
+  "message": "Production writes are disabled in this phase.",
+  "details": {},
+  "retryable": false
+}
+```
+
+Important error codes:
+
+- `read_only_production`
+- `confirmation_required`
+- `confirmation_token_invalid`
+- `operation_id_required`
+- `operation_already_applied`
+- `partial_failure`
+- `permission_denied`
+- `schema_not_available`
+- `asset_not_found`
+- `root_not_found`
+- `file_missing_on_disk`
+- `ambiguous_identity`
+
+## Open Decisions Before Implementation
+
+- Authentication and local trust boundary.
+- Whether `root_name` is sufficient as API `root_id` or a new opaque ID is required.
+- Asset ID generation policy.
+- How to expose provisional asset views from current production tables.
+- Whether write previews store temporary artifacts in the app repo, a reports directory, or an operation workspace.
+- Exact audit schema.
+- Dataset registry schema and archive adapter behavior.
+- How FiftyOne cache refreshes after API-confirmed changes.
