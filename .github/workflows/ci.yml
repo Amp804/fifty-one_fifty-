@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - main
+      - codex/github-build-root-config
 
 permissions:
   contents: read
