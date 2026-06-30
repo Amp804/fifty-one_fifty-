@@ -140,7 +140,9 @@ def _walk_files(root: Path) -> Iterable[Path]:
 
 def _allowed_forbidden_extension(path: Path, rel: str) -> bool:
     normalized = rel.replace("\\", "/")
-    if path.name in ALLOWED_SQLITE_NAMES and (normalized.startswith("tests/fixtures/") or normalized.startswith("fixtures/")):
+    if path.name in ALLOWED_SQLITE_NAMES and (
+        normalized.startswith("tests/fixtures/") or normalized.startswith("fixtures/") or normalized.endswith("/fixtures/synthetic_library_fixture.sqlite")
+    ):
         return True
     return False
 
