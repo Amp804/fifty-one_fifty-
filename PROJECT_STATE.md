@@ -10,6 +10,7 @@ Implemented:
 - strict production SQLite read-only adapter using URI `mode=ro` and `PRAGMA query_only=ON`;
 - root, file, schema, processing, People evidence, duplicate, dataset, model inventory, provider, routing, relocation, and face-search endpoints;
 - deterministic exact-cosine face search over existing Buffalo-L embeddings;
+- batched exact face-search filter evidence retrieval without per-candidate duplicate-family lookups;
 - read-only face-search review HTML with optional regenerated thumbnails/crops in reports;
 - decode-failure and broken-file classification tools;
 - bounded face-search benchmark tool;
@@ -43,6 +44,8 @@ Not implemented:
 $env:PYTHONPATH = "G:\Programs\library_manager\src"
 python -m unittest discover -s tests
 ```
+
+Latest local result: 38 tests passed after the 2026-06-30 face-search filter optimization.
 
 ## Local Service
 

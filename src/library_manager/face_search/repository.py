@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import heapq
 import json
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 from library_manager.db.query_limits import MAX_FACE_SEARCH_TOP_K
 from library_manager.db.readonly import ReadOnlySQLite
@@ -12,10 +12,14 @@ from library_manager.face_search.schemas import SimilarFaceRequest
 from library_manager.face_search.similarity import cosine_similarity, decode_float32_vector, normalize
 
 
+SQL_IN_CHUNK_SIZE = 900
+
+
 class FaceSearchRepository:
     def __init__(self, db: ReadOnlySQLite, batch_size: int = 2048):
         self.db = db
         self.batch_size = int(batch_size)
+        self._table_exists_cache: dict[str, bool] = {}
 
     def list_faces_for_file(self, file_id: int) -> list[dict[str, Any]]:
         if not self.db.table_exists("face_embeddings"):
@@ -41,51 +45,73 @@ class FaceSearchRepository:
 
     def find_similar(self, request: SimilarFaceRequest) -> dict[str, Any]:
         anchor = self._load_anchor(request)
+        anchor_file_id = int(anchor["file_id"])
         anchor_vec = normalize(decode_float32_vector(anchor["embedding"], int(anchor["embedding_dim"] or 0)))
-        anchor_family_ids = self._family_ids(int(anchor["file_id"]))
-        anchor_identity_ids = self._confirmed_identity_ids(int(anchor["file_id"]))
+        anchor_family_ids = self._family_ids_for_files([anchor_file_id]).get(anchor_file_id, set()) if request.exclude_exact_duplicates else set()
+        anchor_identity_evidence = self._identity_evidence_for_files([anchor_file_id]).get(anchor_file_id, []) if request.exclude_confirmed_same_identity else []
+        anchor_identity_ids = self._confirmed_identity_ids_from_rows(anchor_identity_evidence)
         top_k = min(int(request.top_k), MAX_FACE_SEARCH_TOP_K)
         heap: list[tuple[float, int, dict[str, Any]]] = []
         scanned = 0
         warnings: list[str] = []
 
-        for row in self._iter_candidates(anchor, request):
-            scanned += 1
-            file_id = int(row["file_id"])
-            if request.exclude_same_file and file_id == int(anchor["file_id"]):
-                continue
-            if request.exclude_same_folder and same_folder(
-                anchor.get("root_name"),
-                anchor.get("parent_folder"),
-                row.get("root_name"),
-                row.get("parent_folder"),
-            ):
-                continue
-            candidate_family_ids = self._family_ids(file_id) if request.exclude_exact_duplicates else set()
-            if request.exclude_exact_duplicates and anchor_family_ids.intersection(candidate_family_ids):
-                continue
-            if request.exclude_confirmed_same_identity:
-                candidate_identity_ids = self._confirmed_identity_ids(file_id)
-                if anchor_identity_ids.intersection(candidate_identity_ids):
-                    continue
-            if request.unassigned_only and self._identity_evidence(file_id):
-                continue
-            try:
-                candidate_vec = normalize(decode_float32_vector(row["embedding"], int(row["embedding_dim"] or 0)))
-            except ValueError as exc:
-                warnings.append(f"Skipped malformed embedding for file_id={file_id}: {exc}")
-                continue
-            similarity = cosine_similarity(anchor_vec, candidate_vec)
-            if similarity < float(request.minimum_similarity):
-                continue
-            payload = self._candidate_payload(row, anchor, similarity)
-            item = (similarity, file_id, payload)
-            if len(heap) < top_k:
-                heapq.heappush(heap, item)
-            elif similarity > heap[0][0]:
-                heapq.heapreplace(heap, item)
+        for batch in self._iter_candidate_batches(anchor, request):
+            batch_file_ids = [int(row["file_id"]) for row in batch]
+            batch_family_ids = self._family_ids_for_files(batch_file_ids) if request.exclude_exact_duplicates else {}
+            batch_identity_evidence = (
+                self._identity_evidence_for_files(batch_file_ids)
+                if request.exclude_confirmed_same_identity or request.unassigned_only
+                else {}
+            )
+            batch_confirmed_identity_ids = (
+                {
+                    file_id: self._confirmed_identity_ids_from_rows(rows)
+                    for file_id, rows in batch_identity_evidence.items()
+                }
+                if request.exclude_confirmed_same_identity
+                else {}
+            )
 
-        candidates = [item[2] for item in sorted(heap, key=lambda pair: (pair[0], -pair[1]), reverse=True)]
+            for row in batch:
+                scanned += 1
+                file_id = int(row["file_id"])
+                if request.exclude_same_file and file_id == anchor_file_id:
+                    continue
+                if request.exclude_same_folder and same_folder(
+                    anchor.get("root_name"),
+                    anchor.get("parent_folder"),
+                    row.get("root_name"),
+                    row.get("parent_folder"),
+                ):
+                    continue
+                if request.exclude_exact_duplicates and anchor_family_ids.intersection(batch_family_ids.get(file_id, set())):
+                    continue
+                if request.exclude_confirmed_same_identity and anchor_identity_ids.intersection(batch_confirmed_identity_ids.get(file_id, set())):
+                    continue
+                if request.unassigned_only and batch_identity_evidence.get(file_id):
+                    continue
+                try:
+                    candidate_vec = normalize(decode_float32_vector(row["embedding"], int(row["embedding_dim"] or 0)))
+                except ValueError as exc:
+                    warnings.append(f"Skipped malformed embedding for file_id={file_id}: {exc}")
+                    continue
+                similarity = cosine_similarity(anchor_vec, candidate_vec)
+                if similarity < float(request.minimum_similarity):
+                    continue
+                item = (similarity, file_id, row)
+                if len(heap) < top_k:
+                    heapq.heappush(heap, item)
+                elif similarity > heap[0][0]:
+                    heapq.heapreplace(heap, item)
+
+        final_items = sorted(heap, key=lambda pair: (pair[0], -pair[1]), reverse=True)
+        final_file_ids = [item[1] for item in final_items]
+        final_identity_evidence = self._identity_evidence_for_files(final_file_ids)
+        final_duplicate_evidence = self._duplicate_evidence_for_files(final_file_ids)
+        candidates = [
+            self._candidate_payload(row, anchor, similarity, final_identity_evidence, final_duplicate_evidence)
+            for similarity, _, row in final_items
+        ]
         anchor_public = self._public_face(anchor)
         anchor_public.pop("embedding", None)
         return {
@@ -153,11 +179,34 @@ class FaceSearchRepository:
         for row in self.db.iter_all(sql, params, batch_size=self.batch_size):
             yield row
 
-    def _candidate_payload(self, row: dict[str, Any], anchor: dict[str, Any], similarity: float) -> dict[str, Any]:
+    def _iter_candidate_batches(self, anchor: dict[str, Any], request: SimilarFaceRequest) -> Iterable[list[dict[str, Any]]]:
+        batch: list[dict[str, Any]] = []
+        for row in self._iter_candidates(anchor, request):
+            batch.append(row)
+            if len(batch) >= self.batch_size:
+                yield batch
+                batch = []
+        if batch:
+            yield batch
+
+    def _candidate_payload(
+        self,
+        row: dict[str, Any],
+        anchor: dict[str, Any],
+        similarity: float,
+        identity_evidence_by_file: dict[int, list[dict[str, Any]]] | None = None,
+        duplicate_evidence_by_file: dict[int, list[dict[str, Any]]] | None = None,
+    ) -> dict[str, Any]:
         file_id = int(row["file_id"])
         bbox = parse_bbox(row.get("bbox_json"))
-        identity = self._identity_evidence(file_id)
-        duplicate = self._duplicate_evidence(file_id)
+        if identity_evidence_by_file is None:
+            identity = self._identity_evidence(file_id)
+        else:
+            identity = identity_evidence_by_file.get(file_id, [])
+        if duplicate_evidence_by_file is None:
+            duplicate = self._duplicate_evidence(file_id)
+        else:
+            duplicate = duplicate_evidence_by_file.get(file_id, [])
         return {
             "file_id": file_id,
             "face_id": file_id,
@@ -193,47 +242,98 @@ class FaceSearchRepository:
         return out
 
     def _family_ids(self, file_id: int) -> set[int]:
-        if not self.db.table_exists("asset_family_members"):
-            return set()
-        rows = self.db.fetch_all(
-            "SELECT asset_family_id FROM asset_family_members WHERE file_id = ?",
-            (file_id,),
-        )
-        return {int(row["asset_family_id"]) for row in rows}
+        return self._family_ids_for_files([file_id]).get(int(file_id), set())
+
+    def _family_ids_for_files(self, file_ids: Sequence[int]) -> dict[int, set[int]]:
+        ids = self._normalized_file_ids(file_ids)
+        if not ids or not self._table_exists("asset_family_members"):
+            return {}
+        out: dict[int, set[int]] = {}
+        for chunk in _chunks(ids, SQL_IN_CHUNK_SIZE):
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self.db.fetch_all(
+                f"""
+                SELECT file_id, asset_family_id
+                FROM asset_family_members
+                WHERE file_id IN ({placeholders})
+                ORDER BY file_id, asset_family_id
+                """,
+                chunk,
+            )
+            for row in rows:
+                file_id = int(row["file_id"])
+                out.setdefault(file_id, set()).add(int(row["asset_family_id"]))
+        return out
 
     def _duplicate_evidence(self, file_id: int) -> list[dict[str, Any]]:
-        if not self.db.table_exists("asset_family_members") or not self.db.table_exists("asset_families"):
-            return []
-        return self.db.fetch_all(
-            """
-            SELECT af.asset_family_id, af.family_type, af.family_key, af.member_count,
-                   afm.member_role
-            FROM asset_family_members afm
-            JOIN asset_families af ON af.asset_family_id = afm.asset_family_id
-            WHERE afm.file_id = ?
-            ORDER BY af.family_type, af.asset_family_id
-            """,
-            (file_id,),
-        )
+        return self._duplicate_evidence_for_files([file_id]).get(int(file_id), [])
+
+    def _duplicate_evidence_for_files(self, file_ids: Sequence[int]) -> dict[int, list[dict[str, Any]]]:
+        ids = self._normalized_file_ids(file_ids)
+        if not ids or not self._table_exists("asset_family_members") or not self._table_exists("asset_families"):
+            return {}
+        out: dict[int, list[dict[str, Any]]] = {}
+        for chunk in _chunks(ids, SQL_IN_CHUNK_SIZE):
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self.db.fetch_all(
+                f"""
+                SELECT afm.file_id, af.asset_family_id, af.family_type, af.family_key,
+                       af.member_count, afm.member_role
+                FROM asset_family_members afm
+                JOIN asset_families af ON af.asset_family_id = afm.asset_family_id
+                WHERE afm.file_id IN ({placeholders})
+                ORDER BY afm.file_id, af.family_type, af.asset_family_id
+                """,
+                chunk,
+            )
+            for row in rows:
+                file_id = int(row.pop("file_id"))
+                out.setdefault(file_id, []).append(row)
+        return out
 
     def _identity_evidence(self, file_id: int) -> list[dict[str, Any]]:
-        if not self.db.table_exists("file_identity_links"):
-            return []
-        return self.db.fetch_all(
-            """
-            SELECT fil.identity_id, fil.link_type, fil.source, fil.confidence,
-                   fil.face_similarity, fil.notes, i.canonical_label,
-                   'provisional unless link_type/source indicates manual confirmation' AS evidence_note
-            FROM file_identity_links fil
-            LEFT JOIN identities i ON i.identity_id = fil.identity_id
-            WHERE fil.file_id = ?
-            ORDER BY fil.confidence DESC
-            """,
-            (file_id,),
-        )
+        return self._identity_evidence_for_files([file_id]).get(int(file_id), [])
+
+    def _identity_evidence_for_files(self, file_ids: Sequence[int]) -> dict[int, list[dict[str, Any]]]:
+        ids = self._normalized_file_ids(file_ids)
+        if not ids or not self._table_exists("file_identity_links"):
+            return {}
+        has_identities = self._table_exists("identities")
+        out: dict[int, list[dict[str, Any]]] = {}
+        for chunk in _chunks(ids, SQL_IN_CHUNK_SIZE):
+            placeholders = ",".join("?" for _ in chunk)
+            if has_identities:
+                sql = f"""
+                    SELECT fil.file_id, fil.identity_id, fil.link_type, fil.source,
+                           fil.confidence, fil.face_similarity, fil.notes,
+                           i.canonical_label,
+                           'provisional unless link_type/source indicates manual confirmation' AS evidence_note
+                    FROM file_identity_links fil
+                    LEFT JOIN identities i ON i.identity_id = fil.identity_id
+                    WHERE fil.file_id IN ({placeholders})
+                    ORDER BY fil.file_id, fil.confidence DESC
+                """
+            else:
+                sql = f"""
+                    SELECT fil.file_id, fil.identity_id, fil.link_type, fil.source,
+                           fil.confidence, fil.face_similarity, fil.notes,
+                           NULL AS canonical_label,
+                           'provisional unless link_type/source indicates manual confirmation' AS evidence_note
+                    FROM file_identity_links fil
+                    WHERE fil.file_id IN ({placeholders})
+                    ORDER BY fil.file_id, fil.confidence DESC
+                """
+            rows = self.db.fetch_all(sql, chunk)
+            for row in rows:
+                file_id = int(row.pop("file_id"))
+                out.setdefault(file_id, []).append(row)
+        return out
 
     def _confirmed_identity_ids(self, file_id: int) -> set[int]:
         rows = self._identity_evidence(file_id)
+        return self._confirmed_identity_ids_from_rows(rows)
+
+    def _confirmed_identity_ids_from_rows(self, rows: Sequence[dict[str, Any]]) -> set[int]:
         confirmed = set()
         for row in rows:
             source = str(row.get("source") or "").lower()
@@ -241,6 +341,14 @@ class FaceSearchRepository:
             if "manual" in source or "confirmed" in link_type:
                 confirmed.add(int(row["identity_id"]))
         return confirmed
+
+    def _table_exists(self, name: str) -> bool:
+        if name not in self._table_exists_cache:
+            self._table_exists_cache[name] = self.db.table_exists(name)
+        return self._table_exists_cache[name]
+
+    def _normalized_file_ids(self, file_ids: Sequence[int]) -> list[int]:
+        return sorted({int(file_id) for file_id in file_ids})
 
 
 def parse_bbox(value: Any) -> list[float] | None:
@@ -253,3 +361,9 @@ def parse_bbox(value: Any) -> list[float] | None:
     if not isinstance(payload, list) or len(payload) != 4:
         return None
     return [float(item) for item in payload]
+
+
+def _chunks(values: Sequence[int], size: int) -> Iterable[list[int]]:
+    chunk_size = max(1, int(size))
+    for index in range(0, len(values), chunk_size):
+        yield list(values[index : index + chunk_size])

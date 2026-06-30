@@ -5,13 +5,16 @@ import json
 from pathlib import Path
 import time
 import tracemalloc
-from typing import Any
+from typing import Any, Iterable, Sequence
 
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.face_search.filters import same_folder
 from library_manager.face_search.repository import parse_bbox
 from library_manager.face_search.schemas import SimilarFaceRequest
 from library_manager.face_search.similarity import cosine_similarity, decode_float32_vector, normalize
+
+
+SQL_IN_CHUNK_SIZE = 900
 
 
 @dataclass(frozen=True)
@@ -65,61 +68,76 @@ def run_benchmark_case(db: ReadOnlySQLite, case: FaceSearchBenchmarkCase) -> dic
     decode_ms = 0.0
     similarity_ms = 0.0
     filter_ms = 0.0
+    filter_evidence_db_ms = 0.0
     db_iter_ms = 0.0
     scanned = 0
     malformed = 0
     kept: list[tuple[float, int, dict[str, Any]]] = []
+    query_log_start = len(db.query_log)
 
     t = time.perf_counter()
     anchor_vec = normalize(decode_float32_vector(anchor["embedding"], int(anchor["embedding_dim"])))
     decode_ms += (time.perf_counter() - t) * 1000.0
-    anchor_families = _family_ids(db, int(anchor["file_id"])) if case.exclude_exact_duplicates else set()
+    has_family_members = db.table_exists("asset_family_members") if case.exclude_exact_duplicates else False
+    has_identity_links = db.table_exists("file_identity_links") if case.unassigned_only else False
+    t = time.perf_counter()
+    anchor_families = (
+        _family_ids_for_files(db, [int(anchor["file_id"])], has_family_members).get(int(anchor["file_id"]), set())
+        if case.exclude_exact_duplicates
+        else set()
+    )
+    filter_evidence_db_ms += (time.perf_counter() - t) * 1000.0
 
     sql, params = _candidate_sql(anchor, case)
-    db_started = time.perf_counter()
     rows = db.iter_all(sql, params, batch_size=case.batch_size)
-    for row in rows:
-        db_iter_ms += (time.perf_counter() - db_started) * 1000.0
-        scanned += 1
-        file_id = int(row["file_id"])
+    for batch in _row_batches(rows, case.batch_size):
+        db_iter_ms += batch.db_iter_ms
+        batch_file_ids = [int(row["file_id"]) for row in batch.rows]
         t = time.perf_counter()
-        if file_id == int(anchor["file_id"]):
-            filter_ms += (time.perf_counter() - t) * 1000.0
-            db_started = time.perf_counter()
-            continue
-        if case.exclude_same_folder and same_folder(anchor.get("root_name"), anchor.get("parent_folder"), row.get("root_name"), row.get("parent_folder")):
-            filter_ms += (time.perf_counter() - t) * 1000.0
-            db_started = time.perf_counter()
-            continue
-        if case.exclude_exact_duplicates and anchor_families.intersection(_family_ids(db, file_id)):
-            filter_ms += (time.perf_counter() - t) * 1000.0
-            db_started = time.perf_counter()
-            continue
-        if case.unassigned_only and _has_identity_evidence(db, file_id):
-            filter_ms += (time.perf_counter() - t) * 1000.0
-            db_started = time.perf_counter()
-            continue
-        filter_ms += (time.perf_counter() - t) * 1000.0
-        try:
+        family_ids_by_file = _family_ids_for_files(db, batch_file_ids, has_family_members) if case.exclude_exact_duplicates else {}
+        identity_present_by_file = _identity_present_for_files(db, batch_file_ids, has_identity_links) if case.unassigned_only else set()
+        filter_evidence_db_ms += (time.perf_counter() - t) * 1000.0
+        for row in batch.rows:
+            scanned += 1
+            file_id = int(row["file_id"])
             t = time.perf_counter()
-            candidate_vec = normalize(decode_float32_vector(row["embedding"], int(row["embedding_dim"])))
-            decode_ms += (time.perf_counter() - t) * 1000.0
-        except ValueError:
-            malformed += 1
-            db_started = time.perf_counter()
-            continue
-        t = time.perf_counter()
-        score = cosine_similarity(anchor_vec, candidate_vec)
-        similarity_ms += (time.perf_counter() - t) * 1000.0
-        if score >= case.minimum_similarity:
-            kept.append((score, file_id, _candidate_preview(row, score)))
-            kept.sort(key=lambda item: (item[0], -item[1]), reverse=True)
-            del kept[case.top_k :]
-        db_started = time.perf_counter()
+            if file_id == int(anchor["file_id"]):
+                filter_ms += (time.perf_counter() - t) * 1000.0
+                continue
+            if case.exclude_same_folder and same_folder(anchor.get("root_name"), anchor.get("parent_folder"), row.get("root_name"), row.get("parent_folder")):
+                filter_ms += (time.perf_counter() - t) * 1000.0
+                continue
+            if case.exclude_exact_duplicates and anchor_families.intersection(family_ids_by_file.get(file_id, set())):
+                filter_ms += (time.perf_counter() - t) * 1000.0
+                continue
+            if case.unassigned_only and file_id in identity_present_by_file:
+                filter_ms += (time.perf_counter() - t) * 1000.0
+                continue
+            filter_ms += (time.perf_counter() - t) * 1000.0
+            try:
+                t = time.perf_counter()
+                candidate_vec = normalize(decode_float32_vector(row["embedding"], int(row["embedding_dim"])))
+                decode_ms += (time.perf_counter() - t) * 1000.0
+            except ValueError:
+                malformed += 1
+                continue
+            t = time.perf_counter()
+            score = cosine_similarity(anchor_vec, candidate_vec)
+            similarity_ms += (time.perf_counter() - t) * 1000.0
+            if score >= case.minimum_similarity:
+                kept.append((score, file_id, _candidate_preview(row, score)))
+                kept.sort(key=lambda item: (item[0], -item[1]), reverse=True)
+                del kept[case.top_k :]
 
     current, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
     elapsed_ms = (time.perf_counter() - started) * 1000.0
+    case_queries = db.query_log[query_log_start:]
+    filter_evidence_query_count = sum(
+        1
+        for entry in case_queries
+        if "asset_family_members" in entry.sql.lower() or "file_identity_links" in entry.sql.lower()
+    )
     return {
         "case": asdict(case),
         "anchor": _anchor_preview(anchor),
@@ -130,6 +148,10 @@ def run_benchmark_case(db: ReadOnlySQLite, case: FaceSearchBenchmarkCase) -> dic
         "vector_decode_ms": decode_ms,
         "similarity_ms": similarity_ms,
         "filter_ms": filter_ms,
+        "filter_decision_ms": filter_ms,
+        "filter_evidence_db_ms": filter_evidence_db_ms,
+        "filter_evidence_query_count": filter_evidence_query_count,
+        "total_query_count": len(case_queries),
         "candidate_rows_scanned": scanned,
         "max_candidates": case.max_candidates,
         "result_count": len(kept),
@@ -198,17 +220,77 @@ def _candidate_sql(anchor: dict[str, Any], case: FaceSearchBenchmarkCase) -> tup
     )
 
 
-def _family_ids(db: ReadOnlySQLite, file_id: int) -> set[int]:
-    if not db.table_exists("asset_family_members"):
+@dataclass(frozen=True)
+class _TimedRows:
+    rows: list[dict[str, Any]]
+    db_iter_ms: float
+
+
+def _row_batches(rows: Iterable[dict[str, Any]], batch_size: int) -> Iterable[_TimedRows]:
+    iterator = iter(rows)
+    while True:
+        batch: list[dict[str, Any]] = []
+        started = time.perf_counter()
+        try:
+            for _ in range(max(1, int(batch_size))):
+                batch.append(next(iterator))
+        except StopIteration:
+            pass
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        if not batch:
+            break
+        yield _TimedRows(rows=batch, db_iter_ms=elapsed_ms)
+
+
+def _family_ids_for_files(db: ReadOnlySQLite, file_ids: Sequence[int], table_exists: bool) -> dict[int, set[int]]:
+    ids = _normalized_file_ids(file_ids)
+    if not ids or not table_exists:
+        return {}
+    out: dict[int, set[int]] = {}
+    for chunk in _chunks(ids, SQL_IN_CHUNK_SIZE):
+        placeholders = ",".join("?" for _ in chunk)
+        rows = db.fetch_all(
+            f"""
+            SELECT file_id, asset_family_id
+            FROM asset_family_members
+            WHERE file_id IN ({placeholders})
+            ORDER BY file_id, asset_family_id
+            """,
+            chunk,
+        )
+        for row in rows:
+            out.setdefault(int(row["file_id"]), set()).add(int(row["asset_family_id"]))
+    return out
+
+
+def _identity_present_for_files(db: ReadOnlySQLite, file_ids: Sequence[int], table_exists: bool) -> set[int]:
+    ids = _normalized_file_ids(file_ids)
+    if not ids or not table_exists:
         return set()
-    rows = db.fetch_all("SELECT asset_family_id FROM asset_family_members WHERE file_id=?", (file_id,))
-    return {int(row["asset_family_id"]) for row in rows}
+    out: set[int] = set()
+    for chunk in _chunks(ids, SQL_IN_CHUNK_SIZE):
+        placeholders = ",".join("?" for _ in chunk)
+        rows = db.fetch_all(
+            f"""
+            SELECT DISTINCT file_id
+            FROM file_identity_links
+            WHERE file_id IN ({placeholders})
+            ORDER BY file_id
+            """,
+            chunk,
+        )
+        out.update(int(row["file_id"]) for row in rows)
+    return out
 
 
-def _has_identity_evidence(db: ReadOnlySQLite, file_id: int) -> bool:
-    if not db.table_exists("file_identity_links"):
-        return False
-    return db.fetch_one("SELECT 1 AS present FROM file_identity_links WHERE file_id=?", (file_id,)) is not None
+def _normalized_file_ids(file_ids: Sequence[int]) -> list[int]:
+    return sorted({int(file_id) for file_id in file_ids})
+
+
+def _chunks(values: Sequence[int], size: int) -> Iterable[list[int]]:
+    chunk_size = max(1, int(size))
+    for index in range(0, len(values), chunk_size):
+        yield list(values[index : index + chunk_size])
 
 
 def _anchor_preview(row: dict[str, Any]) -> dict[str, Any]:
@@ -240,14 +322,16 @@ def _markdown_report(results: list[dict[str, Any]]) -> str:
         "",
         f"Recommendation: {benchmark_recommendation(results)}",
         "",
-        "| case | anchor | scanned | elapsed ms | decode ms | similarity ms | peak bytes | results |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| case | anchor | scanned | elapsed ms | db read ms | filter evidence ms | filter decision ms | decode ms | similarity ms | evidence queries | peak bytes | results |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for result in results:
         case = result["case"]
         lines.append(
             f"| {case['label']} | {result['anchor']['file_id']} | {result['candidate_rows_scanned']} | "
-            f"{result['total_elapsed_ms']:.2f} | {result['vector_decode_ms']:.2f} | "
-            f"{result['similarity_ms']:.2f} | {result['peak_memory_bytes']} | {result['result_count']} |"
+            f"{result['total_elapsed_ms']:.2f} | {result['db_read_iteration_ms']:.2f} | "
+            f"{result['filter_evidence_db_ms']:.2f} | {result['filter_decision_ms']:.2f} | "
+            f"{result['vector_decode_ms']:.2f} | {result['similarity_ms']:.2f} | "
+            f"{result['filter_evidence_query_count']} | {result['peak_memory_bytes']} | {result['result_count']} |"
         )
     return "\n".join(lines) + "\n"

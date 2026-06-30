@@ -864,6 +864,7 @@ def insert_data(conn: sqlite3.Connection) -> None:
         (111, r"G:\photo_data\working_sets\ig\bad\phone_photo.heic", "ig", "identity_registry", 10, "IG", r"bad\phone_photo.heic", "bad", "bad", "phone_photo.heic", "phone_photo", ".heic", 8, 1, None, None, None, None, now, now, now, 0, 1, 0, 0, 0, "HEIC decoder not available", "read_error", 0, None, None, None, 0, now),
         (112, r"G:\photo_data\working_sets\ig\othermodel\malformed_embedding.jpg", "ig", "identity_registry", 10, "IG", r"othermodel\malformed_embedding.jpg", "othermodel", "othermodel", "malformed_embedding.jpg", "malformed_embedding", ".jpg", 98000, 1, 900, 900, 810000, 1710000005000, now, now, now, 0, 0, 0, 0, 0, None, "face_found", 1, 0.8, 0.1, 0.8, 0, now),
         (113, r"G:\photo_data\working_sets\ig\othermodel\other_model.jpg", "ig", "identity_registry", 10, "IG", r"othermodel\other_model.jpg", "othermodel", "othermodel", "other_model.jpg", "other_model", ".jpg", 98000, 1, 900, 900, 810000, 1710000006000, now, now, now, 0, 0, 0, 0, 0, None, "face_found", 1, 0.8, 0.1, 0.8, 0, now),
+        (114, r"G:\photo_data\working_sets\new_set\2 erome 2\promoted\img_001_duplicate.jpg", "erome2", "active_candidate_mine", 30, "EroMe 2", r"promoted\img_001_duplicate.jpg", "promoted", "promoted", "img_001_duplicate.jpg", "img_001_duplicate", ".jpg", 122000, 1, 1200, 900, 1080000, None, now, now, now, 0, 0, 0, 0, 0, None, "face_found", 1, 0.96, 0.2, 0.91, 0, now),
     ]
     conn.executemany("INSERT INTO files VALUES (" + ",".join("?" for _ in range(34)) + ")", file_rows)
 
@@ -880,6 +881,7 @@ def insert_data(conn: sqlite3.Connection) -> None:
         (111, "buffalo_l", None, 4, None, 0, None, None, None, 0, now, "read_error", "HEIC decoder not available"),
         (112, "buffalo_l", f32_blob([1.0, 0.0]), 4, "[12,20,212,320]", 1, 0.8, 0.1, 0.8, 0, now, "face_found", None),
         (113, "buffalo_l_alt", f32_blob([1.0, 0.0, 0.0, 0.0]), 4, "[12,20,212,320]", 1, 0.8, 0.1, 0.8, 0, now, "face_found", None),
+        (114, "buffalo_l", f32_blob([0.97, 0.03, 0.0, 0.0]), 4, "[14,22,214,322]", 1, 0.96, 0.2, 0.91, 0, now, "face_found", None),
     ]
     conn.executemany("INSERT INTO face_embeddings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", face_rows)
     conn.executemany(
@@ -913,11 +915,11 @@ def insert_data(conn: sqlite3.Connection) -> None:
     )
     conn.execute(
         "INSERT INTO asset_families VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (1, "exact_copy", "sha256:sha-a", 101, 2, 240000, now, now),
+        (1, "exact_copy", "sha256:sha-a", 101, 3, 362000, now, now),
     )
     conn.executemany(
         "INSERT INTO asset_family_members VALUES (?, ?, ?, ?, ?)",
-        [(1, 1, 101, "representative", now), (2, 1, 102, "duplicate", now)],
+        [(1, 1, 101, "representative", now), (2, 1, 102, "duplicate", now), (3, 1, 114, "duplicate_cross_root", now)],
     )
     conn.execute(
         "INSERT INTO perceptual_duplicate_candidates VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
