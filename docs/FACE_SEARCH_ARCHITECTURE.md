@@ -25,14 +25,16 @@ No production ANN table/cache was found. SQLite remains authoritative.
 3. Decodes the float32 BLOB deterministically in Python/NumPy.
 4. Normalizes vectors and computes cosine similarity.
 5. Streams candidates in batches through the read-only SQLite adapter.
-6. Applies requested filters:
+6. Prefetches duplicate-family and identity evidence for each candidate batch when those filters need it.
+7. Applies requested filters:
    - exclude same file;
    - exclude exact duplicate families;
    - exclude same folder;
    - exclude confirmed same identity;
    - unassigned only;
    - root filters.
-7. Returns evidence without confirming identity.
+8. Hydrates identity and duplicate evidence for the final top-K response candidates only.
+9. Returns evidence without confirming identity.
 
 The current `face_id` is `file_id` because production has one primary face row per file. A future multi-face table should introduce stable face IDs and keep this endpoint backward compatible.
 
@@ -53,6 +55,8 @@ The HTML is a review artifact only. It does not persist decisions.
 ## Performance
 
 Exact search is O(N) over matching model/dimension rows. It is deterministic and avoids loading all rows at once, but production-scale search may still be slow.
+
+The 2026-06-30 filter optimization removed the old N+1 duplicate-family lookup path. Same-folder plus exact-duplicate filtering over 5,000 IG candidates now completes in about 388-417 ms on the current workstation benchmark, down from about 16.5-16.7 s. The search still performs exact cosine over the candidate window and does not build or consult ANN indexes.
 
 If exact search is too slow, add a rebuildable ANN cache only after documenting:
 
