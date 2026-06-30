@@ -14,6 +14,11 @@ dependencies = [
   "pillow",
 ]
 
+[project.optional-dependencies]
+test = [
+  "httpx2",
+]
+
 [project.scripts]
 fifty-one-fifty-service = "library_manager.tools.service:main"
 fifty-one-fifty-root-config = "library_manager.tools.root_config_utility:main"
