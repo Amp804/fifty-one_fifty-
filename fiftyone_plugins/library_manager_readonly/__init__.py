@@ -61,6 +61,9 @@ def _overview_markdown(health, roots, people, gaps, decode, providers) -> str:
     gap_items = gaps.get("data") or []
     decode_data = decode.get("data") or {}
     provider_items = providers.get("data") or []
+    configured_roots = [item for item in root_items if item.get("configured")]
+    unavailable_roots = [item for item in configured_roots if item.get("path_status") != "available"]
+    sqlite_only_roots = [item for item in root_items if item.get("source") == "sqlite_only"]
     return "\n".join(
         [
             "# Library Manager",
@@ -68,10 +71,15 @@ def _overview_markdown(health, roots, people, gaps, decode, providers) -> str:
             "Read-only API client. SQLite remains authoritative; this panel does not write decisions.",
             "",
             f"- Roots: `{len(root_items)}`",
+            f"- Configured roots: `{len(configured_roots)}`",
+            f"- Unavailable configured roots: `{len(unavailable_roots)}`",
+            f"- SQLite-only roots: `{len(sqlite_only_roots)}`",
             f"- People preview rows: `{len(people_items)}`",
             f"- Processing gap preview rows: `{len(gap_items)}`",
             f"- Decode failures: `{decode_data.get('total_failure_rows', 'unknown')}`",
             f"- Providers configured: `{len(provider_items)}`",
+            "",
+            "Root locations are managed by the local configuration utility included with the portable app.",
             "",
             "## Safety",
             "",

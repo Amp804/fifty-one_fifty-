@@ -15,6 +15,8 @@ Then choose only task-specific documents from this index.
 - `docs/PROVIDER_ARCHITECTURE.md`: provider-neutral local/cloud model adapter rules.
 - `docs/RELOCATION_ARCHITECTURE.md`: relocation-safe contracts and fixture behavior.
 - `docs/FIFTYONE_PHASE_2.md`: read-only FiftyOne plugin scaffold status.
+- `docs/BUILD_AND_DISTRIBUTION.md`: GitHub Actions CI, portable Windows artifact, and packaging safety.
+- `docs/ROOT_CONFIGURATION.md`: external local config and stable logical root operations.
 
 ## Face Search And Review
 
@@ -53,6 +55,8 @@ These are historical/task-specific references, not mandatory context for every t
 ## Common Task Routing
 
 - Git/release/import work: read `PROJECT_STATE.md`, this file, `.gitignore`, `.gitattributes`, and recent implementation report.
+- Build/distribution work: read `docs/BUILD_AND_DISTRIBUTION.md`, `.github/workflows/`, and `tools/build_windows_portable.py`.
+- Root configuration work: read `docs/ROOT_CONFIGURATION.md`, `src/library_manager/config.py`, and `src/library_manager/root_config.py`.
 - API work: read `docs/API_CONTRACT_DRAFT.md` and relevant router/module files.
 - Provider work: read `docs/PROVIDER_ARCHITECTURE.md`.
 - Relocation work: read `docs/RELOCATION_ARCHITECTURE.md`.

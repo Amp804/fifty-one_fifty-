@@ -19,12 +19,13 @@ or `LIBRARY_MANAGER_API_BASE_URL` when set.
 The panel previews:
 
 - Library roots;
+- configured root availability/status from the local API;
 - People evidence;
 - Processing gaps;
 - Decode-failure summary;
 - Provider status.
 
-It does not import `sqlite3`, does not know the production database path, and does not write decisions.
+It does not import `sqlite3`, does not parse local config files, does not know the production database path, and does not write decisions. Root locations are managed by the external configuration utility included in the portable artifact.
 
 ## Status
 

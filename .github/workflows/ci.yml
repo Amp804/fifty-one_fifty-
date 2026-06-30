@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  test-build-safety:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e . build
+
+      - name: Safety scan tracked files
+        run: python tools\check_repo_safety.py --tracked
+
+      - name: Run tests
+        run: python -m unittest discover -s tests
+
+      - name: Build package
+        run: python -m build
+
+      - name: Safety scan build output
+        run: python tools\check_repo_safety.py --path dist --allow-package-artifacts

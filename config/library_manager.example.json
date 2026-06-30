@@ -1,46 +1,25 @@
 {
   "database": {
-    "production_path": "G:\\Programs\\scripts\\library_index\\library_index.sqlite",
-    "fixture_path": "G:\\Programs\\library_manager\\tests\\fixtures\\synthetic_library_fixture.sqlite"
+    "production_path": "C:\\Path\\To\\library_index.sqlite",
+    "fixture_path": ".\\fixtures\\synthetic_library_fixture.sqlite"
   },
   "paths": {
-    "reports_dir": "G:\\Programs\\library_manager\\reports",
-    "legacy_scripts_dir": "G:\\Programs\\scripts\\library_index",
-    "group_by_size_scripts_dir": "G:\\Programs\\scripts\\group by size",
-    "move_and_rename_scripts_dir": "G:\\Programs\\scripts\\move and rename",
-    "fiftyone_python": "G:\\Programs\\fiftyone\\venv\\Scripts\\python.exe",
-    "fiftyone_plugin_dir": "C:\\Users\\ajone\\fiftyone\\__plugins__"
+    "reports_dir": "%LOCALAPPDATA%\\FiftyOneFifty\\reports",
+    "legacy_scripts_dir": null,
+    "group_by_size_scripts_dir": null,
+    "move_and_rename_scripts_dir": null,
+    "fiftyone_python": "C:\\Path\\To\\fiftyone\\venv\\Scripts\\python.exe",
+    "fiftyone_plugin_dir": "%USERPROFILE%\\fiftyone\\__plugins__"
   },
   "library_roots": [
     {
       "root_id": "ig",
-      "root_name": "ig",
-      "path": "G:\\photo_data\\working_sets\\ig",
-      "role": "identity_registry"
-    },
-    {
-      "root_id": "erome_new",
-      "root_name": "erome_new",
-      "path": "G:\\photo_data\\working_sets\\new_set\\1 erome new",
-      "role": "raw_incoming"
-    },
-    {
-      "root_id": "erome2",
-      "root_name": "erome2",
-      "path": "G:\\photo_data\\working_sets\\new_set\\2 erome 2",
-      "role": "active_candidate_mine"
-    },
-    {
-      "root_id": "decided",
-      "root_name": "decided",
-      "path": "G:\\photo_data\\working_sets\\new_set\\decided",
-      "role": "curated"
-    },
-    {
-      "root_id": "big_dataset_good_copy",
-      "root_name": "big_dataset_good_Copy",
-      "path": "G:\\photo_data\\working_sets\\big_dataset_good_Copy",
-      "role": "captioned_unembedded"
+      "name": "Instagram Archive",
+      "path": "D:\\ImageLibrary\\ig",
+      "role": "identity_registry",
+      "enabled": true,
+      "notes": "Example only. Replace with a local folder in your machine-local config.",
+      "order": 0
     }
   ],
   "optional_model_locations": [],

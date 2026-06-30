@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "library-manager"
 version = "0.1.0"
@@ -10,9 +14,12 @@ dependencies = [
   "pillow",
 ]
 
+[project.scripts]
+fifty-one-fifty-service = "library_manager.tools.service:main"
+fifty-one-fifty-root-config = "library_manager.tools.root_config_utility:main"
+
 [tool.setuptools]
 package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
-
