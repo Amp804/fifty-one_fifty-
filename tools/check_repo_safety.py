@@ -86,7 +86,8 @@ def main() -> int:
     args = parser.parse_args()
     if not args.tracked and not args.path:
         parser.error("Use --tracked or --path")
-    files = list(_tracked_files()) if args.tracked else list(_walk_files(Path(args.path)))
+    scan_root = None if args.tracked else Path(args.path).resolve()
+    files = list(_tracked_files()) if args.tracked else list(_walk_files(scan_root))
     problems: list[str] = []
     for file_path in files:
         rel = _display_path(file_path)
@@ -95,7 +96,12 @@ def main() -> int:
         if forbidden_dirs:
             problems.append(f"forbidden directory {sorted(forbidden_dirs)}: {rel}")
         suffix = file_path.suffix.lower()
-        if suffix in FORBIDDEN_EXTENSIONS and not _allowed_forbidden_extension(file_path, rel):
+        if suffix in FORBIDDEN_EXTENSIONS and not _allowed_forbidden_extension(
+            file_path,
+            rel,
+            scan_root=scan_root,
+            allow_package_artifacts=args.allow_package_artifacts,
+        ):
             problems.append(f"forbidden extension {suffix}: {rel}")
         if file_path.name.lower().endswith(("-wal", "-shm")):
             problems.append(f"sqlite sidecar: {rel}")
@@ -138,13 +144,21 @@ def _walk_files(root: Path) -> Iterable[Path]:
             yield Path(dirpath) / filename
 
 
-def _allowed_forbidden_extension(path: Path, rel: str) -> bool:
+def _allowed_forbidden_extension(path: Path, rel: str, *, scan_root: Path | None, allow_package_artifacts: bool) -> bool:
+    if path.name not in ALLOWED_SQLITE_NAMES:
+        return False
     normalized = rel.replace("\\", "/")
-    if path.name in ALLOWED_SQLITE_NAMES and (
-        normalized.startswith("tests/fixtures/") or normalized.startswith("fixtures/") or normalized.endswith("/fixtures/synthetic_library_fixture.sqlite")
-    ):
-        return True
-    return False
+    if scan_root is None:
+        return normalized == "tests/fixtures/synthetic_library_fixture.sqlite"
+    if not allow_package_artifacts:
+        return False
+    try:
+        package_relative = path.resolve().relative_to(scan_root).as_posix()
+    except ValueError:
+        return False
+    if scan_root.is_file():
+        return False
+    return package_relative == "fixtures/synthetic_library_fixture.sqlite"
 
 
 def _expected_large_artifact(path: Path, allow: bool) -> bool:

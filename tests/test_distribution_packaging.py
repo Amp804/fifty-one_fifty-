@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
 
 from tools.build_windows_portable import build_portable_zip
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 class DistributionPackagingTests(unittest.TestCase):
@@ -42,6 +47,36 @@ class DistributionPackagingTests(unittest.TestCase):
             self.assertTrue(required.issubset(names))
             forbidden_fragments = ["/reports/", "/models/", "/thumbnails/", "/caches/"]
             self.assertFalse(any(any(fragment in name for fragment in forbidden_fragments) for name in names))
+
+    def test_safety_scan_allows_packaged_fixture_only_at_explicit_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp) / "package"
+            allowed = package / "fixtures" / "synthetic_library_fixture.sqlite"
+            allowed.parent.mkdir(parents=True)
+            allowed.write_bytes(b"synthetic fixture placeholder")
+
+            result = self._run_safety_scan(package, "--allow-package-artifacts")
+            self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
+
+            without_package_allowance = self._run_safety_scan(package)
+            self.assertEqual(without_package_allowance.returncode, 2)
+            self.assertIn("forbidden extension .sqlite", without_package_allowance.stdout)
+
+            nested = package / "nested" / "fixtures" / "synthetic_library_fixture.sqlite"
+            nested.parent.mkdir(parents=True)
+            nested.write_bytes(b"synthetic fixture placeholder")
+            nested_result = self._run_safety_scan(package, "--allow-package-artifacts")
+            self.assertEqual(nested_result.returncode, 2)
+            self.assertIn("nested", nested_result.stdout)
+
+    def _run_safety_scan(self, package: Path, *extra_args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(REPO_ROOT / "tools" / "check_repo_safety.py"), "--path", str(package), *extra_args],
+            cwd=REPO_ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
 
 
 if __name__ == "__main__":
