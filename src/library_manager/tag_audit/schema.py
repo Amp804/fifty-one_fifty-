@@ -1,0 +1,433 @@
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+from typing import Any, Iterable, Sequence
+
+
+VERIFIED_PRODUCTION_DB_PATH = Path(r"G:\Programs\scripts\library_index\library_index.sqlite")
+
+
+@dataclass(frozen=True)
+class SchemaStatement:
+    object_type: str
+    object_name: str
+    sql: str
+
+
+@dataclass(frozen=True)
+class SchemaSetupResult:
+    db_path: str
+    applied: bool
+    dry_run: bool
+    statement_count: int
+    table_count: int
+    index_count: int
+    report_path: str
+    statements: list[dict[str, str]]
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+TAG_AUDIT_TABLES = (
+    "tag_audit_runs",
+    "tag_audit_rules",
+    "tag_audit_candidates",
+    "tag_audit_evidence",
+    "tag_audit_proposals",
+    "tag_audit_exports",
+)
+
+TAG_AUDIT_INDEXES = (
+    "idx_tag_audit_runs_run_key",
+    "idx_tag_audit_candidates_run_id",
+    "idx_tag_audit_candidates_file_id",
+    "idx_tag_audit_candidates_logical_root",
+    "idx_tag_audit_candidates_status",
+    "idx_tag_audit_evidence_run_id",
+    "idx_tag_audit_evidence_file_id",
+    "idx_tag_audit_evidence_type",
+    "idx_tag_audit_proposals_run_id",
+    "idx_tag_audit_proposals_file_id",
+    "idx_tag_audit_proposals_tag_value",
+    "idx_tag_audit_proposals_review_status",
+    "idx_tag_audit_proposals_operation",
+)
+
+
+CREATE_TABLE_STATEMENTS: tuple[SchemaStatement, ...] = (
+    SchemaStatement(
+        "table",
+        "tag_audit_runs",
+        """
+        CREATE TABLE IF NOT EXISTS tag_audit_runs (
+            tag_audit_run_id INTEGER PRIMARY KEY,
+            run_key TEXT UNIQUE NOT NULL,
+            started_at TEXT NOT NULL,
+            finished_at TEXT,
+            status TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            db_path TEXT,
+            config_json TEXT NOT NULL,
+            root_filter_json TEXT,
+            include_roots_json TEXT,
+            exclude_roots_json TEXT,
+            include_folder_patterns_json TEXT,
+            exclude_folder_patterns_json TEXT,
+            candidate_count INTEGER DEFAULT 0,
+            proposal_count INTEGER DEFAULT 0,
+            error_count INTEGER DEFAULT 0,
+            notes TEXT
+        )
+        """,
+    ),
+    SchemaStatement(
+        "table",
+        "tag_audit_rules",
+        """
+        CREATE TABLE IF NOT EXISTS tag_audit_rules (
+            tag_audit_rule_id INTEGER PRIMARY KEY,
+            rule_key TEXT UNIQUE NOT NULL,
+            rule_version TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            priority INTEGER NOT NULL DEFAULT 100,
+            rule_type TEXT NOT NULL,
+            include_roots_json TEXT,
+            exclude_roots_json TEXT,
+            include_path_patterns_json TEXT,
+            exclude_path_patterns_json TEXT,
+            imply_tags_json TEXT,
+            exclude_tags_json TEXT,
+            weak_patterns_json TEXT,
+            description TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT
+        )
+        """,
+    ),
+    SchemaStatement(
+        "table",
+        "tag_audit_candidates",
+        """
+        CREATE TABLE IF NOT EXISTS tag_audit_candidates (
+            tag_audit_candidate_id INTEGER PRIMARY KEY,
+            tag_audit_run_id INTEGER NOT NULL,
+            file_id INTEGER,
+            logical_root TEXT,
+            relative_path TEXT,
+            absolute_path TEXT,
+            folder_path TEXT,
+            filename TEXT,
+            existing_tags_json TEXT,
+            existing_aliases_json TEXT,
+            existing_caption_summary TEXT,
+            candidate_type TEXT NOT NULL,
+            confidence_hint REAL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            reason TEXT,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(tag_audit_run_id) REFERENCES tag_audit_runs(tag_audit_run_id)
+        )
+        """,
+    ),
+    SchemaStatement(
+        "table",
+        "tag_audit_evidence",
+        """
+        CREATE TABLE IF NOT EXISTS tag_audit_evidence (
+            tag_audit_evidence_id INTEGER PRIMARY KEY,
+            tag_audit_run_id INTEGER NOT NULL,
+            tag_audit_candidate_id INTEGER,
+            file_id INTEGER,
+            evidence_type TEXT NOT NULL,
+            evidence_key TEXT,
+            evidence_value TEXT,
+            source_table TEXT,
+            source_column TEXT,
+            source_path TEXT,
+            strength TEXT NOT NULL,
+            notes TEXT,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(tag_audit_run_id) REFERENCES tag_audit_runs(tag_audit_run_id),
+            FOREIGN KEY(tag_audit_candidate_id) REFERENCES tag_audit_candidates(tag_audit_candidate_id)
+        )
+        """,
+    ),
+    SchemaStatement(
+        "table",
+        "tag_audit_proposals",
+        """
+        CREATE TABLE IF NOT EXISTS tag_audit_proposals (
+            tag_audit_proposal_id INTEGER PRIMARY KEY,
+            tag_audit_run_id INTEGER NOT NULL,
+            tag_audit_candidate_id INTEGER,
+            file_id INTEGER,
+            operation TEXT NOT NULL,
+            tag_namespace TEXT,
+            tag_value TEXT NOT NULL,
+            normalized_tag_value TEXT,
+            confidence REAL,
+            confidence_label TEXT,
+            review_status TEXT NOT NULL DEFAULT 'pending',
+            auto_apply_allowed INTEGER NOT NULL DEFAULT 0,
+            reason TEXT NOT NULL,
+            evidence_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            reviewed_at TEXT,
+            reviewed_by TEXT,
+            review_notes TEXT,
+            FOREIGN KEY(tag_audit_run_id) REFERENCES tag_audit_runs(tag_audit_run_id),
+            FOREIGN KEY(tag_audit_candidate_id) REFERENCES tag_audit_candidates(tag_audit_candidate_id)
+        )
+        """,
+    ),
+    SchemaStatement(
+        "table",
+        "tag_audit_exports",
+        """
+        CREATE TABLE IF NOT EXISTS tag_audit_exports (
+            tag_audit_export_id INTEGER PRIMARY KEY,
+            tag_audit_run_id INTEGER NOT NULL,
+            export_type TEXT NOT NULL,
+            export_path TEXT NOT NULL,
+            row_count INTEGER,
+            created_at TEXT NOT NULL,
+            notes TEXT,
+            FOREIGN KEY(tag_audit_run_id) REFERENCES tag_audit_runs(tag_audit_run_id)
+        )
+        """,
+    ),
+)
+
+
+CREATE_INDEX_STATEMENTS: tuple[SchemaStatement, ...] = (
+    SchemaStatement("index", "idx_tag_audit_runs_run_key", "CREATE INDEX IF NOT EXISTS idx_tag_audit_runs_run_key ON tag_audit_runs(run_key)"),
+    SchemaStatement(
+        "index",
+        "idx_tag_audit_candidates_run_id",
+        "CREATE INDEX IF NOT EXISTS idx_tag_audit_candidates_run_id ON tag_audit_candidates(tag_audit_run_id)",
+    ),
+    SchemaStatement(
+        "index",
+        "idx_tag_audit_candidates_file_id",
+        "CREATE INDEX IF NOT EXISTS idx_tag_audit_candidates_file_id ON tag_audit_candidates(file_id)",
+    ),
+    SchemaStatement(
+        "index",
+        "idx_tag_audit_candidates_logical_root",
+        "CREATE INDEX IF NOT EXISTS idx_tag_audit_candidates_logical_root ON tag_audit_candidates(logical_root)",
+    ),
+    SchemaStatement(
+        "index",
+        "idx_tag_audit_candidates_status",
+        "CREATE INDEX IF NOT EXISTS idx_tag_audit_candidates_status ON tag_audit_candidates(status)",
+    ),
+    SchemaStatement(
+        "index",
+        "idx_tag_audit_evidence_run_id",
+        "CREATE INDEX IF NOT EXISTS idx_tag_audit_evidence_run_id ON tag_audit_evidence(tag_audit_run_id)",
+    ),
+    SchemaStatement(
+        "index",
+        "idx_tag_audit_evidence_file_id",
+        "CREATE INDEX IF NOT EXISTS idx_tag_audit_evidence_file_id ON tag_audit_evidence(file_id)",
+    ),
+    SchemaStatement(
+        "index",
+        "idx_tag_audit_evidence_type",
+        "CREATE INDEX IF NOT EXISTS idx_tag_audit_evidence_type ON tag_audit_evidence(evidence_type)",
+    ),
+    SchemaStatement(
+        "index",
+        "idx_tag_audit_proposals_run_id",
+        "CREATE INDEX IF NOT EXISTS idx_tag_audit_proposals_run_id ON tag_audit_proposals(tag_audit_run_id)",
+    ),
+    SchemaStatement(
+        "index",
+        "idx_tag_audit_proposals_file_id",
+        "CREATE INDEX IF NOT EXISTS idx_tag_audit_proposals_file_id ON tag_audit_proposals(file_id)",
+    ),
+    SchemaStatement(
+        "index",
+        "idx_tag_audit_proposals_tag_value",
+        "CREATE INDEX IF NOT EXISTS idx_tag_audit_proposals_tag_value ON tag_audit_proposals(tag_value)",
+    ),
+    SchemaStatement(
+        "index",
+        "idx_tag_audit_proposals_review_status",
+        "CREATE INDEX IF NOT EXISTS idx_tag_audit_proposals_review_status ON tag_audit_proposals(review_status)",
+    ),
+    SchemaStatement(
+        "index",
+        "idx_tag_audit_proposals_operation",
+        "CREATE INDEX IF NOT EXISTS idx_tag_audit_proposals_operation ON tag_audit_proposals(operation)",
+    ),
+)
+
+
+def planned_schema_statements() -> list[SchemaStatement]:
+    return [*CREATE_TABLE_STATEMENTS, *CREATE_INDEX_STATEMENTS]
+
+
+def setup_tag_audit_schema(
+    db_path: str | Path,
+    *,
+    apply: bool = False,
+    dry_run: bool = False,
+    allow_db_path: bool = False,
+    expected_db_paths: Sequence[str | Path] | None = None,
+    reports_dir: str | Path = Path("reports") / "tag_audit_schema",
+) -> SchemaSetupResult:
+    if apply and dry_run:
+        raise ValueError("--apply and --dry-run are mutually exclusive")
+    if not apply and not dry_run:
+        dry_run = True
+
+    path = Path(db_path)
+    if not path.exists():
+        raise FileNotFoundError(f"SQLite database not found: {path}")
+    if not allow_db_path:
+        expected = list(expected_db_paths or [VERIFIED_PRODUCTION_DB_PATH])
+        if not _path_matches_any(path, expected):
+            expected_text = ", ".join(str(item) for item in expected)
+            raise ValueError(
+                f"Refusing unexpected database path: {path}. Expected one of: {expected_text}. "
+                "Pass --allow-db-path for synthetic fixtures or reviewed alternate paths."
+            )
+
+    statements = planned_schema_statements()
+    for statement in statements:
+        ensure_schema_statement_allowed(statement)
+
+    if apply:
+        with sqlite3.connect(path) as conn:
+            conn.execute("PRAGMA foreign_keys=ON")
+            for statement in statements:
+                conn.execute(_single_sql(statement.sql))
+            conn.commit()
+
+    report_path = write_schema_setup_report(path, statements, applied=apply, reports_dir=reports_dir)
+    return SchemaSetupResult(
+        db_path=str(path),
+        applied=apply,
+        dry_run=not apply,
+        statement_count=len(statements),
+        table_count=len(CREATE_TABLE_STATEMENTS),
+        index_count=len(CREATE_INDEX_STATEMENTS),
+        report_path=str(report_path),
+        statements=[{"object_type": item.object_type, "object_name": item.object_name, "sql": _single_sql(item.sql)} for item in statements],
+    )
+
+
+def ensure_schema_statement_allowed(statement: SchemaStatement) -> None:
+    sql = " ".join(statement.sql.strip().split()).lower()
+    if statement.object_type == "table":
+        if statement.object_name not in TAG_AUDIT_TABLES:
+            raise ValueError(f"Refusing non-audit table: {statement.object_name}")
+        pattern = rf"^create table if not exists {re.escape(statement.object_name)}\b"
+    elif statement.object_type == "index":
+        if statement.object_name not in TAG_AUDIT_INDEXES:
+            raise ValueError(f"Refusing non-audit index: {statement.object_name}")
+        pattern = rf"^create index if not exists {re.escape(statement.object_name)}\b"
+    else:
+        raise ValueError(f"Unsupported schema object type: {statement.object_type}")
+    if not re.match(pattern, sql):
+        raise ValueError(f"Refusing unexpected schema SQL for {statement.object_name}: {_single_sql(statement.sql)}")
+
+
+def ensure_write_targets_tag_audit(sql: str) -> None:
+    normalized = " ".join(sql.strip().lower().split())
+    allowed = (
+        r"^insert\s+(or\s+\w+\s+)?into\s+tag_audit_",
+        r"^update\s+tag_audit_",
+        r"^delete\s+from\s+tag_audit_",
+    )
+    if not any(re.match(pattern, normalized) for pattern in allowed):
+        raise ValueError(f"Refusing SQL write outside tag_audit_* tables: {sql[:120]}")
+
+
+def execute_audit_write(conn: sqlite3.Connection, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
+    ensure_write_targets_tag_audit(sql)
+    return conn.execute(sql, tuple(params))
+
+
+def executemany_audit_write(conn: sqlite3.Connection, sql: str, rows: Iterable[Iterable[Any]]) -> sqlite3.Cursor:
+    ensure_write_targets_tag_audit(sql)
+    return conn.executemany(sql, [tuple(row) for row in rows])
+
+
+def tag_audit_tables_exist(conn: sqlite3.Connection) -> bool:
+    rows = conn.execute(
+        """
+        SELECT name
+        FROM sqlite_schema
+        WHERE type='table' AND name LIKE 'tag_audit_%'
+        """
+    ).fetchall()
+    names = {str(row[0]) for row in rows}
+    return set(TAG_AUDIT_TABLES).issubset(names)
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def json_dumps(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=True, sort_keys=True)
+
+
+def write_schema_setup_report(
+    db_path: Path,
+    statements: Sequence[SchemaStatement],
+    *,
+    applied: bool,
+    reports_dir: str | Path,
+) -> Path:
+    output_dir = Path(reports_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    mode = "apply" if applied else "dry_run"
+    path = output_dir / f"tag_audit_schema_{stamp}_{mode}.md"
+    lines = [
+        "# Tag Audit Schema Setup",
+        "",
+        f"- database: `{db_path}`",
+        f"- mode: `{mode}`",
+        f"- generated_at: `{utc_now()}`",
+        f"- statements: `{len(statements)}`",
+        "",
+        "## Manifest",
+        "",
+    ]
+    for index, statement in enumerate(statements, start=1):
+        lines.extend(
+            [
+                f"### {index}. {statement.object_type}: `{statement.object_name}`",
+                "",
+                "```sql",
+                _single_sql(statement.sql),
+                "```",
+                "",
+            ]
+        )
+    path.write_text("\n".join(lines), encoding="utf-8")
+    return path
+
+
+def _single_sql(sql: str) -> str:
+    return " ".join(sql.strip().split())
+
+
+def _path_matches_any(path: Path, expected_paths: Sequence[str | Path]) -> bool:
+    actual = _normalized_path(path)
+    return any(actual == _normalized_path(Path(expected)) for expected in expected_paths)
+
+
+def _normalized_path(path: Path) -> str:
+    return os.path.normcase(str(path.resolve()))

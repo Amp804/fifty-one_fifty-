@@ -11,6 +11,7 @@ Then choose only task-specific documents from this index.
 ## Current Implementation
 
 - `docs/API_CONTRACT_DRAFT.md`: current API surface, write-safety contracts, provider and relocation endpoints.
+- `docs/TAG_GAP_AUDITOR.md`: metadata-only audit/proposal schema, runner, reports, and read-only API endpoints.
 - `docs/PHASE_2_IMPLEMENTATION_REPORT.md`: most recent implementation summary, validation, benchmark and safety results.
 - `docs/PROVIDER_ARCHITECTURE.md`: provider-neutral local/cloud model adapter rules.
 - `docs/RELOCATION_ARCHITECTURE.md`: relocation-safe contracts and fixture behavior.

@@ -1,0 +1,191 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from library_manager.api.app import create_app
+from library_manager.db.readonly import ReadOnlySQLite
+from library_manager.tag_audit.scanner import AuditRunOptions, run_tag_gap_audit
+from library_manager.tag_audit.schema import setup_tag_audit_schema
+
+
+FIXTURE = Path(__file__).resolve().parent / "fixtures" / "synthetic_library_fixture.sqlite"
+
+
+class TagGapAuditRunnerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmp.name) / "fixture.sqlite"
+        shutil.copy2(FIXTURE, self.db_path)
+        self.output_root = Path(self.tmp.name) / "reports" / "tag_audit"
+        self._insert_metadata_rows()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _insert_metadata_rows(self) -> None:
+        rows = [
+            (1, r"G:\photo_data\working_sets\new_set\2 erome 2\black\candidate.jpg", "erome2", r"black\candidate.jpg", "black", "candidate.jpg"),
+            (2, r"G:\photo_data\working_sets\ig\black\ig_candidate.jpg", "ig", r"black\ig_candidate.jpg", "black", "ig_candidate.jpg"),
+            (3, r"G:\photo_data\working_sets\new_set\2 erome 2\blasian\candidate.jpg", "erome2", r"blasian\candidate.jpg", "blasian", "candidate.jpg"),
+            (4, r"G:\photo_data\working_sets\new_set\2 erome 2\idk\black\candidate.jpg", "erome2", r"idk\black\candidate.jpg", r"idk\black", "candidate.jpg"),
+        ]
+        with sqlite3.connect(self.db_path) as conn:
+            for file_id, path, root, relative, folder, filename in rows:
+                conn.execute(
+                    """
+                    INSERT INTO files (file_id, path, root_name, relative_path, parent_folder, filename, missing)
+                    VALUES (?, ?, ?, ?, ?, ?, 0)
+                    """,
+                    (file_id, path, root, relative, folder, filename),
+                )
+            conn.execute(
+                """
+                INSERT INTO image_tags (file_id, tag, tag_norm, tag_type, source, confidence, is_manual)
+                VALUES (3, 'black', 'black', 'metadata', 'fixture', 1.0, 0)
+                """
+            )
+            conn.commit()
+
+    def _non_audit_counts(self) -> dict[str, int]:
+        with sqlite3.connect(self.db_path) as conn:
+            tables = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'tag_audit_%'"
+                )
+            ]
+            return {table: int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]) for table in tables}
+
+    def test_runner_dry_run_writes_no_rows_and_excludes_ig(self) -> None:
+        result = run_tag_gap_audit(
+            AuditRunOptions(
+                db_path=self.db_path,
+                profile="non_ig_black_metadata_gap",
+                dry_run=True,
+                exclude_roots=("ig",),
+                export_html=True,
+                export_csv=True,
+                output_root=self.output_root,
+            )
+        )
+        self.assertFalse(result.database_written)
+        self.assertGreaterEqual(result.candidate_count, 2)
+        self.assertFalse(any(candidate.logical_root == "ig" for candidate in result.candidates))
+        self.assertTrue(Path(result.report_paths["review_html"]).exists())
+        with sqlite3.connect(self.db_path) as conn:
+            audit_tables = conn.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name LIKE 'tag_audit_%'").fetchall()
+        self.assertEqual(audit_tables, [])
+
+    def test_write_proposals_writes_only_audit_tables_and_resume_dedupes(self) -> None:
+        setup_tag_audit_schema(self.db_path, apply=True, allow_db_path=True, reports_dir=Path(self.tmp.name) / "schema_reports")
+        before_counts = self._non_audit_counts()
+        result = run_tag_gap_audit(
+            AuditRunOptions(
+                db_path=self.db_path,
+                profile="blasian_metadata_gap",
+                write_proposals=True,
+                dry_run=False,
+                include_roots=("erome2",),
+                include_folder_patterns=("blasian",),
+                export_html=True,
+                export_csv=True,
+                export_json=True,
+                output_root=self.output_root,
+            )
+        )
+        self.assertTrue(result.database_written)
+        self.assertGreaterEqual(result.proposal_count, 2)
+        self.assertEqual(before_counts, self._non_audit_counts())
+
+        with sqlite3.connect(self.db_path) as conn:
+            rows_before = conn.execute("SELECT COUNT(*) FROM tag_audit_proposals").fetchone()[0]
+        run_tag_gap_audit(
+            AuditRunOptions(
+                db_path=self.db_path,
+                profile="blasian_metadata_gap",
+                write_proposals=True,
+                dry_run=False,
+                resume_run_key=result.run_key,
+                include_roots=("erome2",),
+                include_folder_patterns=("blasian",),
+                output_root=self.output_root,
+            )
+        )
+        with sqlite3.connect(self.db_path) as conn:
+            rows_after = conn.execute("SELECT COUNT(*) FROM tag_audit_proposals").fetchone()[0]
+        self.assertEqual(rows_before, rows_after)
+
+    def test_row_limit_and_api_read_endpoints(self) -> None:
+        setup_tag_audit_schema(self.db_path, apply=True, allow_db_path=True, reports_dir=Path(self.tmp.name) / "schema_reports")
+        result = run_tag_gap_audit(
+            AuditRunOptions(
+                db_path=self.db_path,
+                profile="non_ig_black_metadata_gap",
+                write_proposals=True,
+                dry_run=False,
+                limit=1,
+                include_roots=("erome2",),
+                output_root=self.output_root,
+            )
+        )
+        self.assertEqual(result.candidate_count, 1)
+
+        config_path = Path(self.tmp.name) / "config.json"
+        config_path.write_text(
+            json.dumps(
+                {
+                    "database": {
+                        "production_path": str(self.db_path),
+                        "fixture_path": str(self.db_path),
+                    },
+                    "paths": {"reports_dir": str(self.output_root)},
+                }
+            ),
+            encoding="utf-8",
+        )
+        previous = os.environ.get("LIBRARY_MANAGER_CONFIG")
+        os.environ["LIBRARY_MANAGER_CONFIG"] = str(config_path)
+        try:
+            client = TestClient(create_app())
+            runs = client.get("/tag-audit/runs?profile=fixture")
+            self.assertEqual(runs.status_code, 200)
+            self.assertTrue(runs.json()["data"]["items"])
+            proposals = client.get(f"/tag-audit/runs/{result.run_key}/proposals?profile=fixture")
+            self.assertEqual(proposals.status_code, 200)
+            self.assertTrue(proposals.json()["data"]["items"])
+            openapi = client.get("/openapi.json")
+            self.assertIn("/tag-audit/runs", openapi.json()["paths"])
+        finally:
+            if previous is None:
+                os.environ.pop("LIBRARY_MANAGER_CONFIG", None)
+            else:
+                os.environ["LIBRARY_MANAGER_CONFIG"] = previous
+
+    def test_read_only_loader_can_inspect_written_run(self) -> None:
+        setup_tag_audit_schema(self.db_path, apply=True, allow_db_path=True, reports_dir=Path(self.tmp.name) / "schema_reports")
+        result = run_tag_gap_audit(
+            AuditRunOptions(
+                db_path=self.db_path,
+                profile="contradiction_review",
+                write_proposals=True,
+                dry_run=False,
+                include_roots=("erome2",),
+                review_weak_folders=True,
+                output_root=self.output_root,
+            )
+        )
+        db = ReadOnlySQLite(self.db_path)
+        rows = db.fetch_all("SELECT operation FROM tag_audit_proposals WHERE tag_audit_run_id IN (SELECT tag_audit_run_id FROM tag_audit_runs WHERE run_key=?)", (result.run_key,))
+        self.assertIn("suggest_contradiction_review", {row["operation"] for row in rows})
+
+
+if __name__ == "__main__":
+    unittest.main()

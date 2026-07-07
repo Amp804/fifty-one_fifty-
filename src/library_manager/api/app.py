@@ -3,7 +3,22 @@ from __future__ import annotations
 from fastapi import FastAPI
 import uvicorn
 
-from library_manager.api import datasets, duplicates, environment, face_search, files, health, models, people, processing, providers, relocation, roots, schema
+from library_manager.api import (
+    datasets,
+    duplicates,
+    environment,
+    face_search,
+    files,
+    health,
+    models,
+    people,
+    processing,
+    providers,
+    relocation,
+    roots,
+    schema,
+    tag_audit,
+)
 
 
 def create_app() -> FastAPI:
@@ -25,6 +40,7 @@ def create_app() -> FastAPI:
     app.include_router(duplicates.router)
     app.include_router(face_search.router)
     app.include_router(datasets.router)
+    app.include_router(tag_audit.router)
     return app
 
 
