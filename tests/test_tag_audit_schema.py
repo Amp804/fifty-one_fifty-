@@ -4,6 +4,7 @@ import shutil
 import sqlite3
 import tempfile
 import unittest
+import gc
 from pathlib import Path
 
 from library_manager.tag_audit.schema import (
@@ -25,11 +26,15 @@ class TagAuditSchemaTests(unittest.TestCase):
         self.reports_dir = Path(self.tmp.name) / "reports"
 
     def tearDown(self) -> None:
+        gc.collect()
         self.tmp.cleanup()
 
     def _objects(self, kind: str) -> set[str]:
-        with sqlite3.connect(self.db_path) as conn:
+        conn = sqlite3.connect(self.db_path)
+        try:
             rows = conn.execute("SELECT name FROM sqlite_schema WHERE type=? AND name NOT LIKE 'sqlite_%'", (kind,)).fetchall()
+        finally:
+            conn.close()
         return {str(row[0]) for row in rows}
 
     def test_schema_setup_dry_run_creates_no_tables(self) -> None:

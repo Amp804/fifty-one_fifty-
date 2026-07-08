@@ -306,11 +306,14 @@ def setup_tag_audit_schema(
         ensure_schema_statement_allowed(statement)
 
     if apply:
-        with sqlite3.connect(path) as conn:
+        conn = sqlite3.connect(path)
+        try:
             conn.execute("PRAGMA foreign_keys=ON")
             for statement in statements:
                 conn.execute(_single_sql(statement.sql))
             conn.commit()
+        finally:
+            conn.close()
 
     report_path = write_schema_setup_report(path, statements, applied=apply, reports_dir=reports_dir)
     return SchemaSetupResult(
