@@ -343,13 +343,12 @@ def ensure_schema_statement_allowed(statement: SchemaStatement) -> None:
 
 def ensure_write_targets_tag_audit(sql: str) -> None:
     normalized = " ".join(sql.strip().lower().split())
-    allowed = (
-        r"^insert\s+(or\s+\w+\s+)?into\s+tag_audit_",
-        r"^update\s+tag_audit_",
-        r"^delete\s+from\s+tag_audit_",
-    )
-    if not any(re.match(pattern, normalized) for pattern in allowed):
-        raise ValueError(f"Refusing SQL write outside tag_audit_* tables: {sql[:120]}")
+    if re.match(r"^insert\s+(or\s+\w+\s+)?into\s+tag_audit_", normalized):
+        return
+    if normalized.startswith("update tag_audit_runs set "):
+        _ensure_safe_run_lifecycle_update(normalized, sql)
+        return
+    raise ValueError(f"Refusing SQL write outside permitted tag_audit append/lifecycle operations: {sql[:120]}")
 
 
 def execute_audit_write(conn: sqlite3.Connection, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
@@ -360,6 +359,29 @@ def execute_audit_write(conn: sqlite3.Connection, sql: str, params: Iterable[Any
 def executemany_audit_write(conn: sqlite3.Connection, sql: str, rows: Iterable[Iterable[Any]]) -> sqlite3.Cursor:
     ensure_write_targets_tag_audit(sql)
     return conn.executemany(sql, [tuple(row) for row in rows])
+
+
+def _ensure_safe_run_lifecycle_update(normalized: str, original_sql: str) -> None:
+    allowed_columns = {
+        "candidate_count",
+        "config_json",
+        "error_count",
+        "finished_at",
+        "mode",
+        "notes",
+        "proposal_count",
+        "status",
+    }
+    match = re.match(r"^update tag_audit_runs set (?P<set_clause>.+) where tag_audit_run_id\s*=\s*\?$", normalized)
+    if not match:
+        raise ValueError(f"Refusing unsafe tag_audit_runs lifecycle update: {original_sql[:120]}")
+    columns = {
+        assignment.split("=", 1)[0].strip()
+        for assignment in match.group("set_clause").split(",")
+        if assignment.strip()
+    }
+    if not columns or not columns.issubset(allowed_columns):
+        raise ValueError(f"Refusing unsafe tag_audit_runs lifecycle columns: {original_sql[:120]}")
 
 
 def tag_audit_tables_exist(conn: sqlite3.Connection) -> bool:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import gc
 import os
 import shutil
 import sqlite3
@@ -28,6 +29,7 @@ class TagGapAuditRunnerTests(unittest.TestCase):
         self._insert_metadata_rows()
 
     def tearDown(self) -> None:
+        gc.collect()
         self.tmp.cleanup()
 
     def _insert_metadata_rows(self) -> None:

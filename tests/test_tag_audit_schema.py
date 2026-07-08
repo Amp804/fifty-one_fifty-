@@ -61,11 +61,17 @@ class TagAuditSchemaTests(unittest.TestCase):
 
     def test_write_guard_rejects_non_audit_tables(self) -> None:
         ensure_write_targets_tag_audit("INSERT INTO tag_audit_runs (run_key) VALUES (?)")
-        ensure_write_targets_tag_audit("UPDATE tag_audit_runs SET status=?")
+        ensure_write_targets_tag_audit("UPDATE tag_audit_runs SET status=?, proposal_count=? WHERE tag_audit_run_id=?")
         with self.assertRaises(ValueError):
             ensure_write_targets_tag_audit("UPDATE image_tags SET tag_norm='black'")
         with self.assertRaises(ValueError):
             ensure_write_targets_tag_audit("INSERT INTO files (file_id) VALUES (1)")
+        with self.assertRaises(ValueError):
+            ensure_write_targets_tag_audit("DELETE FROM tag_audit_proposals WHERE tag_audit_proposal_id=?")
+        with self.assertRaises(ValueError):
+            ensure_write_targets_tag_audit("UPDATE tag_audit_proposals SET review_status='approved' WHERE tag_audit_proposal_id=?")
+        with self.assertRaises(ValueError):
+            ensure_write_targets_tag_audit("UPDATE tag_audit_runs SET run_key=? WHERE tag_audit_run_id=?")
 
 
 if __name__ == "__main__":
