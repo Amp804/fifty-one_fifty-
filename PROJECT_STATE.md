@@ -11,6 +11,8 @@ Implemented:
 - root, file, schema, processing, People evidence, duplicate, dataset, model inventory, provider, routing, relocation, and face-search endpoints;
 - deterministic exact-cosine face search over existing Buffalo-L embeddings;
 - batched exact face-search filter evidence retrieval without per-candidate duplicate-family lookups;
+- external machine-local configuration resolver with stable logical root operations;
+- GitHub Actions CI and Windows portable artifact workflow definitions;
 - read-only face-search review HTML with optional regenerated thumbnails/crops in reports;
 - decode-failure and broken-file classification tools;
 - bounded face-search benchmark tool;
@@ -29,12 +31,14 @@ Not implemented:
 - caption rewrites;
 - universal model inference;
 - ANN index creation.
+- hosted workflow artifacts are defined but must be verified in GitHub Actions for each branch/tag build.
 
 ## Safety Rules
 
 - SQLite production data remains authoritative and read-only by default.
 - Do not commit production SQLite databases, WAL/SHM files, source images, model weights, generated reports, local configs, API keys, or caches.
 - Generated reports live under `reports/` and are ignored.
+- Machine-local configuration defaults to `%LOCALAPPDATA%\FiftyOneFifty\config.json` or `LIBRARY_MANAGER_CONFIG`.
 - The synthetic fixture `tests/fixtures/synthetic_library_fixture.sqlite` is intentionally versioned because tests require it.
 - The FiftyOne virtual environment at `G:\Programs\fiftyone\venv` is read-only and outside this repo.
 

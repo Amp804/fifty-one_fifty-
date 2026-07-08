@@ -19,13 +19,23 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Read-only bounded inventory for big_dataset_good_Copy.")
     parser.add_argument("--max-files", type=int, default=50_000)
     parser.add_argument("--max-overlap-checks", type=int, default=250)
+    parser.add_argument("--root-id", default="big_dataset_good_copy")
+    parser.add_argument("--root-path", default=None, help="Explicit read-only path override for this run.")
     args = parser.parse_args()
 
     config = load_config()
-    root = next(
-        (item.path for item in config.library_roots if item.root_name == "big_dataset_good_Copy"),
-        Path(r"G:\photo_data\working_sets\big_dataset_good_Copy"),
+    root = Path(args.root_path) if args.root_path else next(
+        (
+            item.path
+            for item in config.library_roots
+            if item.root_id == args.root_id or item.root_name == args.root_id
+        ),
+        None,
     )
+    if root is None:
+        raise SystemExit(
+            f"Root {args.root_id!r} is not configured. Add it to the local config or pass --root-path for this read-only run."
+        )
     output_dir = config.paths.reports_dir / "big_dataset_inventory"
     output_dir.mkdir(parents=True, exist_ok=True)
     report = inventory_tree(

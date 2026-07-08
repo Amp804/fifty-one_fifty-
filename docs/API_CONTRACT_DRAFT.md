@@ -138,6 +138,8 @@ Provider and routing preview endpoints are read/proposal-only. Providers are dis
 
 Phase 1 can map these to current `roots`, `files`, and `v_search_processing_gaps`.
 
+`GET /roots` now merges machine-local configured roots with roots observed in SQLite. Responses distinguish configured roots, SQLite-observed roots, unavailable configured paths, configured-only roots, and SQLite-only roots with no current configured location. Config changes are local JSON edits only and do not write SQLite or move files.
+
 ### Relocation
 
 - `GET /roots/{root_id}/locations`
