@@ -87,6 +87,8 @@ class ProfileAndApiTests(unittest.TestCase):
         self.assertEqual(openapi.status_code, 200)
         paths = openapi.json()["paths"]
         self.assertIn("/face-search/similar", paths)
+        self.assertIn("/face-search/compatible", paths)
+        self.assertIn("/faces/{face_id}/compatible", paths)
         self.assertIn("/models/inventory", paths)
 
 

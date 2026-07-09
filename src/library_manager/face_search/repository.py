@@ -8,11 +8,12 @@ from library_manager.db.query_limits import MAX_FACE_SEARCH_TOP_K
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.db.repositories import display_path
 from library_manager.face_search.filters import same_folder
-from library_manager.face_search.schemas import SimilarFaceRequest
+from library_manager.face_search.schemas import CompatibleFaceRequest, SimilarFaceRequest
 from library_manager.face_search.similarity import cosine_similarity, decode_float32_vector, normalize
 
 
 SQL_IN_CHUNK_SIZE = 900
+DIVERSIFIED_POOL_MULTIPLIER = 5
 
 
 class FaceSearchRepository:
@@ -44,13 +45,17 @@ class FaceSearchRepository:
         return rows
 
     def find_similar(self, request: SimilarFaceRequest) -> dict[str, Any]:
+        self._validate_request(request)
         anchor = self._load_anchor(request)
         anchor_file_id = int(anchor["file_id"])
-        anchor_vec = normalize(decode_float32_vector(anchor["embedding"], int(anchor["embedding_dim"] or 0)))
+        anchor_vec = self._anchor_vector(anchor)
         anchor_family_ids = self._family_ids_for_files([anchor_file_id]).get(anchor_file_id, set()) if request.exclude_exact_duplicates else set()
         anchor_identity_evidence = self._identity_evidence_for_files([anchor_file_id]).get(anchor_file_id, []) if request.exclude_confirmed_same_identity else []
         anchor_identity_ids = self._confirmed_identity_ids_from_rows(anchor_identity_evidence)
         top_k = min(int(request.top_k), MAX_FACE_SEARCH_TOP_K)
+        candidate_pool_size = self._candidate_pool_size(request, top_k)
+        minimum_similarity = float(request.minimum_similarity)
+        maximum_similarity = request.maximum_similarity
         heap: list[tuple[float, int, dict[str, Any]]] = []
         scanned = 0
         warnings: list[str] = []
@@ -60,7 +65,7 @@ class FaceSearchRepository:
             batch_family_ids = self._family_ids_for_files(batch_file_ids) if request.exclude_exact_duplicates else {}
             batch_identity_evidence = (
                 self._identity_evidence_for_files(batch_file_ids)
-                if request.exclude_confirmed_same_identity or request.unassigned_only
+                if request.exclude_confirmed_same_identity or request.unassigned_only or request.diversify_by_person_or_folder
                 else {}
             )
             batch_confirmed_identity_ids = (
@@ -96,15 +101,20 @@ class FaceSearchRepository:
                     warnings.append(f"Skipped malformed embedding for file_id={file_id}: {exc}")
                     continue
                 similarity = cosine_similarity(anchor_vec, candidate_vec)
-                if similarity < float(request.minimum_similarity):
+                if similarity < minimum_similarity:
+                    continue
+                if maximum_similarity is not None and similarity > float(maximum_similarity):
                     continue
                 item = (similarity, file_id, row)
-                if len(heap) < top_k:
+                if len(heap) < candidate_pool_size:
                     heapq.heappush(heap, item)
                 elif similarity > heap[0][0]:
                     heapq.heapreplace(heap, item)
 
-        final_items = sorted(heap, key=lambda pair: (pair[0], -pair[1]), reverse=True)
+        candidate_pool = sorted(heap, key=lambda pair: (pair[0], -pair[1]), reverse=True)
+        if request.diversify_by_person_or_folder:
+            candidate_pool = self._diversify_candidate_pool(candidate_pool, top_k)
+        final_items = candidate_pool[:top_k]
         final_file_ids = [item[1] for item in final_items]
         final_identity_evidence = self._identity_evidence_for_files(final_file_ids)
         final_duplicate_evidence = self._duplicate_evidence_for_files(final_file_ids)
@@ -116,12 +126,21 @@ class FaceSearchRepository:
         anchor_public.pop("embedding", None)
         return {
             "anchor": anchor_public,
-            "method": "exact_cosine_streaming",
+            "method": "exact_cosine_compatibility_band" if request.search_mode == "compatible" else "exact_cosine_streaming",
+            "search_mode": request.search_mode,
+            "compatibility_band": (
+                {"minimum_similarity": minimum_similarity, "maximum_similarity": maximum_similarity}
+                if request.search_mode == "compatible" or maximum_similarity is not None
+                else None
+            ),
             "candidates_scanned": scanned,
             "candidates_returned": len(candidates),
             "candidates": candidates,
             "warnings": warnings[:20],
         }
+
+    def find_compatible(self, request: CompatibleFaceRequest) -> dict[str, Any]:
+        return self.find_similar(request)
 
     def _load_anchor(self, request: SimilarFaceRequest) -> dict[str, Any]:
         if request.anchor_file_id is None and not request.anchor_path:
@@ -163,6 +182,10 @@ class FaceSearchRepository:
             placeholders = ",".join("?" for _ in request.root_filters)
             where.append(f"f.root_name IN ({placeholders})")
             params.extend(request.root_filters)
+        limit_sql = ""
+        if request.candidate_limit is not None:
+            limit_sql = "LIMIT ?"
+            params.append(int(request.candidate_limit))
         sql = f"""
             SELECT f.file_id, f.path AS absolute_path, f.root_name, f.relative_path,
                    f.parent_folder, f.filename, fe.file_id AS face_id, fe.model,
@@ -173,6 +196,7 @@ class FaceSearchRepository:
             JOIN files f ON f.file_id = fe.file_id
             WHERE {" AND ".join(where)}
             ORDER BY f.file_id
+            {limit_sql}
         """
         # The adapter returns all rows for a read. Keep the implementation simple and deterministic
         # while still scoring in a streaming shape at the repository boundary.
@@ -341,6 +365,64 @@ class FaceSearchRepository:
             if "manual" in source or "confirmed" in link_type:
                 confirmed.add(int(row["identity_id"]))
         return confirmed
+
+    def _anchor_vector(self, anchor: dict[str, Any]):
+        # Kept separate so a later multi-anchor mode can average or vote before scoring.
+        return normalize(decode_float32_vector(anchor["embedding"], int(anchor["embedding_dim"] or 0)))
+
+    def _validate_request(self, request: SimilarFaceRequest) -> None:
+        if request.maximum_similarity is not None and float(request.maximum_similarity) < float(request.minimum_similarity):
+            raise ValueError("maximum_similarity must be greater than or equal to minimum_similarity")
+        if request.face_index != 0:
+            raise ValueError("Only face_index=0 is available for the current primary-face embedding table")
+
+    def _candidate_pool_size(self, request: SimilarFaceRequest, top_k: int) -> int:
+        if not request.diversify_by_person_or_folder:
+            return top_k
+        return max(top_k, top_k * DIVERSIFIED_POOL_MULTIPLIER)
+
+    def _diversify_candidate_pool(
+        self,
+        items: list[tuple[float, int, dict[str, Any]]],
+        top_k: int,
+    ) -> list[tuple[float, int, dict[str, Any]]]:
+        if not items:
+            return []
+        file_ids = [file_id for _, file_id, _ in items]
+        identity_evidence = self._identity_evidence_for_files(file_ids)
+        selected: list[tuple[float, int, dict[str, Any]]] = []
+        seen_groups: set[tuple[Any, ...]] = set()
+        selected_file_ids: set[int] = set()
+
+        for item in items:
+            _, file_id, row = item
+            group = self._diversity_group(file_id, row, identity_evidence.get(file_id, []))
+            if group in seen_groups:
+                continue
+            selected.append(item)
+            selected_file_ids.add(file_id)
+            seen_groups.add(group)
+            if len(selected) >= top_k:
+                return selected
+
+        for item in items:
+            _, file_id, _ = item
+            if file_id in selected_file_ids:
+                continue
+            selected.append(item)
+            if len(selected) >= top_k:
+                break
+        return selected
+
+    def _diversity_group(self, file_id: int, row: dict[str, Any], identity_rows: Sequence[dict[str, Any]]) -> tuple[Any, ...]:
+        confirmed = sorted(self._confirmed_identity_ids_from_rows(identity_rows))
+        if confirmed:
+            return ("identity", confirmed[0])
+        root = row.get("root_name")
+        folder = row.get("parent_folder")
+        if root or folder:
+            return ("folder", root, folder)
+        return ("file", file_id)
 
     def _table_exists(self, name: str) -> bool:
         if name not in self._table_exists_cache:

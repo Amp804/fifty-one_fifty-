@@ -27,3 +27,5 @@ Review actions remain disabled:
 - Find more like this face.
 
 No production identity decisions are written.
+
+Compatible face search can use the same review output through `POST /face-search/compatible/review-html`. It shows visual similarity rankings inside the configured compatibility band only; it does not claim identity and does not persist review decisions.
