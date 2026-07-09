@@ -6,7 +6,7 @@ from pathlib import Path
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.face_search.repository import FaceSearchRepository
 from library_manager.face_search.review_html import face_search_result_to_html
-from library_manager.face_search.schemas import SimilarFaceRequest
+from library_manager.face_search.schemas import CompatibleFaceRequest, SimilarFaceRequest
 from library_manager.face_search.similarity import cosine_similarity, decode_float32_vector, normalize
 
 
@@ -99,6 +99,72 @@ class FaceSearchTests(unittest.TestCase):
         ids = [item["file_id"] for item in result["candidates"]]
         self.assertNotIn(103, ids)
         self.assertIn(105, ids)
+
+    def test_compatible_faces_return_mid_band_and_exclude_same_identity_duplicates_and_reposts(self) -> None:
+        result = self.search.find_compatible(
+            CompatibleFaceRequest(
+                anchor_file_id=101,
+                top_k=10,
+                candidate_limit=50,
+                minimum_similarity=0.7,
+                maximum_similarity=0.95,
+            )
+        )
+        ids = [item["file_id"] for item in result["candidates"]]
+        self.assertEqual(result["search_mode"], "compatible")
+        self.assertEqual(result["method"], "exact_cosine_compatibility_band")
+        self.assertNotIn(102, ids)
+        self.assertNotIn(109, ids)
+        self.assertNotIn(114, ids)
+        self.assertNotIn(105, ids)
+        self.assertNotIn(104, ids)
+        self.assertIn(103, ids)
+        self.assertIn(110, ids)
+        self.assertTrue(all(0.7 <= item["similarity"] <= 0.95 for item in result["candidates"]))
+
+    def test_compatible_max_similarity_can_narrow_the_band(self) -> None:
+        result = self.search.find_compatible(
+            CompatibleFaceRequest(
+                anchor_file_id=101,
+                top_k=10,
+                minimum_similarity=0.7,
+                maximum_similarity=0.75,
+            )
+        )
+        ids = [item["file_id"] for item in result["candidates"]]
+        self.assertIn(110, ids)
+        self.assertNotIn(103, ids)
+        self.assertTrue(all(item["similarity"] <= 0.75 for item in result["candidates"]))
+
+    def test_compatible_same_identity_exclusion_still_applies_inside_band(self) -> None:
+        result = self.search.find_compatible(
+            CompatibleFaceRequest(
+                anchor_file_id=101,
+                top_k=10,
+                minimum_similarity=0.99,
+                maximum_similarity=1.0,
+                exclude_exact_duplicates=False,
+                exclude_same_folder=False,
+                exclude_confirmed_same_identity=True,
+            )
+        )
+        ids = [item["file_id"] for item in result["candidates"]]
+        self.assertNotIn(109, ids)
+        self.assertIn(105, ids)
+
+    def test_compatible_candidate_limit_bounds_scanned_rows(self) -> None:
+        result = self.search.find_compatible(
+            CompatibleFaceRequest(
+                anchor_file_id=101,
+                top_k=10,
+                candidate_limit=3,
+                minimum_similarity=0.7,
+                maximum_similarity=0.95,
+                exclude_same_folder=False,
+            )
+        )
+        self.assertEqual(result["candidates_scanned"], 3)
+        self.assertEqual([item["file_id"] for item in result["candidates"]], [103])
 
     def test_batch_prefetch_preserves_unfiltered_and_filtered_results(self) -> None:
         small_batch = FaceSearchRepository(ReadOnlySQLite(FIXTURE), batch_size=2)

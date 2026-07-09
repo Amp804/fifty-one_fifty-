@@ -163,30 +163,39 @@ Relocation endpoints are read/proposal-only in Phase 2. They regenerate absolute
 ### Face Search
 
 - `POST /face-search/similar`
+- `POST /face-search/compatible`
 - `POST /face-search/similar/review-html`
+- `POST /face-search/compatible/review-html`
 - `GET /faces/{face_id}/neighbors`
+- `GET /faces/{face_id}/compatible`
 
 Request fields:
 
 ```json
 {
+  "search_mode": "identity",
   "anchor_file_id": 101,
   "anchor_path": null,
   "face_index": 0,
   "top_k": 25,
+  "candidate_limit": null,
   "minimum_similarity": 0.0,
+  "maximum_similarity": null,
   "exclude_same_file": true,
   "exclude_exact_duplicates": false,
   "exclude_same_folder": false,
   "exclude_confirmed_same_identity": false,
   "unassigned_only": false,
-  "root_filters": ["ig"]
+  "root_filters": ["ig"],
+  "diversify_by_person_or_folder": false
 }
 ```
 
 Responses include candidate file ID, face ID/index, root, relative path, absolute path, display path, similarity, detection confidence, face bbox, quality metrics, identity evidence, duplicate evidence, same-folder flag, embedding model, and processing status.
 
 No similarity threshold confirms identity automatically.
+
+Compatible face search is a read-only visual ranking mode, not a biometric identity decision. It uses the same exact-cosine search path and existing Buffalo-L embeddings, then keeps only candidates inside a compatibility band. Results above `maximum_similarity` are treated as too likely to be same-person or near-identical reposts, while results below `minimum_similarity` are too weak. The dedicated compatible endpoints default to `minimum_similarity=0.55`, `maximum_similarity=0.92`, `exclude_exact_duplicates=true`, `exclude_same_folder=true`, `exclude_confirmed_same_identity=true`, and `diversify_by_person_or_folder=true`; callers should tune those values by reviewing local examples. No ANN/cache build, production write, identity assignment, image rewrite, EXIF/XMP/caption/sidecar edit, or source-file operation is performed.
 
 ### Assets
 

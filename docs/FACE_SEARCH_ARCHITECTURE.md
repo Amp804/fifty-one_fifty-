@@ -38,6 +38,28 @@ No production ANN table/cache was found. SQLite remains authoritative.
 
 The current `face_id` is `file_id` because production has one primary face row per file. A future multi-face table should introduce stable face IDs and keep this endpoint backward compatible.
 
+## Compatible Face Search
+
+Compatible face search reuses the same exact-cosine embedding scan, but it is not an identity search. Identity search returns the closest available faces above a minimum similarity. Compatible search returns the strongest faces inside a configurable compatibility band:
+
+- candidates above `maximum_similarity` are rejected as too likely to be the same person, an exact duplicate, or a near-identical repost;
+- candidates below `minimum_similarity` are rejected as too weak;
+- remaining candidates are ranked by cosine similarity from strongest to weakest.
+
+The dedicated compatible request defaults to a conservative review-oriented shape:
+
+- `minimum_similarity=0.55`;
+- `maximum_similarity=0.92`;
+- `exclude_same_file=true`;
+- `exclude_exact_duplicates=true`;
+- `exclude_same_folder=true`;
+- `exclude_confirmed_same_identity=true`;
+- `diversify_by_person_or_folder=true`.
+
+These defaults are tuning starting points, not identity thresholds. Buffalo-L cosine values should be reviewed against local examples: begin with a broad band, inspect the returned review rows, then raise `minimum_similarity` if results are too weak or lower `maximum_similarity` if too many near-identical/same-person faces remain. Use `candidate_limit` only to bound interactive or benchmark runs; exact full-root scans remain deterministic when no candidate limit is supplied.
+
+Compatible search makes no biometric or identity claim. It ranks visual embedding similarity only. The current implementation supports one anchor face and keeps anchor vector preparation isolated so a later multi-anchor mode can average anchors or require consensus without changing the candidate filters.
+
 ## Review Output
 
 `POST /face-search/similar/review-html` returns a read-only HTML review table with:
@@ -54,7 +76,7 @@ The HTML is a review artifact only. It does not persist decisions.
 
 ## Performance
 
-Exact search is O(N) over matching model/dimension rows. It is deterministic and avoids loading all rows at once, but production-scale search may still be slow.
+Exact search, including compatible search, is O(N) over matching model/dimension rows. It is deterministic and avoids loading all rows at once, but production-scale search may still be slow.
 
 The 2026-06-30 filter optimization removed the old N+1 duplicate-family lookup path. Same-folder plus exact-duplicate filtering over 5,000 IG candidates now completes in about 388-417 ms on the current workstation benchmark, down from about 16.5-16.7 s. The search still performs exact cosine over the candidate window and does not build or consult ANN indexes.
 
