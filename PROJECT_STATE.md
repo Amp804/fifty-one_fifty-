@@ -19,11 +19,13 @@ Implemented:
 - provider-neutral local/cloud adapter contracts;
 - relocation-safe fixture contracts;
 - read-only FiftyOne plugin scaffold under `fiftyone_plugins/library_manager_readonly`;
+- metadata-only Tag Gap Auditor schema/runner foundation for append-only review proposals;
 - synthetic SQLite fixture required by tests.
 
 Not implemented:
 
 - production migrations or production writes;
+- applying Tag Gap Auditor proposals to existing tag tables;
 - write-enabled FiftyOne operators;
 - production relocation apply/rollback;
 - source-image move/delete/rename/repair/quarantine;
