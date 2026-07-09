@@ -1,0 +1,830 @@
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+import html
+import json
+from typing import Any, Sequence
+
+from library_manager.db.readonly import ReadOnlySQLite
+from library_manager.db.repositories import display_path
+from library_manager.db.schema_catalog import quote_identifier
+from library_manager.face_search.similarity import cosine_similarity, decode_float32_vector, normalize
+from library_manager.search_capabilities import get_search_capability
+
+
+EXECUTABLE_SEARCH_IDS = frozenset(
+    {
+        "global_image_similarity_search",
+        "outfit_similarity_search",
+        "setting_similarity_search",
+        "pose_similarity_search",
+        "body_framing_search",
+        "person_bbox_search",
+        "full_body_candidate_search",
+        "body_crop_candidate_search",
+        "watermark_filter",
+        "label_propagation_queue",
+    }
+)
+SIMILARITY_SEARCH_IDS = frozenset(
+    {
+        "global_image_similarity_search",
+        "outfit_similarity_search",
+        "setting_similarity_search",
+        "pose_similarity_search",
+    }
+)
+MAX_LIMIT = 100
+MAX_CANDIDATE_LIMIT = 10_000
+DEFAULT_LIMIT = 25
+
+
+@dataclass(frozen=True)
+class SearchExecutionOptions:
+    search_id: str
+    anchor_file_id: int | None = None
+    anchor_path: str | None = None
+    root_ids: tuple[str, ...] = ()
+    path_filter: str | None = None
+    folder_filter: str | None = None
+    limit: int = DEFAULT_LIMIT
+    offset: int = 0
+    candidate_limit: int | None = None
+    min_similarity: float | None = None
+    max_similarity: float | None = None
+    min_score: float | None = None
+    max_score: float | None = None
+    require_file_exists: bool = False
+    include_missing_files: bool = False
+    diversify_by_folder: bool = False
+    diversify_by_person: bool = False
+    unassigned_only: bool = False
+    seed_tag: str | None = None
+
+    def normalized(self) -> "SearchExecutionOptions":
+        return SearchExecutionOptions(
+            search_id=self.search_id,
+            anchor_file_id=self.anchor_file_id,
+            anchor_path=self.anchor_path,
+            root_ids=tuple(root for root in self.root_ids if root),
+            path_filter=self.path_filter,
+            folder_filter=self.folder_filter,
+            limit=max(1, min(int(self.limit or DEFAULT_LIMIT), MAX_LIMIT)),
+            offset=max(0, int(self.offset or 0)),
+            candidate_limit=None if self.candidate_limit is None else max(1, min(int(self.candidate_limit), MAX_CANDIDATE_LIMIT)),
+            min_similarity=self.min_similarity,
+            max_similarity=self.max_similarity,
+            min_score=self.min_score,
+            max_score=self.max_score,
+            require_file_exists=self.require_file_exists,
+            include_missing_files=self.include_missing_files,
+            diversify_by_folder=self.diversify_by_folder,
+            diversify_by_person=self.diversify_by_person,
+            unassigned_only=self.unassigned_only,
+            seed_tag=self.seed_tag,
+        )
+
+
+def execute_search(db: ReadOnlySQLite, options: SearchExecutionOptions) -> dict[str, Any]:
+    opts = options.normalized()
+    capability = get_search_capability(db, opts.search_id)
+    if capability is None:
+        return _blocked(opts, None, [f"Unknown search capability: {opts.search_id}"])
+    if opts.search_id not in EXECUTABLE_SEARCH_IDS:
+        return _blocked(opts, capability, [f"Search execution is not implemented for {opts.search_id} in Track A"])
+    if capability["status"] == "blocked":
+        return _blocked(opts, capability, capability.get("missing_requirements") or ["Capability is blocked in this profile"])
+
+    if opts.search_id in {"global_image_similarity_search", "setting_similarity_search"}:
+        return _global_similarity(db, opts, capability)
+    if opts.search_id == "outfit_similarity_search":
+        return _region_similarity(db, opts, capability, mode="outfit")
+    if opts.search_id == "pose_similarity_search":
+        return _pose_similarity(db, opts, capability)
+    if opts.search_id == "body_framing_search":
+        return _body_framing(db, opts, capability)
+    if opts.search_id == "person_bbox_search":
+        return _person_bbox(db, opts, capability)
+    if opts.search_id == "full_body_candidate_search":
+        return _full_body(db, opts, capability)
+    if opts.search_id == "body_crop_candidate_search":
+        return _body_crop(db, opts, capability)
+    if opts.search_id == "watermark_filter":
+        return _watermark_filter(db, opts, capability)
+    if opts.search_id == "label_propagation_queue":
+        return _label_propagation_queue(db, opts, capability)
+    return _blocked(opts, capability, [f"Unhandled search capability: {opts.search_id}"])
+
+
+def search_result_to_html(result: dict[str, Any]) -> str:
+    rows = "\n".join(_html_row(row) for row in result.get("results") or [])
+    title = f"Search review: {result.get('search_id')}"
+    return (
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        f"<title>{_esc(title)}</title>"
+        "<style>"
+        "body{font-family:Segoe UI,Arial,sans-serif;margin:24px;color:#222}"
+        "table{border-collapse:collapse;width:100%;font-size:13px}"
+        "td,th{border:1px solid #ddd;padding:6px;vertical-align:top}"
+        "th{background:#f5f5f5;text-align:left}"
+        ".muted{color:#666}code{white-space:pre-wrap}"
+        "</style></head><body>"
+        f"<h1>{_esc(title)}</h1>"
+        "<p class='muted'>Read-only review output. No source images are served, copied, moved, or modified. No decisions are written.</p>"
+        f"<p>Status: {_esc(result.get('status'))}; returned: {_esc(result.get('returned'))}; scanned: {_esc(result.get('scanned'))}; database_written: {_esc(result.get('database_written'))}</p>"
+        "<table><thead><tr><th>Score</th><th>File</th><th>Reason</th><th>Metadata</th></tr></thead><tbody>"
+        f"{rows}"
+        "</tbody></table></body></html>"
+    )
+
+
+def _global_similarity(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dict[str, Any]) -> dict[str, Any]:
+    if opts.candidate_limit is None:
+        return _blocked(opts, capability, ["candidate_limit is required for exact embedding similarity scans"])
+    source = _global_embedding_source(db)
+    if source is None:
+        return _blocked(opts, capability, ["No populated global image embedding table is available"])
+    return _embedding_similarity(db, opts, capability, source)
+
+
+def _region_similarity(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dict[str, Any], *, mode: str) -> dict[str, Any]:
+    if opts.candidate_limit is None:
+        return _blocked(opts, capability, ["candidate_limit is required for exact embedding similarity scans"])
+    if not _has_table(db, "region_embeddings") or not _has_table(db, "image_regions"):
+        return _blocked(opts, capability, ["missing object: region_embeddings", "missing object: image_regions"])
+    region_types = ("person", "full_person", "body", "body_crop", "upper_body", "torso", "outfit")
+    region_type_sql = "(" + ",".join(f"'{region_type}'" for region_type in region_types) + ")"
+    source = {
+        "kind": mode,
+        "embedding_table": "region_embeddings",
+        "id_column": "region_id",
+        "model_column": "model_name",
+        "status_column": "status",
+        "join_sql": "JOIN image_regions ir ON ir.region_id = re.region_id JOIN files f ON f.file_id = ir.file_id",
+        "alias": "re",
+        "file_id_expr": "ir.file_id",
+        "extra_select": (
+            "ir.region_id, ir.region_type, ir.confidence AS region_confidence, "
+            "ir.bbox_x1, ir.bbox_y1, ir.bbox_x2, ir.bbox_y2, ir.source_width, ir.source_height"
+        ),
+        "where_sql": f"ir.region_type IN {region_type_sql}",
+        "anchor_missing_reason": (
+            "Anchor outfit/body-region embedding was not found. Track A does not use face-region embeddings "
+            "as outfit evidence and does not generate new region embeddings."
+        ),
+    }
+    return _embedding_similarity(db, opts, capability, source)
+
+
+def _pose_similarity(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dict[str, Any]) -> dict[str, Any]:
+    return _blocked(
+        opts,
+        capability,
+        [
+            "pose_similarity_search needs a persisted pose embedding or similarity source. "
+            "Track A does not synthesize similarity from pose labels or run pose generation jobs."
+        ],
+    )
+
+
+def _body_framing(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dict[str, Any]) -> dict[str, Any]:
+    if not _has_table(db, "pose_derived_person_metrics"):
+        return _blocked(opts, capability, ["missing object: pose_derived_person_metrics"])
+    where = ["1=1"]
+    params: list[Any] = []
+    _append_file_filters(where, params, opts, "f")
+    if opts.min_score is not None:
+        where.append("COALESCE(pm.visible_body_coverage, pm.overall_confidence, 0) >= ?")
+        params.append(float(opts.min_score))
+    if opts.max_score is not None:
+        where.append("COALESCE(pm.visible_body_coverage, pm.overall_confidence, 0) <= ?")
+        params.append(float(opts.max_score))
+    params.extend([opts.limit, opts.offset])
+    rows = db.fetch_all(
+        f"""
+        SELECT pm.*, f.path, f.root_name, f.relative_path, f.parent_folder, f.filename,
+               f.width, f.height, f.missing
+        FROM pose_derived_person_metrics pm
+        JOIN files f ON f.file_id = pm.file_id
+        WHERE {" AND ".join(where)}
+        ORDER BY COALESCE(pm.visible_body_coverage, pm.overall_confidence, 0) DESC, pm.file_id
+        LIMIT ? OFFSET ?
+        """,
+        params,
+    )
+    results = [
+        _result_payload(
+            row,
+            score=_coalesce_float(row, "visible_body_coverage", "overall_confidence"),
+            reason="Stored pose_derived_person_metrics indicate usable body framing.",
+            metadata=_body_metadata(row),
+        )
+        for row in rows
+    ]
+    return _complete(opts, capability, results, scanned=len(rows), method="read_only_body_framing")
+
+
+def _person_bbox(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dict[str, Any]) -> dict[str, Any]:
+    if _has_table(db, "image_regions"):
+        return _image_region_bbox(db, opts, capability)
+    if _has_table(db, "pose_derived_regions"):
+        return _pose_region_bbox(db, opts, capability)
+    return _blocked(opts, capability, ["missing object: image_regions", "missing object: pose_derived_regions"])
+
+
+def _full_body(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dict[str, Any]) -> dict[str, Any]:
+    if not _has_table(db, "pose_derived_person_metrics"):
+        return _blocked(opts, capability, ["missing object: pose_derived_person_metrics"])
+    where = ["COALESCE(pm.usable_for_full_person, 0) = 1"]
+    params: list[Any] = []
+    _append_file_filters(where, params, opts, "f")
+    if opts.min_score is not None:
+        where.append("COALESCE(pm.overall_confidence, pm.confidence_coverage, 0) >= ?")
+        params.append(float(opts.min_score))
+    params.extend([opts.limit, opts.offset])
+    rows = db.fetch_all(
+        f"""
+        SELECT pm.*, f.path, f.root_name, f.relative_path, f.parent_folder, f.filename,
+               f.width, f.height, f.missing
+        FROM pose_derived_person_metrics pm
+        JOIN files f ON f.file_id = pm.file_id
+        WHERE {" AND ".join(where)}
+        ORDER BY COALESCE(pm.overall_confidence, pm.confidence_coverage, 0) DESC, pm.file_id
+        LIMIT ? OFFSET ?
+        """,
+        params,
+    )
+    results = [
+        _result_payload(
+            row,
+            score=_coalesce_float(row, "overall_confidence", "confidence_coverage"),
+            reason="Stored person metrics mark this person instance usable for full-body review.",
+            metadata=_body_metadata(row),
+        )
+        for row in rows
+    ]
+    return _complete(opts, capability, results, scanned=len(rows), method="read_only_full_body_candidates")
+
+
+def _body_crop(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dict[str, Any]) -> dict[str, Any]:
+    if not _has_table(db, "pose_derived_regions"):
+        return _blocked(opts, capability, ["missing object: pose_derived_regions"])
+    where = ["COALESCE(pr.region_usable, 0) = 1"]
+    params: list[Any] = []
+    _append_file_filters(where, params, opts, "f")
+    params.extend([opts.limit, opts.offset])
+    rows = db.fetch_all(
+        f"""
+        SELECT pr.*, f.path, f.root_name, f.relative_path, f.parent_folder, f.filename,
+               f.width, f.height, f.missing
+        FROM pose_derived_regions pr
+        JOIN files f ON f.file_id = pr.file_id
+        WHERE {" AND ".join(where)}
+        ORDER BY COALESCE(pr.anchor_confidence, 0) DESC, pr.file_id
+        LIMIT ? OFFSET ?
+        """,
+        params,
+    )
+    results = [
+        _result_payload(
+            row,
+            score=_coalesce_float(row, "anchor_confidence"),
+            reason="Stored pose_derived_regions mark this body region usable.",
+            metadata=_region_metadata(row),
+        )
+        for row in rows
+    ]
+    return _complete(opts, capability, results, scanned=len(rows), method="read_only_body_crop_candidates")
+
+
+def _watermark_filter(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dict[str, Any]) -> dict[str, Any]:
+    if not _has_table(db, "watermark_annotations"):
+        return _blocked(opts, capability, ["missing object: watermark_annotations"])
+    where = ["1=1"]
+    params: list[Any] = []
+    _append_file_filters(where, params, opts, "f")
+    if opts.min_score is not None:
+        where.append("COALESCE(w.confidence, 0) >= ?")
+        params.append(float(opts.min_score))
+    if opts.max_score is not None:
+        where.append("COALESCE(w.confidence, 0) <= ?")
+        params.append(float(opts.max_score))
+    params.extend([opts.limit, opts.offset])
+    rows = db.fetch_all(
+        f"""
+        SELECT w.*, f.path, f.root_name, f.relative_path, f.parent_folder, f.filename,
+               f.width, f.height, f.missing
+        FROM watermark_annotations w
+        JOIN files f ON f.file_id = w.file_id
+        WHERE {" AND ".join(where)}
+        ORDER BY COALESCE(w.confidence, 0) DESC, w.file_id
+        LIMIT ? OFFSET ?
+        """,
+        params,
+    )
+    results = [
+        _result_payload(
+            row,
+            score=_coalesce_float(row, "confidence"),
+            reason="Existing watermark annotation matched the requested threshold.",
+            metadata={
+                "tag": row.get("tag"),
+                "status": row.get("status"),
+                "source": row.get("source"),
+                "confidence": row.get("confidence"),
+                "bbox": _bbox(row, "bbox_x", "bbox_y", "bbox_w", "bbox_h"),
+                "threshold": {"min_score": opts.min_score, "max_score": opts.max_score},
+            },
+        )
+        for row in rows
+    ]
+    return _complete(opts, capability, results, scanned=len(rows), method="read_only_watermark_filter")
+
+
+def _label_propagation_queue(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dict[str, Any]) -> dict[str, Any]:
+    if not opts.seed_tag:
+        return {
+            **_blocked(opts, capability, ["seed_tag is required for read-only label_propagation_queue execution"]),
+            "status": "partially_available",
+        }
+    source = _global_embedding_source(db)
+    if source is None or not _has_table(db, "image_tags"):
+        return _blocked(opts, capability, ["image_tags and a populated global image embedding table are required"])
+    if opts.candidate_limit is None:
+        return _blocked(opts, capability, ["candidate_limit is required for read-only label propagation candidate scans"])
+    anchors = _tag_seed_files(db, opts.seed_tag, source, limit=5)
+    if not anchors:
+        return _blocked(opts, capability, [f"No seed files found for seed_tag={opts.seed_tag!r}"])
+    rows = _embedding_candidate_rows(db, opts, source, anchor_ids={int(row["file_id"]) for row in anchors})
+    anchor_vectors = []
+    for row in anchors:
+        try:
+            anchor_vectors.append(normalize(decode_float32_vector(row["embedding"], int(row["embedding_dim"] or 0))))
+        except ValueError:
+            continue
+    if not anchor_vectors:
+        return _blocked(opts, capability, ["No usable seed embeddings found"])
+    scored = []
+    for row in rows:
+        try:
+            candidate = normalize(decode_float32_vector(row["embedding"], int(row["embedding_dim"] or 0)))
+        except ValueError:
+            continue
+        score = max(cosine_similarity(anchor, candidate) for anchor in anchor_vectors)
+        if opts.min_similarity is not None and score < float(opts.min_similarity):
+            continue
+        scored.append((score, row))
+    scored.sort(key=lambda item: (item[0], -int(item[1].get("file_id") or 0)), reverse=True)
+    results = [
+        _result_payload(
+            row,
+            score=score,
+            reason="Read-only candidate for label propagation based on existing tag seeds and image embeddings; no label is written.",
+            metadata={
+                "seed_tag": opts.seed_tag,
+                "seed_file_ids": [int(anchor["file_id"]) for anchor in anchors],
+                "score_basis": "max_seed_embedding_cosine",
+                "embedding_source": source["embedding_table"],
+                "database_written": False,
+            },
+        )
+        for score, row in _diversify(scored, opts)[: opts.limit]
+    ]
+    return _complete(opts, capability, results, scanned=len(rows), method="read_only_label_propagation_candidates")
+
+
+def _embedding_similarity(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dict[str, Any], source: dict[str, str]) -> dict[str, Any]:
+    if opts.anchor_file_id is None and not opts.anchor_path:
+        return _blocked(opts, capability, ["anchor_file_id or anchor_path is required for similarity execution"])
+    anchor = _load_embedding_anchor(db, opts, source)
+    if anchor is None:
+        return _blocked(
+            opts,
+            capability,
+            [source.get("anchor_missing_reason") or "Anchor embedding was not found in the selected embedding source"],
+        )
+    try:
+        anchor_vec = normalize(decode_float32_vector(anchor["embedding"], int(anchor["embedding_dim"] or 0)))
+    except ValueError as exc:
+        return _blocked(opts, capability, [f"Anchor embedding is malformed: {exc}"])
+    rows = _embedding_candidate_rows(db, opts, source, anchor_ids={int(anchor["file_id"])})
+    scored = []
+    warnings: list[str] = []
+    for row in rows:
+        try:
+            candidate_vec = normalize(decode_float32_vector(row["embedding"], int(row["embedding_dim"] or 0)))
+        except ValueError as exc:
+            warnings.append(f"Skipped malformed embedding for file_id={row.get('file_id')}: {exc}")
+            continue
+        score = cosine_similarity(anchor_vec, candidate_vec)
+        if opts.min_similarity is not None and score < float(opts.min_similarity):
+            continue
+        if opts.max_similarity is not None and score > float(opts.max_similarity):
+            continue
+        scored.append((score, row))
+    scored.sort(key=lambda item: (item[0], -int(item[1].get("file_id") or 0)), reverse=True)
+    results = [
+        _result_payload(
+            row,
+            score=score,
+            reason="Exact cosine similarity over an existing embedding table.",
+            metadata={
+                "embedding_source": source["embedding_table"],
+                "embedding_model": row.get("embedding_model"),
+                "embedding_model_version": row.get("embedding_model_version"),
+                "embedding_dim": row.get("embedding_dim"),
+                "source_kind": source["kind"],
+                **_region_metadata(row),
+            },
+        )
+        for score, row in _diversify(scored, opts)[: opts.limit]
+    ]
+    payload = _complete(opts, capability, results, scanned=len(rows), method=f"read_only_exact_cosine_{source['kind']}")
+    payload["anchor"] = _result_payload(anchor, score=None, reason="Anchor embedding", metadata={"embedding_source": source["embedding_table"]})
+    payload["warnings"] = warnings[:20]
+    return payload
+
+
+def _global_embedding_source(db: ReadOnlySQLite) -> dict[str, str] | None:
+    if _has_populated_embedding(db, "file_visual_embeddings", "embedding", "status"):
+        return {
+            "kind": "global_image",
+            "embedding_table": "file_visual_embeddings",
+            "alias": "e",
+            "id_column": "file_id",
+            "model_column": "model_name",
+            "version_column": "model_version",
+            "status_column": "status",
+            "file_id_expr": "e.file_id",
+            "join_sql": "JOIN files f ON f.file_id = e.file_id",
+            "extra_select": "NULL AS region_id, NULL AS region_type, NULL AS region_confidence",
+        }
+    if _has_populated_embedding(db, "image_embeddings", "embedding", "status"):
+        return {
+            "kind": "global_image",
+            "embedding_table": "image_embeddings",
+            "alias": "e",
+            "id_column": "file_id",
+            "model_column": "model",
+            "version_column": "",
+            "status_column": "status",
+            "file_id_expr": "e.file_id",
+            "join_sql": "JOIN files f ON f.file_id = e.file_id",
+            "extra_select": "NULL AS region_id, NULL AS region_type, NULL AS region_confidence",
+        }
+    return None
+
+
+def _load_embedding_anchor(db: ReadOnlySQLite, opts: SearchExecutionOptions, source: dict[str, str]) -> dict[str, Any] | None:
+    alias = source["alias"]
+    where = [f"{alias}.embedding IS NOT NULL"]
+    if source.get("where_sql"):
+        where.append(source["where_sql"])
+    params: list[Any] = []
+    if opts.anchor_file_id is not None:
+        where.append("f.file_id = ?")
+        params.append(int(opts.anchor_file_id))
+    else:
+        where.append("f.path = ?")
+        params.append(opts.anchor_path)
+    return db.fetch_one(_embedding_sql(source, where, limit_sql="LIMIT 1"), params)
+
+
+def _embedding_candidate_rows(
+    db: ReadOnlySQLite,
+    opts: SearchExecutionOptions,
+    source: dict[str, str],
+    *,
+    anchor_ids: set[int],
+) -> list[dict[str, Any]]:
+    alias = source["alias"]
+    where = [f"{alias}.embedding IS NOT NULL"]
+    if source.get("where_sql"):
+        where.append(source["where_sql"])
+    params: list[Any] = []
+    if anchor_ids:
+        placeholders = ",".join("?" for _ in anchor_ids)
+        where.append(f"f.file_id NOT IN ({placeholders})")
+        params.extend(sorted(anchor_ids))
+    _append_file_filters(where, params, opts, "f")
+    if opts.unassigned_only and _has_table(db, "file_identity_links"):
+        where.append("NOT EXISTS (SELECT 1 FROM file_identity_links fil WHERE fil.file_id = f.file_id)")
+    params.append(opts.candidate_limit or opts.limit)
+    return db.fetch_all(_embedding_sql(source, where, limit_sql="LIMIT ?"), params)
+
+
+def _embedding_sql(source: dict[str, str], where: Sequence[str], *, limit_sql: str) -> str:
+    alias = source["alias"]
+    model_version = (
+        f"{alias}.{source['version_column']} AS embedding_model_version"
+        if source.get("version_column")
+        else "NULL AS embedding_model_version"
+    )
+    return f"""
+        SELECT {source["file_id_expr"]} AS file_id, f.path, f.root_name, f.relative_path,
+               f.parent_folder, f.filename, f.width, f.height, f.missing,
+               {alias}.embedding, {alias}.embedding_dim,
+               {alias}.{source["model_column"]} AS embedding_model,
+               {model_version},
+               {source["extra_select"]}
+        FROM {source["embedding_table"]} {alias}
+        {source["join_sql"]}
+        WHERE {" AND ".join(where)}
+        ORDER BY {source["file_id_expr"]}
+        {limit_sql}
+    """
+
+
+def _image_region_bbox(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dict[str, Any]) -> dict[str, Any]:
+    where = ["ir.region_type IN ('person', 'full_person', 'body', 'body_crop', 'upper_body', 'torso')"]
+    params: list[Any] = []
+    _append_file_filters(where, params, opts, "f")
+    params.extend([opts.limit, opts.offset])
+    rows = db.fetch_all(
+        f"""
+        SELECT ir.*, f.path, f.root_name, f.relative_path, f.parent_folder, f.filename,
+               f.width, f.height, f.missing
+        FROM image_regions ir
+        JOIN files f ON f.file_id = ir.file_id
+        WHERE {" AND ".join(where)}
+        ORDER BY COALESCE(ir.confidence, 0) DESC, ir.file_id
+        LIMIT ? OFFSET ?
+        """,
+        params,
+    )
+    results = [
+        _result_payload(
+            row,
+            score=_coalesce_float(row, "confidence"),
+            reason="Stored image_regions person/body bounding box is available.",
+            metadata=_image_region_metadata(row),
+        )
+        for row in rows
+    ]
+    return _complete(opts, capability, results, scanned=len(rows), method="read_only_person_bbox")
+
+
+def _pose_region_bbox(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dict[str, Any]) -> dict[str, Any]:
+    where = ["1=1"]
+    params: list[Any] = []
+    _append_file_filters(where, params, opts, "f")
+    params.extend([opts.limit, opts.offset])
+    rows = db.fetch_all(
+        f"""
+        SELECT pr.*, f.path, f.root_name, f.relative_path, f.parent_folder, f.filename,
+               f.width, f.height, f.missing
+        FROM pose_derived_regions pr
+        JOIN files f ON f.file_id = pr.file_id
+        WHERE {" AND ".join(where)}
+        ORDER BY COALESCE(pr.anchor_confidence, 0) DESC, pr.file_id
+        LIMIT ? OFFSET ?
+        """,
+        params,
+    )
+    results = [
+        _result_payload(
+            row,
+            score=_coalesce_float(row, "anchor_confidence"),
+            reason="Stored pose_derived_regions bounding box is available.",
+            metadata=_region_metadata(row),
+        )
+        for row in rows
+    ]
+    return _complete(opts, capability, results, scanned=len(rows), method="read_only_pose_region_bbox")
+
+
+def _tag_seed_files(db: ReadOnlySQLite, seed_tag: str, source: dict[str, str], *, limit: int) -> list[dict[str, Any]]:
+    alias = source["alias"]
+    params: list[Any] = [seed_tag, seed_tag, limit]
+    return db.fetch_all(
+        _embedding_sql(
+            source,
+            [
+                f"{alias}.embedding IS NOT NULL",
+                "f.file_id IN (SELECT file_id FROM image_tags WHERE tag_norm = ? OR tag = ?)",
+            ],
+            limit_sql="LIMIT ?",
+        ),
+        params,
+    )
+
+
+def _append_file_filters(where: list[str], params: list[Any], opts: SearchExecutionOptions, file_alias: str) -> None:
+    if opts.root_ids:
+        placeholders = ",".join("?" for _ in opts.root_ids)
+        where.append(f"{file_alias}.root_name IN ({placeholders})")
+        params.extend(opts.root_ids)
+    if opts.path_filter:
+        where.append(f"{file_alias}.relative_path LIKE ?")
+        params.append(f"%{opts.path_filter}%")
+    if opts.folder_filter:
+        where.append(f"{file_alias}.parent_folder LIKE ?")
+        params.append(f"%{opts.folder_filter}%")
+    if opts.require_file_exists:
+        where.append(f"{file_alias}.path IS NOT NULL")
+        where.append(f"{file_alias}.path != ''")
+        where.append(f"COALESCE({file_alias}.missing, 0) = 0")
+    elif not opts.include_missing_files:
+        where.append(f"COALESCE({file_alias}.missing, 0) = 0")
+
+
+def _diversify(scored: Sequence[tuple[float, dict[str, Any]]], opts: SearchExecutionOptions) -> list[tuple[float, dict[str, Any]]]:
+    if not (opts.diversify_by_folder or opts.diversify_by_person):
+        return list(scored)
+    selected: list[tuple[float, dict[str, Any]]] = []
+    seen: set[tuple[Any, ...]] = set()
+    for score, row in scored:
+        group: tuple[Any, ...]
+        if opts.diversify_by_folder:
+            group = ("folder", row.get("root_name"), row.get("parent_folder"))
+        else:
+            group = ("file", row.get("file_id"))
+        if group in seen:
+            continue
+        seen.add(group)
+        selected.append((score, row))
+        if len(selected) >= opts.limit:
+            return selected
+    if len(selected) < opts.limit:
+        selected_ids = {int(row.get("file_id") or -1) for _, row in selected}
+        for item in scored:
+            file_id = int(item[1].get("file_id") or -1)
+            if file_id not in selected_ids:
+                selected.append(item)
+            if len(selected) >= opts.limit:
+                break
+    return selected
+
+
+def _has_table(db: ReadOnlySQLite, name: str) -> bool:
+    return db.table_exists(name)
+
+
+def _has_populated_embedding(db: ReadOnlySQLite, table: str, embedding_col: str, status_col: str) -> bool:
+    if not db.table_exists(table):
+        return False
+    row = db.fetch_one(
+        f"""
+        SELECT 1 AS present
+        FROM {quote_identifier(table)}
+        WHERE {quote_identifier(embedding_col)} IS NOT NULL
+          AND COALESCE({quote_identifier(status_col)}, 'ready') NOT IN ('read_error', 'error', 'failed', 'missing')
+        LIMIT 1
+        """
+    )
+    return row is not None
+
+
+def _result_payload(row: dict[str, Any], *, score: float | None, reason: str, metadata: dict[str, Any]) -> dict[str, Any]:
+    file_id = row.get("file_id")
+    return {
+        "file_id": int(file_id) if file_id is not None else None,
+        "path": row.get("path"),
+        "root_id": row.get("root_name"),
+        "root_name": row.get("root_name"),
+        "relative_path": row.get("relative_path"),
+        "parent_folder": row.get("parent_folder"),
+        "filename": row.get("filename"),
+        "display_path": display_path(row.get("root_name"), row.get("relative_path"), row.get("path")),
+        "width": row.get("width"),
+        "height": row.get("height"),
+        "missing": row.get("missing"),
+        "score": score,
+        "similarity": score,
+        "reason": reason,
+        "metadata": {key: value for key, value in metadata.items() if value is not None},
+    }
+
+
+def _complete(
+    opts: SearchExecutionOptions,
+    capability: dict[str, Any],
+    results: list[dict[str, Any]],
+    *,
+    scanned: int,
+    method: str,
+) -> dict[str, Any]:
+    return {
+        "search_id": opts.search_id,
+        "status": "ok",
+        "capability_status": capability.get("status"),
+        "method": method,
+        "read_only": True,
+        "database_written": False,
+        "writes_to": [],
+        "limit": opts.limit,
+        "offset": opts.offset,
+        "candidate_limit": opts.candidate_limit,
+        "scanned": scanned,
+        "returned": len(results),
+        "parameters": _public_options(opts),
+        "results": results,
+        "blocked_reasons": [],
+    }
+
+
+def _blocked(opts: SearchExecutionOptions, capability: dict[str, Any] | None, reasons: Sequence[str]) -> dict[str, Any]:
+    return {
+        "search_id": opts.search_id,
+        "status": "blocked",
+        "capability_status": capability.get("status") if capability else "unknown",
+        "method": None,
+        "read_only": True,
+        "database_written": False,
+        "writes_to": [],
+        "limit": opts.limit,
+        "offset": opts.offset,
+        "candidate_limit": opts.candidate_limit,
+        "scanned": 0,
+        "returned": 0,
+        "parameters": _public_options(opts),
+        "results": [],
+        "blocked_reasons": list(reasons),
+        "capability": capability,
+    }
+
+
+def _public_options(opts: SearchExecutionOptions) -> dict[str, Any]:
+    payload = asdict(opts)
+    payload["root_ids"] = list(opts.root_ids)
+    return payload
+
+
+def _body_metadata(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "person_instance_id": row.get("person_instance_id"),
+        "candidate_id": row.get("candidate_id"),
+        "bbox": _bbox(row, "person_box_x1", "person_box_y1", "person_box_x2", "person_box_y2"),
+        "person_box_area_ratio": row.get("person_box_area_ratio"),
+        "pose_label": row.get("pose_label"),
+        "viewpoint_label": row.get("viewpoint_label"),
+        "coverage_label": row.get("coverage_label"),
+        "pose_usable": row.get("pose_usable"),
+        "usable_for_full_person": row.get("usable_for_full_person"),
+        "visible_body_coverage": row.get("visible_body_coverage"),
+        "overall_confidence": row.get("overall_confidence"),
+    }
+
+
+def _image_region_metadata(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "region_id": row.get("region_id"),
+        "region_type": row.get("region_type"),
+        "region_index": row.get("region_index"),
+        "detector_model": row.get("detector_model"),
+        "confidence": row.get("confidence"),
+        "bbox": _bbox(row, "bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2"),
+        "bbox_coordinate_type": row.get("bbox_coordinate_type"),
+        "source_width": row.get("source_width"),
+        "source_height": row.get("source_height"),
+    }
+
+
+def _region_metadata(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "region_id": row.get("region_id") or row.get("derived_region_id"),
+        "region_type": row.get("region_type"),
+        "region_confidence": row.get("region_confidence"),
+        "bbox": _bbox(row, "x1", "y1", "x2", "y2") or _bbox(row, "bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2"),
+        "crop_width": row.get("crop_width"),
+        "crop_height": row.get("crop_height"),
+        "region_visible": row.get("region_visible"),
+        "region_truncated": row.get("region_truncated"),
+        "region_usable": row.get("region_usable"),
+        "usable_for_embedding": row.get("usable_for_embedding"),
+        "anchor_confidence": row.get("anchor_confidence"),
+    }
+
+
+def _coalesce_float(row: dict[str, Any], *keys: str) -> float | None:
+    for key in keys:
+        value = row.get(key)
+        if value is not None:
+            return float(value)
+    return None
+
+
+def _bbox(row: dict[str, Any], x1: str, y1: str, x2: str, y2: str) -> dict[str, Any] | None:
+    values = [row.get(x1), row.get(y1), row.get(x2), row.get(y2)]
+    if all(value is None for value in values):
+        return None
+    return {"x1": values[0], "y1": values[1], "x2": values[2], "y2": values[3]}
+
+
+def _html_row(row: dict[str, Any]) -> str:
+    return (
+        "<tr>"
+        f"<td>{_esc(row.get('score'))}</td>"
+        f"<td><strong>{_esc(row.get('display_path'))}</strong><br><span class='muted'>{_esc(row.get('path'))}</span></td>"
+        f"<td>{_esc(row.get('reason'))}</td>"
+        f"<td><code>{_json(row.get('metadata'))}</code></td>"
+        "</tr>"
+    )
+
+
+def _esc(value: Any) -> str:
+    return html.escape(str(value if value is not None else ""))
+
+
+def _json(value: Any) -> str:
+    return html.escape(json.dumps(value or {}, ensure_ascii=True, sort_keys=True, default=str))
