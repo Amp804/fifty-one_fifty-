@@ -16,6 +16,7 @@ from library_manager.api import (
     providers,
     relocation,
     roots,
+    search,
     schema,
     tag_audit,
 )
@@ -30,6 +31,7 @@ def create_app() -> FastAPI:
     app.include_router(health.router)
     app.include_router(environment.router)
     app.include_router(schema.router)
+    app.include_router(search.router)
     app.include_router(models.router)
     app.include_router(providers.router)
     app.include_router(roots.router)

@@ -112,7 +112,11 @@ Non-idempotent POST requests must not be retried unless `operation_id` makes the
 - `GET /schema/summary`
 - `GET /schema/objects/{name}`
 - `GET /schema/columns?pattern=...`
+- `GET /search/capabilities`
+- `GET /search/capabilities/{search_id}`
 - `GET /models/inventory`
+
+`/search/capabilities` is a read-only Search Capability Inventory. It inspects the live SQLite schema and reports which search modes are currently available, partially available, or blocked by missing tables, columns, scores, embeddings, flags, or audit tables. It is a registry only; it does not implement SQL FTS/tag search, generate embeddings or scores, create ANN/vector caches, or write source media, metadata, identity, tag, caption, sidecar, or SQLite rows.
 
 ### Providers And Routing
 
