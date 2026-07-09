@@ -9,6 +9,7 @@ Implemented:
 - read-only FastAPI/OpenAPI service over authoritative SQLite;
 - strict production SQLite read-only adapter using URI `mode=ro` and `PRAGMA query_only=ON`;
 - root, file, schema, processing, People evidence, duplicate, dataset, model inventory, provider, routing, relocation, and face-search endpoints;
+- read-only Search Capability Inventory endpoints for available, partial, and blocked search modes;
 - deterministic exact-cosine face search over existing Buffalo-L embeddings;
 - read-only compatible-face search using configurable exact-cosine similarity bands;
 - batched exact face-search filter evidence retrieval without per-candidate duplicate-family lookups;
