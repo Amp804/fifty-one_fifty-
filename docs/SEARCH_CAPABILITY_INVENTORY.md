@@ -62,6 +62,18 @@ An explicit database can be inspected with:
 python tools\inspect_search_capabilities.py --db-path path\to\library.sqlite
 ```
 
+## Track A Execution
+
+The inventory is still the source for capability status. A separate read-only execution layer now exists for the focused Track A modes:
+
+```text
+GET /search/execute/{search_id}
+GET /search/review/{search_id}.html
+python tools\run_search_capability.py SEARCH_ID --profile fixture --summary
+```
+
+Execution remains conservative. It uses existing embeddings, scores, flags, and annotations only; requires explicit `candidate_limit` for exact similarity scans; and returns blocked responses when a profile lacks a suitable source. For example, pose labels alone do not create pose similarity scores, and face-region embeddings are not used as outfit evidence.
+
 ## How To Read Status
 
 `available` means required tables and columns exist. It does not mean a polished UI or optimized endpoint exists for that search. Some available modes are currently data capabilities rather than finished workflows.

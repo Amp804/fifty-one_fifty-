@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 import logging
@@ -65,11 +66,11 @@ class ReadOnlySQLite:
         return conn
 
     def is_query_only(self) -> bool:
-        with self.connect() as conn:
+        with closing(self.connect()) as conn:
             return int(conn.execute("PRAGMA query_only").fetchone()[0]) == 1
 
     def execute_write_for_test(self, sql: str, params: Sequence[Any] = ()) -> None:
-        with self.connect() as conn:
+        with closing(self.connect()) as conn:
             conn.execute(sql, tuple(params))
 
     def fetch_all(
@@ -84,7 +85,7 @@ class ReadOnlySQLite:
             sql = f"SELECT * FROM ({sql}) LIMIT ?"
             params = [*params, int(limit)]
         start = time.monotonic()
-        with self.connect() as conn:
+        with closing(self.connect()) as conn:
             self._install_progress_handler(conn, start)
             try:
                 rows = conn.execute(sql, tuple(params)).fetchall()
@@ -113,7 +114,7 @@ class ReadOnlySQLite:
         self._ensure_read_sql(sql)
         start = time.monotonic()
         row_count = 0
-        with self.connect() as conn:
+        with closing(self.connect()) as conn:
             self._install_progress_handler(conn, start)
             try:
                 cursor = conn.execute(sql, tuple(params))

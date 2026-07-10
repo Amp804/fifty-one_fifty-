@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import HTMLResponse
 
+from library_manager.search_execution import SearchExecutionOptions, execute_search, search_result_to_html
 from library_manager.search_capabilities import get_search_capability, search_capability_registry
 
 from .deps import get_db
@@ -22,3 +24,156 @@ def capability(search_id: str, profile: str = Query("production", pattern="^(pro
     if item is None:
         raise HTTPException(status_code=404, detail="Search capability not found")
     return envelope(item)
+
+
+@router.get("/execute/{search_id}")
+def execute(
+    search_id: str,
+    profile: str = Query("production", pattern="^(production|fixture)$"),
+    anchor_file_id: int | None = Query(None),
+    anchor_path: str | None = Query(None),
+    root_id: str | None = Query(None),
+    root_ids: list[str] | None = Query(None),
+    path_filter: str | None = Query(None),
+    folder_filter: str | None = Query(None),
+    limit: int = Query(25, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    candidate_limit: int | None = Query(None, ge=1, le=10000),
+    min_similarity: float | None = Query(None, ge=-1.0, le=1.0),
+    max_similarity: float | None = Query(None, ge=-1.0, le=1.0),
+    min_score: float | None = Query(None),
+    max_score: float | None = Query(None),
+    require_file_exists: bool = Query(False),
+    include_missing_files: bool = Query(False),
+    diversify_by_folder: bool = Query(False),
+    diversify_by_person: bool = Query(False),
+    unassigned_only: bool = Query(False),
+    seed_tag: str | None = Query(None),
+):
+    result = execute_search(
+        get_db(profile),
+        _options(
+            search_id=search_id,
+            anchor_file_id=anchor_file_id,
+            anchor_path=anchor_path,
+            root_id=root_id,
+            root_ids=root_ids,
+            path_filter=path_filter,
+            folder_filter=folder_filter,
+            limit=limit,
+            offset=offset,
+            candidate_limit=candidate_limit,
+            min_similarity=min_similarity,
+            max_similarity=max_similarity,
+            min_score=min_score,
+            max_score=max_score,
+            require_file_exists=require_file_exists,
+            include_missing_files=include_missing_files,
+            diversify_by_folder=diversify_by_folder,
+            diversify_by_person=diversify_by_person,
+            unassigned_only=unassigned_only,
+            seed_tag=seed_tag,
+        ),
+    )
+    return envelope(result)
+
+
+@router.get("/review/{search_id}.html", response_class=HTMLResponse)
+def review_html(
+    search_id: str,
+    profile: str = Query("production", pattern="^(production|fixture)$"),
+    anchor_file_id: int | None = Query(None),
+    anchor_path: str | None = Query(None),
+    root_id: str | None = Query(None),
+    root_ids: list[str] | None = Query(None),
+    path_filter: str | None = Query(None),
+    folder_filter: str | None = Query(None),
+    limit: int = Query(25, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    candidate_limit: int | None = Query(None, ge=1, le=10000),
+    min_similarity: float | None = Query(None, ge=-1.0, le=1.0),
+    max_similarity: float | None = Query(None, ge=-1.0, le=1.0),
+    min_score: float | None = Query(None),
+    max_score: float | None = Query(None),
+    require_file_exists: bool = Query(False),
+    include_missing_files: bool = Query(False),
+    diversify_by_folder: bool = Query(False),
+    diversify_by_person: bool = Query(False),
+    unassigned_only: bool = Query(False),
+    seed_tag: str | None = Query(None),
+):
+    result = execute_search(
+        get_db(profile),
+        _options(
+            search_id=search_id,
+            anchor_file_id=anchor_file_id,
+            anchor_path=anchor_path,
+            root_id=root_id,
+            root_ids=root_ids,
+            path_filter=path_filter,
+            folder_filter=folder_filter,
+            limit=limit,
+            offset=offset,
+            candidate_limit=candidate_limit,
+            min_similarity=min_similarity,
+            max_similarity=max_similarity,
+            min_score=min_score,
+            max_score=max_score,
+            require_file_exists=require_file_exists,
+            include_missing_files=include_missing_files,
+            diversify_by_folder=diversify_by_folder,
+            diversify_by_person=diversify_by_person,
+            unassigned_only=unassigned_only,
+            seed_tag=seed_tag,
+        ),
+    )
+    return search_result_to_html(result)
+
+
+def _options(
+    *,
+    search_id: str,
+    anchor_file_id: int | None,
+    anchor_path: str | None,
+    root_id: str | None,
+    root_ids: list[str] | None,
+    path_filter: str | None,
+    folder_filter: str | None,
+    limit: int,
+    offset: int,
+    candidate_limit: int | None,
+    min_similarity: float | None,
+    max_similarity: float | None,
+    min_score: float | None,
+    max_score: float | None,
+    require_file_exists: bool,
+    include_missing_files: bool,
+    diversify_by_folder: bool,
+    diversify_by_person: bool,
+    unassigned_only: bool,
+    seed_tag: str | None,
+) -> SearchExecutionOptions:
+    roots = [*(root_ids or [])]
+    if root_id:
+        roots.append(root_id)
+    return SearchExecutionOptions(
+        search_id=search_id,
+        anchor_file_id=anchor_file_id,
+        anchor_path=anchor_path,
+        root_ids=tuple(dict.fromkeys(roots)),
+        path_filter=path_filter,
+        folder_filter=folder_filter,
+        limit=limit,
+        offset=offset,
+        candidate_limit=candidate_limit,
+        min_similarity=min_similarity,
+        max_similarity=max_similarity,
+        min_score=min_score,
+        max_score=max_score,
+        require_file_exists=require_file_exists,
+        include_missing_files=include_missing_files,
+        diversify_by_folder=diversify_by_folder,
+        diversify_by_person=diversify_by_person,
+        unassigned_only=unassigned_only,
+        seed_tag=seed_tag,
+    )

@@ -114,9 +114,13 @@ Non-idempotent POST requests must not be retried unless `operation_id` makes the
 - `GET /schema/columns?pattern=...`
 - `GET /search/capabilities`
 - `GET /search/capabilities/{search_id}`
+- `GET /search/execute/{search_id}`
+- `GET /search/review/{search_id}.html`
 - `GET /models/inventory`
 
 `/search/capabilities` is a read-only Search Capability Inventory. It inspects the live SQLite schema and reports which search modes are currently available, partially available, or blocked by missing tables, columns, scores, embeddings, flags, or audit tables. It is a registry only; it does not implement SQL FTS/tag search, generate embeddings or scores, create ANN/vector caches, or write source media, metadata, identity, tag, caption, sidecar, or SQLite rows.
+
+`/search/execute/{search_id}` is the first read-only execution layer for the focused Track A modes documented in `docs/SEARCH_EXECUTION_TRACK_A.md`. It uses existing SQLite embeddings, scores, flags, and annotations only, returns blocked responses when a selected profile lacks the required source, and keeps expensive similarity scans bounded by explicit `candidate_limit`. `/search/review/{search_id}.html` is metadata-only review output and does not serve source images or write decisions.
 
 ### Providers And Routing
 

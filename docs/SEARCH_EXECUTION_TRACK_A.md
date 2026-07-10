@@ -1,0 +1,86 @@
+# Search Execution Track A
+
+## Purpose
+
+The Search Capability Inventory reports what the current SQLite schema and row counts can support. Track A adds a first read-only execution layer for a focused subset of those capabilities, using only data that already exists in SQLite.
+
+This layer does not generate embeddings, scores, labels, captions, crops, thumbnails, sidecars, or metadata. It opens SQLite through the existing `ReadOnlySQLite` adapter with URI `mode=ro` and `PRAGMA query_only=ON`.
+
+## API
+
+```text
+GET /search/execute/{search_id}
+GET /search/review/{search_id}.html
+```
+
+Both endpoints use the standard API envelope except the `.html` endpoint, which returns a metadata-only review table. The HTML review output shows paths, IDs, scores, thresholds, and reasons. It does not serve, copy, move, delete, rewrite, or modify source images.
+
+Common query parameters:
+
+```text
+profile=production|fixture
+anchor_file_id
+anchor_path
+root_id
+root_ids
+path_filter
+folder_filter
+limit
+offset
+candidate_limit
+min_similarity
+max_similarity
+min_score
+max_score
+include_missing_files
+diversify_by_folder
+diversify_by_person
+unassigned_only
+seed_tag
+```
+
+Similarity scans require an explicit `candidate_limit` so production work stays bounded. `limit` is capped at 100 and `candidate_limit` is capped at 10000.
+
+`require_file_exists` uses stored path and `missing` metadata only; it does not open source images or stat source paths.
+
+## CLI
+
+The CLI defaults to the synthetic fixture:
+
+```powershell
+python tools\run_search_capability.py global_image_similarity_search --profile fixture --anchor-file-id 101 --candidate-limit 10 --summary
+```
+
+Production runs are read-only and should use tiny limits while tuning:
+
+```powershell
+python tools\run_search_capability.py watermark_filter --profile production --limit 2 --summary
+```
+
+## Implemented Modes
+
+`global_image_similarity_search` uses exact cosine over existing global image embeddings. It prefers `file_visual_embeddings` when populated, otherwise `image_embeddings`.
+
+`setting_similarity_search` uses the same existing global image embedding source as a scene/setting proxy. It does not run a scene classifier.
+
+`outfit_similarity_search` uses exact cosine over `region_embeddings` joined to `image_regions`, but only for person/body/outfit-style region types. It blocks rather than using face-region embeddings as outfit evidence.
+
+`pose_similarity_search` returns a blocked response unless a persisted pose embedding or pose similarity source exists. Track A does not synthesize similarity from pose labels and does not run pose jobs.
+
+`body_framing_search` reads stored `pose_derived_person_metrics` scores and flags.
+
+`person_bbox_search` reads stored person/body bounding boxes from `image_regions`, with `pose_derived_regions` as a fallback.
+
+`full_body_candidate_search` reads stored full-body usability flags from `pose_derived_person_metrics`.
+
+`body_crop_candidate_search` reads stored usable crop regions from `pose_derived_regions`.
+
+`watermark_filter` reads stored watermark annotations and thresholds.
+
+`label_propagation_queue` is a read-only candidate proposal list. It uses existing tag seeds plus existing global image embeddings and returns `database_written=false`; it never writes proposed labels.
+
+## Boundaries
+
+Track A does not implement SQL FTS/tag-search, ANN indexes, vector caches, persistent search caches, model downloads, cloud calls, new processing jobs, source media packaging, production SQLite packaging, or `tag_audit_*` schema application.
+
+It does not write production SQLite, labels, file/person/tag/identity tables, source images, EXIF, XMP, captions, sidecars, reports, thumbnails, local config, secrets, WAL, or SHM files.
