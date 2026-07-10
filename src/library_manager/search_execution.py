@@ -37,6 +37,19 @@ SIMILARITY_SEARCH_IDS = frozenset(
 MAX_LIMIT = 100
 MAX_CANDIDATE_LIMIT = 10_000
 DEFAULT_LIMIT = 25
+BODY_CROP_REGION_TYPES = (
+    "full_person",
+    "upper_body",
+    "torso",
+    "chest",
+    "waist",
+    "pelvis_hips",
+    "pelvis_buttocks_candidate",
+    "legs",
+    "both_thighs",
+    "left_thigh",
+    "right_thigh",
+)
 
 
 @dataclass(frozen=True)
@@ -269,10 +282,27 @@ def _full_body(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dic
 def _body_crop(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dict[str, Any]) -> dict[str, Any]:
     if not _has_table(db, "pose_derived_regions"):
         return _blocked(opts, capability, ["missing object: pose_derived_regions"])
-    where = ["COALESCE(pr.region_usable, 0) = 1"]
-    params: list[Any] = []
+    region_type_placeholders = ",".join("?" for _ in BODY_CROP_REGION_TYPES)
+    where = [
+        "COALESCE(pr.region_usable, 0) = 1",
+        f"pr.region_type IN ({region_type_placeholders})",
+    ]
+    params: list[Any] = [*BODY_CROP_REGION_TYPES]
     _append_file_filters(where, params, opts, "f")
-    params.extend([opts.limit, opts.offset])
+    if not _has_body_crop_candidate(db, where, params):
+        return {
+            **_blocked(
+                opts,
+                capability,
+                [
+                    "No eligible body/person crop regions were found in pose_derived_regions. "
+                    "Face and head regions are intentionally excluded from body_crop_candidate_search."
+                ],
+            ),
+            "status": "partially_available",
+        }
+    query_params = [*params]
+    query_params.extend([opts.limit, opts.offset])
     rows = db.fetch_all(
         f"""
         SELECT pr.*, f.path, f.root_name, f.relative_path, f.parent_folder, f.filename,
@@ -280,21 +310,35 @@ def _body_crop(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dic
         FROM pose_derived_regions pr
         JOIN files f ON f.file_id = pr.file_id
         WHERE {" AND ".join(where)}
-        ORDER BY COALESCE(pr.anchor_confidence, 0) DESC, pr.file_id
+        ORDER BY COALESCE(pr.anchor_confidence, 0) DESC, pr.file_id, pr.derived_region_id
         LIMIT ? OFFSET ?
         """,
-        params,
+        query_params,
     )
     results = [
         _result_payload(
             row,
             score=_coalesce_float(row, "anchor_confidence"),
-            reason="Stored pose_derived_regions mark this body region usable.",
+            reason=f"Stored pose_derived_regions {row.get('region_type')} crop is marked usable.",
             metadata=_region_metadata(row),
         )
         for row in rows
     ]
     return _complete(opts, capability, results, scanned=len(rows), method="read_only_body_crop_candidates")
+
+
+def _has_body_crop_candidate(db: ReadOnlySQLite, where: Sequence[str], params: Sequence[Any]) -> bool:
+    row = db.fetch_one(
+        f"""
+        SELECT 1 AS present
+        FROM pose_derived_regions pr
+        JOIN files f ON f.file_id = pr.file_id
+        WHERE {" AND ".join(where)}
+        LIMIT 1
+        """,
+        params,
+    )
+    return row is not None
 
 
 def _watermark_filter(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dict[str, Any]) -> dict[str, Any]:
@@ -788,6 +832,8 @@ def _region_metadata(row: dict[str, Any]) -> dict[str, Any]:
         "bbox": _bbox(row, "x1", "y1", "x2", "y2") or _bbox(row, "bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2"),
         "crop_width": row.get("crop_width"),
         "crop_height": row.get("crop_height"),
+        "source_width": row.get("source_width"),
+        "source_height": row.get("source_height"),
         "region_visible": row.get("region_visible"),
         "region_truncated": row.get("region_truncated"),
         "region_usable": row.get("region_usable"),
