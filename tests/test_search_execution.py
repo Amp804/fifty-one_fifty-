@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import os
 import shutil
@@ -54,7 +55,7 @@ class SearchExecutionTests(unittest.TestCase):
             (103, _blob([0.8, 0.6, 0.0, 0.0])),
             (104, _blob([0.0, 1.0, 0.0, 0.0])),
         ]
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             for file_id, blob in rows:
                 conn.execute(
                     """
@@ -109,7 +110,7 @@ class SearchExecutionTests(unittest.TestCase):
             self.assertFalse(result["database_written"])
 
     def test_pose_similarity_does_not_synthesize_scores_from_labels(self) -> None:
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             conn.execute(
                 """
                 CREATE TABLE pose_derived_labels (
@@ -191,7 +192,7 @@ def _blob(values: list[float]) -> bytes:
 
 
 def _count(path: Path, table: str) -> int:
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn:
         return int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
 
 
