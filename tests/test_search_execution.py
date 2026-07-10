@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 
 from library_manager.api.app import create_app
 from library_manager.db.readonly import ReadOnlySQLite
-from library_manager.search_execution import SearchExecutionOptions, execute_search
+from library_manager.search_execution import BODY_CROP_REGION_TYPES, SearchExecutionOptions, execute_search
 
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "synthetic_library_fixture.sqlite"
@@ -109,6 +109,65 @@ class SearchExecutionTests(unittest.TestCase):
             self.assertTrue(result["blocked_reasons"])
             self.assertFalse(result["database_written"])
 
+    def test_body_crop_candidate_search_excludes_face_and_head_regions(self) -> None:
+        self._create_pose_derived_regions(
+            [
+                (1, 101, "face", 1.0, 10, 20, 30, 40, 20, 20, 100, 200),
+                (2, 101, "head", 0.95, 11, 21, 31, 41, 20, 20, 100, 200),
+                (3, 103, "upper_body", 0.80, 12, 22, 52, 82, 40, 60, 100, 200),
+                (4, 104, "full_person", 0.70, 13, 23, 63, 123, 50, 100, 100, 200),
+            ]
+        )
+        before = _count(self.db_path, "pose_derived_regions")
+        result = execute_search(ReadOnlySQLite(self.db_path), SearchExecutionOptions(search_id="body_crop_candidate_search", limit=10))
+        after = _count(self.db_path, "pose_derived_regions")
+        self.assertEqual(before, after)
+        self.assertEqual(result["status"], "ok")
+        self.assertFalse(result["database_written"])
+        region_types = [item["metadata"]["region_type"] for item in result["results"]]
+        self.assertEqual(region_types, ["upper_body", "full_person"])
+        for region_type in region_types:
+            self.assertIn(region_type, BODY_CROP_REGION_TYPES)
+        self.assertNotIn("face", region_types)
+        self.assertNotIn("head", region_types)
+        metadata = result["results"][0]["metadata"]
+        self.assertEqual(metadata["region_id"], 3)
+        self.assertEqual(metadata["bbox"], {"x1": 12.0, "y1": 22.0, "x2": 52.0, "y2": 82.0})
+        self.assertEqual(metadata["crop_width"], 40)
+        self.assertEqual(metadata["crop_height"], 60)
+        self.assertEqual(metadata["source_width"], 100)
+        self.assertEqual(metadata["source_height"], 200)
+        self.assertIn("upper_body crop is marked usable", result["results"][0]["reason"])
+
+    def test_body_crop_candidate_search_is_partial_when_only_face_head_regions_exist(self) -> None:
+        self._create_pose_derived_regions(
+            [
+                (1, 101, "face", 1.0, 10, 20, 30, 40, 20, 20, 100, 200),
+                (2, 103, "head", 0.95, 11, 21, 31, 41, 20, 20, 100, 200),
+            ]
+        )
+        before = _count(self.db_path, "pose_derived_regions")
+        result = execute_search(ReadOnlySQLite(self.db_path), SearchExecutionOptions(search_id="body_crop_candidate_search", limit=10))
+        after = _count(self.db_path, "pose_derived_regions")
+        self.assertEqual(before, after)
+        self.assertEqual(result["status"], "partially_available")
+        self.assertFalse(result["database_written"])
+        self.assertEqual(result["returned"], 0)
+        self.assertTrue(any("Face and head regions are intentionally excluded" in reason for reason in result["blocked_reasons"]))
+
+    def test_person_bbox_search_still_returns_person_records(self) -> None:
+        self._create_image_regions()
+        before = _count(self.db_path, "image_regions")
+        result = execute_search(ReadOnlySQLite(self.db_path), SearchExecutionOptions(search_id="person_bbox_search", limit=10))
+        after = _count(self.db_path, "image_regions")
+        self.assertEqual(before, after)
+        self.assertEqual(result["status"], "ok")
+        self.assertFalse(result["database_written"])
+        region_types = [item["metadata"]["region_type"] for item in result["results"]]
+        self.assertEqual(region_types, ["person"])
+        self.assertNotIn("face_primary", region_types)
+        self.assertEqual(result["results"][0]["metadata"]["region_id"], 2)
+
     def test_pose_similarity_does_not_synthesize_scores_from_labels(self) -> None:
         with closing(sqlite3.connect(self.db_path)) as conn:
             conn.execute(
@@ -185,6 +244,86 @@ class SearchExecutionTests(unittest.TestCase):
         html = response.text.lower()
         self.assertIn("read-only review output", html)
         self.assertNotIn("<img", html)
+
+    def _create_pose_derived_regions(self, rows: list[tuple[int, int, str, float, float, float, float, float, int, int, int, int]]) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                """
+                CREATE TABLE pose_derived_regions (
+                    derived_region_id INTEGER,
+                    file_id INTEGER,
+                    person_instance_id INTEGER,
+                    candidate_id INTEGER,
+                    region_type TEXT,
+                    x1 REAL,
+                    y1 REAL,
+                    x2 REAL,
+                    y2 REAL,
+                    crop_width INTEGER,
+                    crop_height INTEGER,
+                    source_width INTEGER,
+                    source_height INTEGER,
+                    anchor_confidence REAL,
+                    region_visible INTEGER,
+                    region_truncated INTEGER,
+                    region_usable INTEGER,
+                    usable_for_embedding INTEGER
+                )
+                """
+            )
+            for derived_region_id, file_id, region_type, confidence, x1, y1, x2, y2, crop_width, crop_height, source_width, source_height in rows:
+                conn.execute(
+                    """
+                    INSERT INTO pose_derived_regions (
+                        derived_region_id, file_id, person_instance_id, candidate_id, region_type,
+                        x1, y1, x2, y2, crop_width, crop_height, source_width, source_height,
+                        anchor_confidence, region_visible, region_truncated, region_usable, usable_for_embedding
+                    )
+                    VALUES (?, ?, 1, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 1, 1)
+                    """,
+                    (derived_region_id, file_id, region_type, x1, y1, x2, y2, crop_width, crop_height, source_width, source_height, confidence),
+                )
+            conn.commit()
+
+    def _create_image_regions(self) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                """
+                CREATE TABLE image_regions (
+                    region_id INTEGER,
+                    file_id INTEGER,
+                    region_type TEXT,
+                    region_index INTEGER,
+                    detector_model TEXT,
+                    detector_version TEXT,
+                    confidence REAL,
+                    bbox_x1 REAL,
+                    bbox_y1 REAL,
+                    bbox_x2 REAL,
+                    bbox_y2 REAL,
+                    bbox_coordinate_type TEXT,
+                    source_width INTEGER,
+                    source_height INTEGER,
+                    crop_width INTEGER,
+                    crop_height INTEGER
+                )
+                """
+            )
+            conn.executemany(
+                """
+                INSERT INTO image_regions (
+                    region_id, file_id, region_type, region_index, detector_model, detector_version,
+                    confidence, bbox_x1, bbox_y1, bbox_x2, bbox_y2, bbox_coordinate_type,
+                    source_width, source_height, crop_width, crop_height
+                )
+                VALUES (?, ?, ?, 0, 'fixture-detector', '1', ?, ?, ?, ?, ?, 'xyxy', 100, 200, 50, 100)
+                """,
+                [
+                    (1, 101, "face_primary", 0.99, 10, 20, 30, 40),
+                    (2, 103, "person", 0.90, 12, 22, 62, 122),
+                ],
+            )
+            conn.commit()
 
 
 def _blob(values: list[float]) -> bytes:

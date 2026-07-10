@@ -54,7 +54,7 @@ $env:PYTHONPATH = "G:\Programs\library_manager\src"
 python -m unittest discover -s tests
 ```
 
-Latest local result: 80 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-09 Track A search execution work.
+Latest local result: 83 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-10 body crop candidate refinement.
 
 ## Local Service
 

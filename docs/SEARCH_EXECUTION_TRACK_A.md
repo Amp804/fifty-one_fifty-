@@ -69,11 +69,11 @@ python tools\run_search_capability.py watermark_filter --profile production --li
 
 `body_framing_search` reads stored `pose_derived_person_metrics` scores and flags.
 
-`person_bbox_search` reads stored person/body bounding boxes from `image_regions`, with `pose_derived_regions` as a fallback.
+`person_bbox_search` reads stored detected person/body bounding boxes from `image_regions`, with `pose_derived_regions` as a fallback when no `image_regions` table exists. It is for locating people in an image, not for selecting reusable body crop regions.
 
 `full_body_candidate_search` reads stored full-body usability flags from `pose_derived_person_metrics`.
 
-`body_crop_candidate_search` reads stored usable crop regions from `pose_derived_regions`.
+`body_crop_candidate_search` reads stored usable body/person crop regions from `pose_derived_regions`. It only returns explicit body/person region types observed in production: `full_person`, `upper_body`, `torso`, `chest`, `waist`, `pelvis_hips`, `pelvis_buttocks_candidate`, `legs`, `both_thighs`, `left_thigh`, and `right_thigh`. It intentionally excludes generic face/head crops such as `face` and `head`; if a profile only has face/head regions, the mode returns `partially_available` instead of presenting them as body crops.
 
 `watermark_filter` reads stored watermark annotations and thresholds.
 
@@ -84,3 +84,11 @@ python tools\run_search_capability.py watermark_filter --profile production --li
 Track A does not implement SQL FTS/tag-search, ANN indexes, vector caches, persistent search caches, model downloads, cloud calls, new processing jobs, source media packaging, production SQLite packaging, or `tag_audit_*` schema application.
 
 It does not write production SQLite, labels, file/person/tag/identity tables, source images, EXIF, XMP, captions, sidecars, reports, thumbnails, local config, secrets, WAL, or SHM files.
+
+## Body Region Mode Distinctions
+
+`person_bbox_search` is a detection-box lookup. It answers: "Where is a person/body detection box in this file?"
+
+`full_body_candidate_search` is an image/person-instance suitability lookup. It answers: "Which stored person metric rows are marked usable for full-body review?"
+
+`body_crop_candidate_search` is a crop-region lookup. It answers: "Which stored pose-derived body/person crop regions are usable?" Face and head crop regions are intentionally out of scope for this mode, even though they also live in `pose_derived_regions`.
