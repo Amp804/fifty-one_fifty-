@@ -39,6 +39,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--diversify-by-person", action="store_true")
     parser.add_argument("--unassigned-only", action="store_true")
     parser.add_argument("--seed-tag")
+    parser.add_argument("--distinct-files", action="store_true")
+    parser.add_argument("--region-type", action="append", default=[])
+    parser.add_argument("--region-types", help="Comma-separated body crop region_type filters.")
+    parser.add_argument("--exclude-truncated", action="store_true")
+    parser.add_argument("--usable-for-embedding-only", action="store_true")
+    parser.add_argument("--min-crop-width", type=int)
+    parser.add_argument("--min-crop-height", type=int)
     parser.add_argument("--summary", action="store_true", help="Print summary instead of full result rows.")
     return parser
 
@@ -69,6 +76,12 @@ def main(argv: list[str] | None = None) -> int:
         diversify_by_person=args.diversify_by_person,
         unassigned_only=args.unassigned_only,
         seed_tag=args.seed_tag,
+        distinct_files=args.distinct_files,
+        region_types=tuple([*(args.region_type or []), *([args.region_types] if args.region_types else [])]),
+        exclude_truncated=args.exclude_truncated,
+        usable_for_embedding_only=args.usable_for_embedding_only,
+        min_crop_width=args.min_crop_width,
+        min_crop_height=args.min_crop_height,
     )
     result = execute_search(ReadOnlySQLite(db_path, query_timeout_ms=120_000), options)
     print(json.dumps(_summary(result) if args.summary else result, indent=2, sort_keys=True))
@@ -87,15 +100,32 @@ def _summary(result: dict) -> dict:
         "returned": result.get("returned"),
         "blocked_reasons": result.get("blocked_reasons", []),
         "top_results": [
-            {
-                "file_id": item.get("file_id"),
-                "display_path": item.get("display_path"),
-                "score": item.get("score"),
-                "reason": item.get("reason"),
-            }
+            _summary_item(result, item)
             for item in result.get("results", [])[:5]
         ],
     }
+
+
+def _summary_item(result: dict, item: dict) -> dict:
+    payload = {
+        "file_id": item.get("file_id"),
+        "display_path": item.get("display_path"),
+        "score": item.get("score"),
+        "reason": item.get("reason"),
+    }
+    if result.get("search_id") == "body_crop_candidate_search":
+        metadata = item.get("metadata") or {}
+        payload.update(
+            {
+                "region_id": metadata.get("region_id"),
+                "region_type": metadata.get("region_type"),
+                "crop_width": metadata.get("crop_width"),
+                "crop_height": metadata.get("crop_height"),
+                "region_truncated": metadata.get("region_truncated"),
+                "usable_for_embedding": metadata.get("usable_for_embedding"),
+            }
+        )
+    return payload
 
 
 if __name__ == "__main__":

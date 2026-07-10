@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from library_manager.api.app import create_app
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.search_execution import BODY_CROP_REGION_TYPES, SearchExecutionOptions, execute_search
+from tools.run_search_capability import _summary
 
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "synthetic_library_fixture.sqlite"
@@ -125,19 +126,110 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertEqual(result["status"], "ok")
         self.assertFalse(result["database_written"])
         region_types = [item["metadata"]["region_type"] for item in result["results"]]
-        self.assertEqual(region_types, ["upper_body", "full_person"])
+        self.assertEqual(region_types, ["full_person", "upper_body"])
         for region_type in region_types:
             self.assertIn(region_type, BODY_CROP_REGION_TYPES)
         self.assertNotIn("face", region_types)
         self.assertNotIn("head", region_types)
-        metadata = result["results"][0]["metadata"]
+        metadata = result["results"][1]["metadata"]
         self.assertEqual(metadata["region_id"], 3)
         self.assertEqual(metadata["bbox"], {"x1": 12.0, "y1": 22.0, "x2": 52.0, "y2": 82.0})
         self.assertEqual(metadata["crop_width"], 40)
         self.assertEqual(metadata["crop_height"], 60)
         self.assertEqual(metadata["source_width"], 100)
         self.assertEqual(metadata["source_height"], 200)
-        self.assertIn("upper_body crop is marked usable", result["results"][0]["reason"])
+        self.assertIn("upper_body crop is marked usable", result["results"][1]["reason"])
+
+    def test_body_crop_candidate_filters_exclude_truncated_and_embedding_unusable(self) -> None:
+        self._create_pose_derived_regions(
+            [
+                (1, 101, "full_person", 1.0, 10, 20, 90, 180, 80, 160, 100, 200, 1, 1),
+                (2, 103, "upper_body", 1.0, 12, 22, 82, 122, 70, 100, 100, 200, 0, 0),
+                (3, 104, "torso", 1.0, 14, 24, 74, 124, 60, 100, 100, 200, 0, 1),
+            ]
+        )
+        result = execute_search(
+            ReadOnlySQLite(self.db_path),
+            SearchExecutionOptions(search_id="body_crop_candidate_search", limit=10, exclude_truncated=True),
+        )
+        self.assertEqual([item["metadata"]["region_id"] for item in result["results"]], [3, 2])
+        self.assertFalse(any(item["metadata"]["region_truncated"] for item in result["results"]))
+
+        result = execute_search(
+            ReadOnlySQLite(self.db_path),
+            SearchExecutionOptions(search_id="body_crop_candidate_search", limit=10, usable_for_embedding_only=True),
+        )
+        self.assertEqual([item["metadata"]["region_id"] for item in result["results"]], [3, 1])
+        self.assertTrue(all(item["metadata"]["usable_for_embedding"] for item in result["results"]))
+
+    def test_body_crop_candidate_min_crop_dimensions_and_region_type_filter(self) -> None:
+        self._create_pose_derived_regions(
+            [
+                (1, 101, "full_person", 1.0, 10, 20, 90, 180, 80, 160, 100, 200),
+                (2, 103, "upper_body", 1.0, 12, 22, 52, 82, 40, 60, 100, 200),
+                (3, 104, "pelvis_hips", 1.0, 14, 24, 104, 154, 90, 130, 100, 200),
+            ]
+        )
+        result = execute_search(
+            ReadOnlySQLite(self.db_path),
+            SearchExecutionOptions(search_id="body_crop_candidate_search", limit=10, min_crop_width=80, min_crop_height=120),
+        )
+        self.assertEqual([item["metadata"]["region_id"] for item in result["results"]], [1, 3])
+
+        result = execute_search(
+            ReadOnlySQLite(self.db_path),
+            SearchExecutionOptions(search_id="body_crop_candidate_search", limit=10, region_types=("pelvis_hips",)),
+        )
+        self.assertEqual([item["metadata"]["region_type"] for item in result["results"]], ["pelvis_hips"])
+        self.assertFalse(result["database_written"])
+
+    def test_body_crop_candidate_invalid_region_type_is_blocked(self) -> None:
+        self._create_pose_derived_regions(
+            [
+                (1, 101, "full_person", 1.0, 10, 20, 90, 180, 80, 160, 100, 200),
+            ]
+        )
+        result = execute_search(
+            ReadOnlySQLite(self.db_path),
+            SearchExecutionOptions(search_id="body_crop_candidate_search", limit=10, region_types=("face",)),
+        )
+        self.assertEqual(result["status"], "blocked")
+        self.assertTrue(any("Invalid body crop region_type" in reason for reason in result["blocked_reasons"]))
+        self.assertFalse(result["database_written"])
+
+    def test_body_crop_candidate_distinct_files_returns_best_region_per_file(self) -> None:
+        self._create_pose_derived_regions(
+            [
+                (1, 101, "waist", 1.0, 10, 20, 50, 60, 40, 40, 100, 200, 0, 0),
+                (2, 101, "upper_body", 1.0, 12, 22, 92, 142, 80, 120, 100, 200, 0, 1),
+                (3, 103, "torso", 1.0, 14, 24, 74, 124, 60, 100, 100, 200, 0, 1),
+                (4, 103, "full_person", 1.0, 16, 26, 56, 86, 40, 60, 100, 200, 1, 1),
+            ]
+        )
+        result = execute_search(
+            ReadOnlySQLite(self.db_path),
+            SearchExecutionOptions(search_id="body_crop_candidate_search", limit=10, distinct_files=True),
+        )
+        self.assertEqual([item["file_id"] for item in result["results"]], [101, 103])
+        self.assertEqual([item["metadata"]["region_id"] for item in result["results"]], [2, 3])
+        self.assertFalse(result["database_written"])
+
+    def test_body_crop_summary_includes_region_metadata(self) -> None:
+        self._create_pose_derived_regions(
+            [
+                (1, 101, "pelvis_hips", 1.0, 10, 20, 90, 180, 80, 160, 100, 200, 0, 1),
+            ]
+        )
+        result = execute_search(ReadOnlySQLite(self.db_path), SearchExecutionOptions(search_id="body_crop_candidate_search", limit=10))
+        summary = _summary(result)
+        top = summary["top_results"][0]
+        self.assertEqual(top["region_id"], 1)
+        self.assertEqual(top["region_type"], "pelvis_hips")
+        self.assertEqual(top["crop_width"], 80)
+        self.assertEqual(top["crop_height"], 160)
+        self.assertEqual(top["region_truncated"], 0)
+        self.assertEqual(top["usable_for_embedding"], 1)
+        self.assertIn("score", top)
 
     def test_body_crop_candidate_search_is_partial_when_only_face_head_regions_exist(self) -> None:
         self._create_pose_derived_regions(
@@ -153,7 +245,7 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertEqual(result["status"], "partially_available")
         self.assertFalse(result["database_written"])
         self.assertEqual(result["returned"], 0)
-        self.assertTrue(any("Face and head regions are intentionally excluded" in reason for reason in result["blocked_reasons"]))
+        self.assertTrue(any("Face/head regions" in reason for reason in result["blocked_reasons"]))
 
     def test_person_bbox_search_still_returns_person_records(self) -> None:
         self._create_image_regions()
@@ -245,7 +337,7 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertIn("read-only review output", html)
         self.assertNotIn("<img", html)
 
-    def _create_pose_derived_regions(self, rows: list[tuple[int, int, str, float, float, float, float, float, int, int, int, int]]) -> None:
+    def _create_pose_derived_regions(self, rows: list[tuple]) -> None:
         with closing(sqlite3.connect(self.db_path)) as conn:
             conn.execute(
                 """
@@ -271,7 +363,10 @@ class SearchExecutionTests(unittest.TestCase):
                 )
                 """
             )
-            for derived_region_id, file_id, region_type, confidence, x1, y1, x2, y2, crop_width, crop_height, source_width, source_height in rows:
+            for row in rows:
+                derived_region_id, file_id, region_type, confidence, x1, y1, x2, y2, crop_width, crop_height, source_width, source_height = row[:12]
+                region_truncated = row[12] if len(row) > 12 else 0
+                usable_for_embedding = row[13] if len(row) > 13 else 1
                 conn.execute(
                     """
                     INSERT INTO pose_derived_regions (
@@ -279,9 +374,24 @@ class SearchExecutionTests(unittest.TestCase):
                         x1, y1, x2, y2, crop_width, crop_height, source_width, source_height,
                         anchor_confidence, region_visible, region_truncated, region_usable, usable_for_embedding
                     )
-                    VALUES (?, ?, 1, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 1, 1)
+                    VALUES (?, ?, 1, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 1, ?)
                     """,
-                    (derived_region_id, file_id, region_type, x1, y1, x2, y2, crop_width, crop_height, source_width, source_height, confidence),
+                    (
+                        derived_region_id,
+                        file_id,
+                        region_type,
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                        crop_width,
+                        crop_height,
+                        source_width,
+                        source_height,
+                        confidence,
+                        region_truncated,
+                        usable_for_embedding,
+                    ),
                 )
             conn.commit()
 
