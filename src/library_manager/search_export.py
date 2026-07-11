@@ -15,6 +15,21 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 SEARCH_EXPORT_FORMATS = frozenset({"json", "csv", "html"})
 DEFAULT_THUMBNAIL_SIZE = 256
+REVIEW_DECISION_FIELDS = (
+    "keep",
+    "reject",
+    "duplicate",
+    "near_duplicate",
+    "wrong_region",
+    "bad_bbox",
+    "truncated",
+    "blurry",
+    "watermark",
+    "wrong_person",
+    "overfiltered",
+    "bad_crop",
+    "good_crop",
+)
 
 CSV_COLUMNS = (
     "generated_at",
@@ -49,6 +64,36 @@ CSV_COLUMNS = (
     "source_width",
     "source_height",
     "metadata_json",
+)
+
+REVIEW_EXPORT_COLUMNS = (
+    "search_id",
+    "report_generated_at",
+    "row_index",
+    "file_id",
+    "display_path",
+    "root_id",
+    "root_name",
+    "relative_path",
+    "path",
+    "score",
+    "similarity",
+    "reason",
+    "region_id",
+    "region_type",
+    "bbox_x1",
+    "bbox_y1",
+    "bbox_x2",
+    "bbox_y2",
+    "crop_width",
+    "crop_height",
+    "region_truncated",
+    "usable_for_embedding",
+    "source_width",
+    "source_height",
+    *(f"decision_{field}" for field in REVIEW_DECISION_FIELDS),
+    "selected_decisions",
+    "notes",
 )
 
 
@@ -93,6 +138,8 @@ def write_search_export(
     *,
     generated_at: str | None = None,
     thumbnail_options: SearchThumbnailOptions | None = None,
+    include_review_controls: bool = False,
+    review_export_name: str | None = None,
 ) -> Path:
     """Write a read-only search export to the explicit output path."""
     normalized_format = output_format.lower()
@@ -100,6 +147,8 @@ def write_search_export(
         raise ValueError(f"Unsupported search export format: {output_format}")
     if thumbnail_options is not None and normalized_format != "html":
         raise ValueError("Thumbnail generation is only supported for HTML search exports")
+    if include_review_controls and normalized_format != "html":
+        raise ValueError("Review controls are only supported for HTML search exports")
 
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -112,7 +161,15 @@ def write_search_export(
     else:
         if thumbnail_options is not None:
             manifest = attach_search_thumbnails(manifest, report_path=path, options=thumbnail_options)
-        path.write_text(search_manifest_to_html(manifest, report_path=path), encoding="utf-8")
+        path.write_text(
+            search_manifest_to_html(
+                manifest,
+                report_path=path,
+                include_review_controls=include_review_controls,
+                review_export_name=review_export_name,
+            ),
+            encoding="utf-8",
+        )
     return path
 
 
@@ -120,15 +177,27 @@ def search_result_to_html(result: dict[str, Any], *, generated_at: str | None = 
     return search_manifest_to_html(build_search_manifest(result, generated_at=generated_at))
 
 
-def search_manifest_to_html(manifest: dict[str, Any], *, report_path: str | Path | None = None) -> str:
+def search_manifest_to_html(
+    manifest: dict[str, Any],
+    *,
+    report_path: str | Path | None = None,
+    include_review_controls: bool = False,
+    review_export_name: str | None = None,
+) -> str:
     title = f"Search review: {manifest.get('search_id')}"
     thumbnails_enabled = _thumbnails_enabled(manifest)
+    review_export_base = _review_export_base_name(report_path, review_export_name) if include_review_controls else None
     rows = "\n".join(
-        _html_row(index, item, include_thumbnail=thumbnails_enabled)
+        _html_row(
+            index,
+            item,
+            include_thumbnail=thumbnails_enabled,
+            include_review_controls=include_review_controls,
+        )
         for index, item in enumerate(manifest.get("results") or [], start=1)
     )
     if not rows:
-        colspan = 14 if thumbnails_enabled else 13
+        colspan = 13 + (1 if thumbnails_enabled else 0) + (1 if include_review_controls else 0)
         rows = f"<tr><td colspan='{colspan}' class='muted'>No result rows returned.</td></tr>"
     parameters = json.dumps(manifest.get("parameters") or {}, indent=2, ensure_ascii=True, sort_keys=True, default=str)
     safety = manifest["export_safety"]
@@ -140,7 +209,25 @@ def search_manifest_to_html(manifest: dict[str, Any], *, report_path: str | Path
     )
     if report_path and safety.get("thumbnail_dir"):
         safety_text += f"; thumbnail_dir={Path(str(safety['thumbnail_dir']))}"
+    if include_review_controls:
+        safety_text += "; review_controls=browser_local_only"
     thumbnail_header = "<th>thumbnail</th>" if thumbnails_enabled else ""
+    review_header = "<th>review</th>" if include_review_controls else ""
+    review_toolbar = _review_toolbar() if include_review_controls else ""
+    review_scripts = (
+        _review_controls_script(manifest, review_export_base or "search_review_decisions")
+        if include_review_controls
+        else ""
+    )
+    review_styles = (
+        ".review-toolbar{display:flex;gap:8px;align-items:center;margin:10px 0 12px;flex-wrap:wrap}"
+        ".review-toolbar button{border:1px solid #999;background:#fff;padding:5px 9px;border-radius:4px;cursor:pointer}"
+        ".review-toolbar button:hover{background:#f5f5f5}.review-controls{min-width:230px}"
+        ".review-grid{display:grid;grid-template-columns:repeat(2,minmax(92px,1fr));gap:3px 8px}"
+        ".review-option{white-space:nowrap}.review-notes{margin-top:6px;width:100%;box-sizing:border-box}"
+        if include_review_controls
+        else ""
+    )
     return (
         "<!doctype html><html><head><meta charset='utf-8'>"
         f"<title>{_esc(title)}</title>"
@@ -153,10 +240,11 @@ def search_manifest_to_html(manifest: dict[str, Any], *, report_path: str | Path
         ".muted{color:#666}.path{font-family:Consolas,monospace;white-space:pre-wrap;word-break:break-word}"
         ".nowrap{white-space:nowrap}pre{background:#f7f7f7;border:1px solid #ddd;padding:10px;overflow:auto}"
         ".thumb img{max-width:160px;max-height:160px;border:1px solid #ccc}.thumb-note{font-size:11px;color:#666}"
+        f"{review_styles}"
         ".warn{color:#8a1f11}"
         "</style></head><body>"
         f"<h1>{_esc(title)}</h1>"
-        f"<p class='muted'>{_esc(_report_note(thumbnails_enabled))}</p>"
+        f"<p class='muted'>{_esc(_report_note(thumbnails_enabled, include_review_controls))}</p>"
         "<h2>Run</h2>"
         "<table><tbody>"
         f"<tr><th>generated_at</th><td>{_esc(manifest.get('generated_at'))}</td></tr>"
@@ -171,14 +259,16 @@ def search_manifest_to_html(manifest: dict[str, Any], *, report_path: str | Path
         "<h2>Parameters</h2>"
         f"<pre>{_esc(parameters)}</pre>"
         "<h2>Results</h2>"
+        f"{review_toolbar}"
         "<table><thead><tr>"
-        f"<th>#</th>{thumbnail_header}<th>file_id</th><th>display_path</th><th>root</th><th>relative_path</th>"
+        f"<th>#</th>{review_header}{thumbnail_header}<th>file_id</th><th>display_path</th><th>root</th><th>relative_path</th>"
         "<th>missing</th><th>score</th><th>similarity</th><th>region</th><th>bbox</th>"
         "<th>crop</th><th>flags</th><th>reason</th>"
         "</tr></thead><tbody>"
         f"{rows}"
         "</tbody></table>"
         f"<script type='application/json' id='search-export-safety'>{_esc(json.dumps(safety, sort_keys=True))}</script>"
+        f"{review_scripts}"
         "</body></html>"
     )
 
@@ -275,7 +365,13 @@ def _csv_row(manifest: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _html_row(index: int, item: dict[str, Any], *, include_thumbnail: bool) -> str:
+def _html_row(
+    index: int,
+    item: dict[str, Any],
+    *,
+    include_thumbnail: bool,
+    include_review_controls: bool,
+) -> str:
     metadata = item.get("metadata") or {}
     bbox = metadata.get("bbox") or {}
     bbox_text = ""
@@ -292,6 +388,7 @@ def _html_row(index: int, item: dict[str, Any], *, include_thumbnail: bool) -> s
     return (
         "<tr>"
         f"<td class='nowrap'>{_esc(index)}</td>"
+        f"{_review_cell(index) if include_review_controls else ''}"
         f"{_thumbnail_cell(item) if include_thumbnail else ''}"
         f"<td class='nowrap'>{_esc(item.get('file_id'))}</td>"
         f"<td><div>{_esc(item.get('display_path'))}</div><div class='muted path'>{_esc(item.get('path'))}</div></td>"
@@ -306,6 +403,23 @@ def _html_row(index: int, item: dict[str, Any], *, include_thumbnail: bool) -> s
         f"<td>{_esc('; '.join(flags))}</td>"
         f"<td>{_esc(item.get('reason'))}</td>"
         "</tr>"
+    )
+
+
+def _review_cell(index: int) -> str:
+    options = "".join(
+        "<label class='review-option'>"
+        f"<input type='checkbox' data-row-index='{_esc(index)}' data-review-field='{_esc(field)}'> "
+        f"{_esc(field)}"
+        "</label>"
+        for field in REVIEW_DECISION_FIELDS
+    )
+    return (
+        f"<td class='review-controls' data-review-row='{_esc(index)}'>"
+        f"<div class='review-grid'>{options}</div>"
+        f"<input class='review-notes' type='text' data-row-index='{_esc(index)}' data-review-notes "
+        "placeholder='notes'>"
+        "</td>"
     )
 
 
@@ -435,7 +549,17 @@ def _thumbnail_cell(item: dict[str, Any]) -> str:
     return f"<td class='thumb'><span class='warn'>{_esc(message)}</span></td>"
 
 
-def _report_note(thumbnails_enabled: bool) -> str:
+def _report_note(thumbnails_enabled: bool, review_controls_enabled: bool = False) -> str:
+    if review_controls_enabled and thumbnails_enabled:
+        return (
+            "Read-only review report with opt-in local derivative thumbnails and browser-side review controls. "
+            "Image tags point only to generated thumbnail files; review decisions download locally and are not database truth."
+        )
+    if review_controls_enabled:
+        return (
+            "Read-only metadata report with browser-side review controls. "
+            "Review decisions download locally and are not database truth."
+        )
     if thumbnails_enabled:
         return (
             "Read-only review report with opt-in local derivative thumbnails. "
@@ -450,3 +574,198 @@ def _utc_now() -> str:
 
 def _esc(value: Any) -> str:
     return html.escape(str(value if value is not None else ""))
+
+
+def _review_toolbar() -> str:
+    return (
+        "<div class='review-toolbar' id='search-review-controls'>"
+        "<button type='button' id='export-review-json'>Export review JSON</button>"
+        "<button type='button' id='export-review-csv'>Export review CSV</button>"
+        "<button type='button' id='clear-review-decisions'>Clear decisions</button>"
+        "</div>"
+    )
+
+
+def _review_controls_script(manifest: dict[str, Any], review_export_base: str) -> str:
+    rows = [
+        _review_export_row(manifest, item, index)
+        for index, item in enumerate(manifest.get("results") or [], start=1)
+    ]
+    context = {
+        "manifest_type": "library_manager_search_review_decisions",
+        "manifest_version": 1,
+        "search_id": manifest.get("search_id"),
+        "report_generated_at": manifest.get("generated_at"),
+        "review_export_name": review_export_base,
+        "storage_key": _review_storage_key(manifest, review_export_base),
+    }
+    return (
+        f"<script type='application/json' id='search-review-context'>{_json_for_script(context)}</script>"
+        f"<script type='application/json' id='search-review-rows'>{_json_for_script(rows)}</script>"
+        f"<script type='application/json' id='search-review-export-fields'>{_json_for_script(REVIEW_EXPORT_COLUMNS)}</script>"
+        f"<script type='application/json' id='search-review-decision-fields'>{_json_for_script(REVIEW_DECISION_FIELDS)}</script>"
+        "<script>"
+        "(function(){"
+        "'use strict';"
+        "const context=JSON.parse(document.getElementById('search-review-context').textContent);"
+        "const rows=JSON.parse(document.getElementById('search-review-rows').textContent);"
+        "const exportFields=JSON.parse(document.getElementById('search-review-export-fields').textContent);"
+        "const decisionFields=JSON.parse(document.getElementById('search-review-decision-fields').textContent);"
+        "const rowByIndex=new Map(rows.map((row)=>[String(row.row_index),row]));"
+        "function controlsFor(rowIndex){"
+        "return Array.from(document.querySelectorAll('[data-row-index=\"'+rowIndex+'\"]'));"
+        "}"
+        "function selectedFields(rowIndex){"
+        "return controlsFor(rowIndex)"
+        ".filter((input)=>input.hasAttribute('data-review-field')&&input.checked)"
+        ".map((input)=>input.getAttribute('data-review-field'));"
+        "}"
+        "function notesFor(rowIndex){"
+        "const input=document.querySelector('[data-row-index=\"'+rowIndex+'\"][data-review-notes]');"
+        "return input?input.value.trim():'';"
+        "}"
+        "function decisionRow(row){"
+        "const selected=selectedFields(row.row_index);"
+        "const out=Object.assign({},row);"
+        "for(const field of decisionFields){out['decision_'+field]=selected.includes(field);}"
+        "out.selected_decisions=selected;"
+        "out.notes=notesFor(row.row_index);"
+        "return out;"
+        "}"
+        "function collectDecisions(){"
+        "return rows.map(decisionRow).filter((row)=>row.selected_decisions.length>0||row.notes.length>0);"
+        "}"
+        "function reviewPayload(){"
+        "const decisions=collectDecisions();"
+        "return {manifest_type:context.manifest_type,manifest_version:context.manifest_version,"
+        "search_id:context.search_id,report_generated_at:context.report_generated_at,"
+        "review_exported_at:new Date().toISOString(),decision_count:decisions.length,decisions:decisions};"
+        "}"
+        "function csvEscape(value){"
+        "if(value===null||value===undefined){return '';}"
+        "const text=Array.isArray(value)?value.join('|'):String(value);"
+        "return /[\",\\r\\n]/.test(text)?'\"'+text.replace(/\"/g,'\"\"')+'\"':text;"
+        "}"
+        "function toCsv(rowsForExport){"
+        "const lines=[exportFields.join(',')];"
+        "for(const row of rowsForExport){lines.push(exportFields.map((field)=>csvEscape(row[field])).join(','));}"
+        "return lines.join('\\r\\n')+'\\r\\n';"
+        "}"
+        "function downloadText(filename,text,type){"
+        "const blob=new Blob([text],{type:type});"
+        "const url=URL.createObjectURL(blob);"
+        "const link=document.createElement('a');"
+        "link.href=url;link.download=filename;document.body.appendChild(link);link.click();link.remove();"
+        "setTimeout(()=>URL.revokeObjectURL(url),0);"
+        "}"
+        "function exportReviewJson(){"
+        "downloadText(context.review_export_name+'.json',JSON.stringify(reviewPayload(),null,2)+'\\n','application/json');"
+        "}"
+        "function exportReviewCsv(){"
+        "downloadText(context.review_export_name+'.csv',toCsv(collectDecisions()),'text/csv');"
+        "}"
+        "function currentState(){"
+        "const state={};"
+        "for(const row of rows){const selected=selectedFields(row.row_index);const notes=notesFor(row.row_index);"
+        "if(selected.length>0||notes.length>0){state[row.row_index]={selected_decisions:selected,notes:notes};}}"
+        "return state;"
+        "}"
+        "function saveState(){"
+        "try{window.localStorage.setItem(context.storage_key,JSON.stringify(currentState()));}catch(error){}"
+        "}"
+        "function restoreState(){"
+        "let state={};"
+        "try{state=JSON.parse(window.localStorage.getItem(context.storage_key)||'{}')||{};}catch(error){state={};}"
+        "for(const [rowIndex,decision] of Object.entries(state)){"
+        "if(!rowByIndex.has(String(rowIndex))){continue;}"
+        "const selected=new Set(decision.selected_decisions||[]);"
+        "for(const input of controlsFor(rowIndex)){"
+        "if(input.hasAttribute('data-review-field')){input.checked=selected.has(input.getAttribute('data-review-field'));}"
+        "if(input.hasAttribute('data-review-notes')){input.value=decision.notes||'';}"
+        "}"
+        "}"
+        "}"
+        "function clearDecisions(){"
+        "for(const input of document.querySelectorAll('[data-review-field]')){input.checked=false;}"
+        "for(const input of document.querySelectorAll('[data-review-notes]')){input.value='';}"
+        "try{window.localStorage.removeItem(context.storage_key);}catch(error){}"
+        "}"
+        "document.getElementById('export-review-json').addEventListener('click',exportReviewJson);"
+        "document.getElementById('export-review-csv').addEventListener('click',exportReviewCsv);"
+        "document.getElementById('clear-review-decisions').addEventListener('click',clearDecisions);"
+        "document.addEventListener('change',(event)=>{if(event.target.matches('[data-review-field]')){saveState();}});"
+        "document.addEventListener('input',(event)=>{if(event.target.matches('[data-review-notes]')){saveState();}});"
+        "restoreState();"
+        "})();"
+        "</script>"
+    )
+
+
+def _review_export_row(manifest: dict[str, Any], item: dict[str, Any], index: int) -> dict[str, Any]:
+    metadata = item.get("metadata") or {}
+    bbox = metadata.get("bbox") or {}
+    row = {
+        "search_id": manifest.get("search_id"),
+        "report_generated_at": manifest.get("generated_at"),
+        "row_index": index,
+        "file_id": item.get("file_id"),
+        "display_path": item.get("display_path"),
+        "root_id": item.get("root_id"),
+        "root_name": item.get("root_name"),
+        "relative_path": item.get("relative_path"),
+        "path": item.get("path"),
+        "score": item.get("score"),
+        "similarity": item.get("similarity"),
+        "reason": item.get("reason"),
+        "region_id": metadata.get("region_id"),
+        "region_type": metadata.get("region_type"),
+        "bbox_x1": bbox.get("x1"),
+        "bbox_y1": bbox.get("y1"),
+        "bbox_x2": bbox.get("x2"),
+        "bbox_y2": bbox.get("y2"),
+        "crop_width": metadata.get("crop_width"),
+        "crop_height": metadata.get("crop_height"),
+        "region_truncated": metadata.get("region_truncated"),
+        "usable_for_embedding": metadata.get("usable_for_embedding"),
+        "source_width": metadata.get("source_width"),
+        "source_height": metadata.get("source_height"),
+        "selected_decisions": [],
+        "notes": "",
+    }
+    for field in REVIEW_DECISION_FIELDS:
+        row[f"decision_{field}"] = False
+    return row
+
+
+def _review_export_base_name(report_path: str | Path | None, requested_name: str | None) -> str:
+    if requested_name:
+        base = Path(requested_name).name
+    elif report_path:
+        stem = Path(report_path).stem
+        base = f"{stem}_review_decisions" if stem else "search_review_decisions"
+    else:
+        base = "search_review_decisions"
+    lower = base.lower()
+    for suffix in (".json", ".csv"):
+        if lower.endswith(suffix):
+            base = base[: -len(suffix)]
+            break
+    safe = "".join(char if char.isalnum() or char in ("-", "_", ".") else "_" for char in base).strip("._")
+    return safe or "search_review_decisions"
+
+
+def _review_storage_key(manifest: dict[str, Any], review_export_base: str) -> str:
+    search_id = _safe_filename_part(manifest.get("search_id") or "search")
+    generated_at = _safe_filename_part(manifest.get("generated_at") or "unknown")
+    return f"library_manager_search_review:{search_id}:{review_export_base}:{generated_at}"
+
+
+def _json_for_script(value: Any) -> str:
+    text = json.dumps(value, ensure_ascii=True, sort_keys=True, default=str)
+    return (
+        text.replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )

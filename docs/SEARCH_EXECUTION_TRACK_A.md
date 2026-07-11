@@ -85,6 +85,16 @@ python tools\run_search_capability.py body_crop_candidate_search --profile produ
 
 For rows with bbox metadata, thumbnail generation prefers the clamped bbox region. If the bbox is invalid, it falls back to a whole-image thumbnail and records that fallback in the HTML report. The report uses relative links to generated thumbnail files and never embeds base64 image data or uses source image paths as image sources. Thumbnails are written only under the selected thumbnail directory and should stay in ignored report folders.
 
+HTML reports can also opt into static browser-side review controls:
+
+```powershell
+python tools\run_search_capability.py body_crop_candidate_search --profile production --limit 25 --summary --distinct-files --exclude-truncated --usable-for-embedding-only --output reports\body_crop_review_controls.html --output-format html --include-review-controls
+```
+
+`--include-review-controls` only applies when `--output` is provided and the export format is HTML. The optional `--review-export-name NAME` sets the base filename used by the browser download buttons; otherwise it is derived from the report filename. The controls let a reviewer mark `keep`, `reject`, `duplicate`, `near_duplicate`, `wrong_region`, `bad_bbox`, `truncated`, `blurry`, `watermark`, `wrong_person`, `overfiltered`, `bad_crop`, `good_crop`, and free-text notes for each result row.
+
+The review controls are local static HTML and JavaScript only. They do not call the API, write SQLite, write labels, write sidecars, create crops, or modify source files. Export review JSON and Export review CSV create browser downloads containing row identifiers, path/root metadata, score/similarity, region and bbox fields, selected decision flags, and notes. These downloaded files are review manifests for later use, not database truth.
+
 ## Implemented Modes
 
 `global_image_similarity_search` uses exact cosine over existing global image embeddings. It prefers `file_visual_embeddings` when populated, otherwise `image_embeddings`.
@@ -114,6 +124,8 @@ For rows with bbox metadata, thumbnail generation prefers the clamped bbox regio
 Track A does not implement SQL FTS/tag-search, ANN indexes, vector caches, persistent search caches, model downloads, cloud calls, new processing jobs, source media packaging, production SQLite packaging, or `tag_audit_*` schema application.
 
 It does not write production SQLite, labels, file/person/tag/identity tables, source images, EXIF, XMP, captions, sidecars, local config, secrets, WAL, or SHM files. The CLI may write JSON, CSV, or HTML reports only to the explicit `--output` path requested by the operator. If thumbnail generation is explicitly enabled, it writes small derivative JPEG thumbnails only under the selected thumbnail directory.
+
+Static HTML review decision controls are browser-local annotations. Browser-exported decision JSON/CSV files are operator downloads and are not automatically persisted by the CLI or API.
 
 ## Body Region Mode Distinctions
 
