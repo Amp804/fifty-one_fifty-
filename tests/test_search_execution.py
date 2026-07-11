@@ -18,7 +18,13 @@ from PIL import Image
 
 from library_manager.api.app import create_app
 from library_manager.db.readonly import ReadOnlySQLite
-from library_manager.search_export import CSV_COLUMNS, SearchThumbnailOptions, write_search_export
+from library_manager.search_export import (
+    CSV_COLUMNS,
+    REVIEW_DECISION_FIELDS,
+    REVIEW_EXPORT_COLUMNS,
+    SearchThumbnailOptions,
+    write_search_export,
+)
 from library_manager.search_execution import BODY_CROP_REGION_TYPES, SearchExecutionOptions, execute_search
 from tools.run_search_capability import _summary, main as run_search_cli
 
@@ -276,6 +282,7 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertTrue(manifest["parameters"]["usable_for_embedding_only"])
         self.assertEqual(manifest["results"][0]["metadata"]["region_type"], "pelvis_hips")
         self.assertEqual(manifest["results"][0]["metadata"]["crop_width"], 80)
+        self.assertNotIn("review_export_name", manifest)
 
     def test_csv_export_writes_expected_columns(self) -> None:
         self._create_pose_derived_regions(
@@ -289,7 +296,7 @@ class SearchExecutionTests(unittest.TestCase):
         with output_path.open("r", encoding="utf-8", newline="") as handle:
             reader = csv.DictReader(handle)
             rows = list(reader)
-        self.assertTrue(set(CSV_COLUMNS).issubset(set(reader.fieldnames or [])))
+        self.assertEqual(reader.fieldnames, list(CSV_COLUMNS))
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["search_id"], "body_crop_candidate_search")
         self.assertEqual(rows[0]["file_id"], "101")
@@ -320,6 +327,9 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertIn("read-only metadata report", html)
         self.assertIn("pelvis_hips", html)
         self.assertIn("parameters", html)
+        self.assertNotIn("export review json", html)
+        self.assertNotIn("data-review-field", html)
+        self.assertNotIn("search-review-rows", html)
         self.assertNotIn("<img", html)
         self.assertNotIn("data:image", html)
         self.assertNotIn("base64", html)
@@ -357,9 +367,127 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertTrue(output_path.exists())
         self.assertFalse(thumbnail_dir.exists())
         html = output_path.read_text(encoding="utf-8").lower()
+        self.assertNotIn("export review json", html)
+        self.assertNotIn("data-review-field", html)
+        self.assertNotIn("search-review-rows", html)
         self.assertNotIn("<img", html)
         self.assertNotIn("data:image", html)
         self.assertNotIn("base64", html)
+
+    def test_cli_html_export_with_review_controls_is_browser_local_only(self) -> None:
+        self._create_pose_derived_regions(
+            [
+                (1, 101, "pelvis_hips", 1.0, 10, 20, 90, 180, 80, 160, 100, 200, 0, 1),
+            ]
+        )
+        before = _count(self.db_path, "pose_derived_regions")
+        output_dir = Path(self.tmp.name) / "reports"
+        output_path = output_dir / "body_crop.html"
+        with redirect_stdout(io.StringIO()):
+            code = run_search_cli(
+                [
+                    "body_crop_candidate_search",
+                    "--profile",
+                    "fixture",
+                    "--limit",
+                    "10",
+                    "--summary",
+                    "--output",
+                    str(output_path),
+                    "--output-format",
+                    "html",
+                    "--include-review-controls",
+                ]
+            )
+        after = _count(self.db_path, "pose_derived_regions")
+        self.assertEqual(code, 0)
+        self.assertEqual(before, after)
+        html = output_path.read_text(encoding="utf-8")
+        lower = html.lower()
+        self.assertIn("export review json", lower)
+        self.assertIn("export review csv", lower)
+        self.assertIn("clear decisions", lower)
+        self.assertIn("data-review-notes", lower)
+        for field in REVIEW_DECISION_FIELDS:
+            self.assertIn(f"data-review-field='{field}'", html)
+        context = _html_json_script(html, "search-review-context")
+        self.assertEqual(context["review_export_name"], "body_crop_review_decisions")
+        self.assertIn("browser-side review controls", lower)
+        self.assertNotIn("<img", lower)
+        self.assertNotIn("data:image", lower)
+        self.assertNotIn("base64", lower)
+
+    def test_review_export_js_contains_expected_logic_and_fields(self) -> None:
+        self._create_pose_derived_regions(
+            [
+                (1, 101, "pelvis_hips", 1.0, 10, 20, 90, 180, 80, 160, 100, 200, 0, 1),
+            ]
+        )
+        result = execute_search(ReadOnlySQLite(self.db_path), SearchExecutionOptions(search_id="body_crop_candidate_search", limit=10))
+        output_path = Path(self.tmp.name) / "reports" / "body_crop.html"
+        write_search_export(
+            result,
+            output_path,
+            "html",
+            generated_at="2026-07-11T00:00:00Z",
+            include_review_controls=True,
+            review_export_name="candidate_quality",
+        )
+        html = output_path.read_text(encoding="utf-8")
+        self.assertIn("function exportReviewJson()", html)
+        self.assertIn("function exportReviewCsv()", html)
+        self.assertIn("function toCsv(rowsForExport)", html)
+        self.assertIn("new Blob", html)
+        self.assertIn("URL.createObjectURL", html)
+        self.assertIn("JSON.stringify(reviewPayload()", html)
+        context = _html_json_script(html, "search-review-context")
+        self.assertEqual(context["manifest_type"], "library_manager_search_review_decisions")
+        self.assertEqual(context["review_export_name"], "candidate_quality")
+        fields = _html_json_script(html, "search-review-export-fields")
+        expected_fields = {
+            "search_id",
+            "report_generated_at",
+            "row_index",
+            "file_id",
+            "display_path",
+            "root_id",
+            "root_name",
+            "relative_path",
+            "path",
+            "score",
+            "similarity",
+            "reason",
+            "region_id",
+            "region_type",
+            "bbox_x1",
+            "bbox_y1",
+            "bbox_x2",
+            "bbox_y2",
+            "crop_width",
+            "crop_height",
+            "region_truncated",
+            "usable_for_embedding",
+            "source_width",
+            "source_height",
+            "selected_decisions",
+            "notes",
+        }
+        self.assertTrue(expected_fields.issubset(set(fields)))
+        self.assertEqual(fields, list(REVIEW_EXPORT_COLUMNS))
+        for field in REVIEW_DECISION_FIELDS:
+            self.assertIn(f"decision_{field}", fields)
+        rows = _html_json_script(html, "search-review-rows")
+        self.assertEqual(rows[0]["row_index"], 1)
+        self.assertEqual(rows[0]["search_id"], "body_crop_candidate_search")
+        self.assertEqual(rows[0]["report_generated_at"], "2026-07-11T00:00:00Z")
+        self.assertEqual(rows[0]["file_id"], 101)
+        self.assertEqual(rows[0]["region_id"], 1)
+        self.assertEqual(rows[0]["region_type"], "pelvis_hips")
+        self.assertEqual(rows[0]["bbox_x1"], 10.0)
+        self.assertEqual(rows[0]["crop_width"], 80)
+        self.assertFalse(rows[0]["decision_keep"])
+        self.assertEqual(rows[0]["selected_decisions"], [])
+        self.assertEqual(rows[0]["notes"], "")
 
     def test_cli_html_export_with_thumbnails_uses_relative_bbox_links(self) -> None:
         image_path = self._create_test_image("source.jpg", size=(100, 80))
@@ -722,6 +850,12 @@ def _blob(values: list[float]) -> bytes:
 def _count(path: Path, table: str) -> int:
     with closing(sqlite3.connect(path)) as conn:
         return int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+
+
+def _html_json_script(html_text: str, script_id: str):
+    marker = f"<script type='application/json' id='{script_id}'>"
+    payload = html_text.split(marker, 1)[1].split("</script>", 1)[0]
+    return json.loads(payload)
 
 
 if __name__ == "__main__":

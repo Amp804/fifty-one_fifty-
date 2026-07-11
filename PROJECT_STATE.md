@@ -13,6 +13,7 @@ Implemented:
 - read-only Track A search execution and metadata-only review endpoints for a focused subset of existing SQLite-backed search modes;
 - read-only Track A search result export manifests/reports for JSON, CSV, and metadata-only HTML review;
 - explicit opt-in local derivative thumbnails for HTML search review reports;
+- explicit opt-in static browser-side review decision controls for HTML search reports, with local JSON/CSV decision downloads that are not database truth;
 - deterministic exact-cosine face search over existing Buffalo-L embeddings;
 - read-only compatible-face search using configurable exact-cosine similarity bands;
 - batched exact face-search filter evidence retrieval without per-candidate duplicate-family lookups;
