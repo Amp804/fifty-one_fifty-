@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import webbrowser
 from pathlib import Path
 import sys
 
@@ -13,6 +14,7 @@ if str(SRC_ROOT) not in sys.path:
 
 from library_manager.config import load_config
 from library_manager.db.readonly import ReadOnlySQLite
+from library_manager.search_export import infer_search_export_format, write_search_export
 from library_manager.search_execution import SearchExecutionOptions, execute_search
 
 
@@ -46,12 +48,21 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--usable-for-embedding-only", action="store_true")
     parser.add_argument("--min-crop-width", type=int)
     parser.add_argument("--min-crop-height", type=int)
+    parser.add_argument("--output", help="Write a read-only search export manifest/report to this explicit path.")
+    parser.add_argument("--output-format", choices=("json", "csv", "html"), help="Export format. Defaults from --output extension, then json.")
+    parser.add_argument("--open-report", action="store_true", help="Open the generated HTML report after writing. Defaults to false.")
     parser.add_argument("--summary", action="store_true", help="Print summary instead of full result rows.")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.open_report and not args.output:
+        parser.error("--open-report requires --output")
+    output_format = infer_search_export_format(args.output, args.output_format) if args.output else None
+    if args.open_report and output_format != "html":
+        parser.error("--open-report requires --output-format html or an .html output path")
     config = load_config()
     db_path = Path(args.db_path) if args.db_path else (
         config.database.production_path if args.profile == "production" else config.database.fixture_path
@@ -84,6 +95,10 @@ def main(argv: list[str] | None = None) -> int:
         min_crop_height=args.min_crop_height,
     )
     result = execute_search(ReadOnlySQLite(db_path, query_timeout_ms=120_000), options)
+    if args.output:
+        output_path = write_search_export(result, args.output, output_format or "json")
+        if args.open_report:
+            webbrowser.open(output_path.resolve().as_uri())
     print(json.dumps(_summary(result) if args.summary else result, indent=2, sort_keys=True))
     return 0 if result["status"] != "error" else 1
 

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, redirect_stdout
+import csv
+import io
 import json
 import os
 import shutil
@@ -14,8 +16,9 @@ from fastapi.testclient import TestClient
 
 from library_manager.api.app import create_app
 from library_manager.db.readonly import ReadOnlySQLite
+from library_manager.search_export import CSV_COLUMNS, write_search_export
 from library_manager.search_execution import BODY_CROP_REGION_TYPES, SearchExecutionOptions, execute_search
-from tools.run_search_capability import _summary
+from tools.run_search_capability import _summary, main as run_search_cli
 
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "synthetic_library_fixture.sqlite"
@@ -231,6 +234,137 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertEqual(top["usable_for_embedding"], 1)
         self.assertIn("score", top)
 
+    def test_cli_json_export_writes_expected_manifest_fields(self) -> None:
+        self._create_pose_derived_regions(
+            [
+                (1, 101, "pelvis_hips", 1.0, 10, 20, 90, 180, 80, 160, 100, 200, 0, 1),
+            ]
+        )
+        output_path = Path(self.tmp.name) / "reports" / "body_crop.json"
+        with redirect_stdout(io.StringIO()):
+            code = run_search_cli(
+                [
+                    "body_crop_candidate_search",
+                    "--profile",
+                    "fixture",
+                    "--limit",
+                    "10",
+                    "--summary",
+                    "--distinct-files",
+                    "--exclude-truncated",
+                    "--usable-for-embedding-only",
+                    "--output",
+                    str(output_path),
+                    "--output-format",
+                    "json",
+                ]
+            )
+        self.assertEqual(code, 0)
+        manifest = json.loads(output_path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["manifest_type"], "library_manager_search_results")
+        self.assertEqual(manifest["search_id"], "body_crop_candidate_search")
+        self.assertEqual(manifest["status"], "ok")
+        self.assertTrue(manifest["read_only"])
+        self.assertFalse(manifest["database_written"])
+        self.assertEqual(manifest["returned"], 1)
+        self.assertEqual(manifest["scanned"], 1)
+        self.assertIn("generated_at", manifest)
+        self.assertTrue(manifest["parameters"]["distinct_files"])
+        self.assertTrue(manifest["parameters"]["exclude_truncated"])
+        self.assertTrue(manifest["parameters"]["usable_for_embedding_only"])
+        self.assertEqual(manifest["results"][0]["metadata"]["region_type"], "pelvis_hips")
+        self.assertEqual(manifest["results"][0]["metadata"]["crop_width"], 80)
+
+    def test_csv_export_writes_expected_columns(self) -> None:
+        self._create_pose_derived_regions(
+            [
+                (1, 101, "pelvis_hips", 1.0, 10, 20, 90, 180, 80, 160, 100, 200, 0, 1),
+            ]
+        )
+        result = execute_search(ReadOnlySQLite(self.db_path), SearchExecutionOptions(search_id="body_crop_candidate_search", limit=10))
+        output_path = Path(self.tmp.name) / "reports" / "body_crop.csv"
+        write_search_export(result, output_path, "csv", generated_at="2026-07-11T00:00:00Z")
+        with output_path.open("r", encoding="utf-8", newline="") as handle:
+            reader = csv.DictReader(handle)
+            rows = list(reader)
+        self.assertTrue(set(CSV_COLUMNS).issubset(set(reader.fieldnames or [])))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["search_id"], "body_crop_candidate_search")
+        self.assertEqual(rows[0]["file_id"], "101")
+        self.assertEqual(rows[0]["region_id"], "1")
+        self.assertEqual(rows[0]["region_type"], "pelvis_hips")
+        self.assertEqual(rows[0]["bbox_x1"], "10.0")
+        self.assertEqual(rows[0]["bbox_y1"], "20.0")
+        self.assertEqual(rows[0]["bbox_x2"], "90.0")
+        self.assertEqual(rows[0]["bbox_y2"], "180.0")
+        self.assertEqual(rows[0]["crop_width"], "80")
+        self.assertEqual(rows[0]["crop_height"], "160")
+        self.assertEqual(rows[0]["region_truncated"], "0")
+        self.assertEqual(rows[0]["usable_for_embedding"], "1")
+        self.assertEqual(rows[0]["source_width"], "100")
+        self.assertEqual(rows[0]["source_height"], "200")
+
+    def test_html_export_is_metadata_only_and_does_not_copy_images(self) -> None:
+        self._create_pose_derived_regions(
+            [
+                (1, 101, "pelvis_hips", 1.0, 10, 20, 90, 180, 80, 160, 100, 200, 0, 1),
+            ]
+        )
+        result = execute_search(ReadOnlySQLite(self.db_path), SearchExecutionOptions(search_id="body_crop_candidate_search", limit=10))
+        output_dir = Path(self.tmp.name) / "html_report"
+        output_path = output_dir / "body_crop.html"
+        write_search_export(result, output_path, "html", generated_at="2026-07-11T00:00:00Z")
+        html = output_path.read_text(encoding="utf-8").lower()
+        self.assertIn("read-only metadata report", html)
+        self.assertIn("pelvis_hips", html)
+        self.assertIn("parameters", html)
+        self.assertNotIn("<img", html)
+        self.assertNotIn("data:image", html)
+        self.assertNotIn("base64", html)
+        self.assertEqual([path.name for path in output_dir.iterdir()], ["body_crop.html"])
+
+    def test_export_does_not_write_to_database(self) -> None:
+        self._create_pose_derived_regions(
+            [
+                (1, 101, "pelvis_hips", 1.0, 10, 20, 90, 180, 80, 160, 100, 200, 0, 1),
+            ]
+        )
+        before = _count(self.db_path, "pose_derived_regions")
+        result = execute_search(ReadOnlySQLite(self.db_path), SearchExecutionOptions(search_id="body_crop_candidate_search", limit=10))
+        write_search_export(result, Path(self.tmp.name) / "reports" / "body_crop.json", "json")
+        after = _count(self.db_path, "pose_derived_regions")
+        self.assertEqual(before, after)
+        self.assertFalse(result["database_written"])
+
+    def test_export_path_handling_writes_only_explicit_path(self) -> None:
+        self._create_pose_derived_regions(
+            [
+                (1, 101, "pelvis_hips", 1.0, 10, 20, 90, 180, 80, 160, 100, 200, 0, 1),
+            ]
+        )
+        result = execute_search(ReadOnlySQLite(self.db_path), SearchExecutionOptions(search_id="body_crop_candidate_search", limit=10))
+        source_root = Path(self.tmp.name) / "source_root"
+        source_root.mkdir()
+        image_path = source_root / "source.jpg"
+        image_path.write_bytes(b"source image bytes")
+        output_path = source_root / "explicit_report.json"
+        write_search_export(result, output_path, "json", generated_at="2026-07-11T00:00:00Z")
+        self.assertEqual(image_path.read_bytes(), b"source image bytes")
+        self.assertEqual(sorted(path.name for path in source_root.iterdir()), ["explicit_report.json", "source.jpg"])
+
+    def test_api_execute_can_return_exportable_manifest_payload(self) -> None:
+        client = TestClient(create_app())
+        response = client.get(
+            "/search/execute/global_image_similarity_search?profile=fixture&anchor_file_id=101&candidate_limit=10&limit=2&export_manifest=true"
+        )
+        self.assertEqual(response.status_code, 200)
+        data = response.json()["data"]
+        self.assertEqual(data["manifest_type"], "library_manager_search_results")
+        self.assertEqual(data["search_id"], "global_image_similarity_search")
+        self.assertIn("generated_at", data)
+        self.assertTrue(data["export_safety"]["metadata_only"])
+        self.assertFalse(data["export_safety"]["images_copied"])
+
     def test_body_crop_candidate_search_is_partial_when_only_face_head_regions_exist(self) -> None:
         self._create_pose_derived_regions(
             [
@@ -334,7 +468,7 @@ class SearchExecutionTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 200)
         html = response.text.lower()
-        self.assertIn("read-only review output", html)
+        self.assertIn("read-only metadata report", html)
         self.assertNotIn("<img", html)
 
     def _create_pose_derived_regions(self, rows: list[tuple]) -> None:
