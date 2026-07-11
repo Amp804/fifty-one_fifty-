@@ -15,6 +15,8 @@ GET /search/review/{search_id}.html
 
 Both endpoints use the standard API envelope except the `.html` endpoint, which returns a metadata-only review table. The HTML review output shows paths, IDs, scores, thresholds, and reasons. It does not serve, copy, move, delete, rewrite, or modify source images.
 
+`GET /search/execute/{search_id}?export_manifest=true` returns the same read-only search data as an exportable JSON manifest payload inside the API envelope. The API does not write report files server-side.
+
 Common query parameters:
 
 ```text
@@ -44,6 +46,7 @@ exclude_truncated
 usable_for_embedding_only
 min_crop_width
 min_crop_height
+export_manifest
 ```
 
 Similarity scans require an explicit `candidate_limit` so production work stays bounded. `limit` is capped at 100 and `candidate_limit` is capped at 10000.
@@ -63,6 +66,16 @@ Production runs are read-only and should use tiny limits while tuning:
 ```powershell
 python tools\run_search_capability.py watermark_filter --profile production --limit 2 --summary
 ```
+
+Search results can be saved to explicit metadata-only export paths:
+
+```powershell
+python tools\run_search_capability.py body_crop_candidate_search --profile production --limit 25 --summary --distinct-files --exclude-truncated --usable-for-embedding-only --output reports\body_crop_review.json --output-format json
+python tools\run_search_capability.py body_crop_candidate_search --profile production --limit 25 --summary --distinct-files --exclude-truncated --usable-for-embedding-only --output reports\body_crop_review.csv --output-format csv
+python tools\run_search_capability.py body_crop_candidate_search --profile production --limit 25 --summary --distinct-files --exclude-truncated --usable-for-embedding-only --output reports\body_crop_review.html --output-format html
+```
+
+`reports/` is repo-local and gitignored. JSON exports include the full search response plus manifest metadata such as `generated_at` and safety flags. CSV exports write one row per result with file/path, score, region, bbox, crop, truncation, embedding usability, and source dimension columns. HTML exports are metadata-only review tables; they do not embed images, copy images, create crops, or generate thumbnails. The CLI writes only when `--output` is provided, and it writes only to that explicit path.
 
 ## Implemented Modes
 
@@ -92,7 +105,7 @@ python tools\run_search_capability.py watermark_filter --profile production --li
 
 Track A does not implement SQL FTS/tag-search, ANN indexes, vector caches, persistent search caches, model downloads, cloud calls, new processing jobs, source media packaging, production SQLite packaging, or `tag_audit_*` schema application.
 
-It does not write production SQLite, labels, file/person/tag/identity tables, source images, EXIF, XMP, captions, sidecars, reports, thumbnails, local config, secrets, WAL, or SHM files.
+It does not write production SQLite, labels, file/person/tag/identity tables, source images, EXIF, XMP, captions, sidecars, thumbnails, local config, secrets, WAL, or SHM files. The CLI may write JSON, CSV, or HTML metadata reports only to the explicit `--output` path requested by the operator.
 
 ## Body Region Mode Distinctions
 

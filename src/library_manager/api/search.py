@@ -3,7 +3,8 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import HTMLResponse
 
-from library_manager.search_execution import SearchExecutionOptions, execute_search, search_result_to_html
+from library_manager.search_export import build_search_manifest, search_result_to_html
+from library_manager.search_execution import SearchExecutionOptions, execute_search
 from library_manager.search_capabilities import get_search_capability, search_capability_registry
 
 from .deps import get_db
@@ -56,6 +57,7 @@ def execute(
     usable_for_embedding_only: bool = Query(False),
     min_crop_width: int | None = Query(None, ge=0),
     min_crop_height: int | None = Query(None, ge=0),
+    export_manifest: bool = Query(False),
 ):
     result = execute_search(
         get_db(profile),
@@ -89,7 +91,7 @@ def execute(
             min_crop_height=min_crop_height,
         ),
     )
-    return envelope(result)
+    return envelope(build_search_manifest(result) if export_manifest else result)
 
 
 @router.get("/review/{search_id}.html", response_class=HTMLResponse)
