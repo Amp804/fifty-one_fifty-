@@ -37,6 +37,13 @@ diversify_by_folder
 diversify_by_person
 unassigned_only
 seed_tag
+distinct_files
+region_type
+region_types
+exclude_truncated
+usable_for_embedding_only
+min_crop_width
+min_crop_height
 ```
 
 Similarity scans require an explicit `candidate_limit` so production work stays bounded. `limit` is capped at 100 and `candidate_limit` is capped at 10000.
@@ -73,7 +80,9 @@ python tools\run_search_capability.py watermark_filter --profile production --li
 
 `full_body_candidate_search` reads stored full-body usability flags from `pose_derived_person_metrics`.
 
-`body_crop_candidate_search` reads stored usable body/person crop regions from `pose_derived_regions`. It only returns explicit body/person region types observed in production: `full_person`, `upper_body`, `torso`, `chest`, `waist`, `pelvis_hips`, `pelvis_buttocks_candidate`, `legs`, `both_thighs`, `left_thigh`, and `right_thigh`. It intentionally excludes generic face/head crops such as `face` and `head`; if a profile only has face/head regions, the mode returns `partially_available` instead of presenting them as body crops.
+`body_crop_candidate_search` reads stored usable body/person crop regions from `pose_derived_regions`. It is region-level by default, so one file may return multiple body crop rows. Use `distinct_files=true` to return only the best ranked body crop per file. It only returns explicit body/person region types observed in production: `full_person`, `upper_body`, `torso`, `chest`, `waist`, `pelvis_hips`, `pelvis_buttocks_candidate`, `legs`, `both_thighs`, `left_thigh`, and `right_thigh`. It intentionally excludes generic face/head crops such as `face` and `head`; if a profile only has face/head regions or the requested filters have no matching rows, the mode returns `partially_available` instead of presenting unrelated crops.
+
+`body_crop_candidate_search` supports additional read-only filters: `region_type` or repeated/comma-separated `region_types`, `exclude_truncated`, `usable_for_embedding_only`, `min_crop_width`, `min_crop_height`, `distinct_files`, and `diversify_by_folder`. Invalid region types return a blocked response with the allowed values. Ranking prefers rows marked `usable_for_embedding`, then non-truncated rows, then larger crop area, then more complete/body-useful region types. Summary CLI output includes body crop metadata such as `region_id`, `region_type`, crop dimensions, truncation, and embedding usability.
 
 `watermark_filter` reads stored watermark annotations and thresholds.
 
@@ -91,4 +100,4 @@ It does not write production SQLite, labels, file/person/tag/identity tables, so
 
 `full_body_candidate_search` is an image/person-instance suitability lookup. It answers: "Which stored person metric rows are marked usable for full-body review?"
 
-`body_crop_candidate_search` is a crop-region lookup. It answers: "Which stored pose-derived body/person crop regions are usable?" Face and head crop regions are intentionally out of scope for this mode, even though they also live in `pose_derived_regions`.
+`body_crop_candidate_search` is a crop-region lookup. It answers: "Which stored pose-derived body/person crop regions are usable?" Face and head crop regions are intentionally out of scope for this mode, even though they also live in `pose_derived_regions`. It remains region-level unless `distinct_files=true` is requested.

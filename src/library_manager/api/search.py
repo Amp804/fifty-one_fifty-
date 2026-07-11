@@ -49,6 +49,13 @@ def execute(
     diversify_by_person: bool = Query(False),
     unassigned_only: bool = Query(False),
     seed_tag: str | None = Query(None),
+    distinct_files: bool = Query(False),
+    region_type: str | None = Query(None),
+    region_types: list[str] | None = Query(None),
+    exclude_truncated: bool = Query(False),
+    usable_for_embedding_only: bool = Query(False),
+    min_crop_width: int | None = Query(None, ge=0),
+    min_crop_height: int | None = Query(None, ge=0),
 ):
     result = execute_search(
         get_db(profile),
@@ -73,6 +80,13 @@ def execute(
             diversify_by_person=diversify_by_person,
             unassigned_only=unassigned_only,
             seed_tag=seed_tag,
+            distinct_files=distinct_files,
+            region_type=region_type,
+            region_types=region_types,
+            exclude_truncated=exclude_truncated,
+            usable_for_embedding_only=usable_for_embedding_only,
+            min_crop_width=min_crop_width,
+            min_crop_height=min_crop_height,
         ),
     )
     return envelope(result)
@@ -101,6 +115,13 @@ def review_html(
     diversify_by_person: bool = Query(False),
     unassigned_only: bool = Query(False),
     seed_tag: str | None = Query(None),
+    distinct_files: bool = Query(False),
+    region_type: str | None = Query(None),
+    region_types: list[str] | None = Query(None),
+    exclude_truncated: bool = Query(False),
+    usable_for_embedding_only: bool = Query(False),
+    min_crop_width: int | None = Query(None, ge=0),
+    min_crop_height: int | None = Query(None, ge=0),
 ):
     result = execute_search(
         get_db(profile),
@@ -125,6 +146,13 @@ def review_html(
             diversify_by_person=diversify_by_person,
             unassigned_only=unassigned_only,
             seed_tag=seed_tag,
+            distinct_files=distinct_files,
+            region_type=region_type,
+            region_types=region_types,
+            exclude_truncated=exclude_truncated,
+            usable_for_embedding_only=usable_for_embedding_only,
+            min_crop_width=min_crop_width,
+            min_crop_height=min_crop_height,
         ),
     )
     return search_result_to_html(result)
@@ -152,10 +180,20 @@ def _options(
     diversify_by_person: bool,
     unassigned_only: bool,
     seed_tag: str | None,
+    distinct_files: bool,
+    region_type: str | None,
+    region_types: list[str] | None,
+    exclude_truncated: bool,
+    usable_for_embedding_only: bool,
+    min_crop_width: int | None,
+    min_crop_height: int | None,
 ) -> SearchExecutionOptions:
     roots = [*(root_ids or [])]
     if root_id:
         roots.append(root_id)
+    regions = [*(region_types or [])]
+    if region_type:
+        regions.append(region_type)
     return SearchExecutionOptions(
         search_id=search_id,
         anchor_file_id=anchor_file_id,
@@ -176,4 +214,10 @@ def _options(
         diversify_by_person=diversify_by_person,
         unassigned_only=unassigned_only,
         seed_tag=seed_tag,
+        distinct_files=distinct_files,
+        region_types=tuple(dict.fromkeys(regions)),
+        exclude_truncated=exclude_truncated,
+        usable_for_embedding_only=usable_for_embedding_only,
+        min_crop_width=min_crop_width,
+        min_crop_height=min_crop_height,
     )

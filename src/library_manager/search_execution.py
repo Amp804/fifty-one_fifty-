@@ -50,6 +50,19 @@ BODY_CROP_REGION_TYPES = (
     "left_thigh",
     "right_thigh",
 )
+BODY_CROP_REGION_PRIORITY = {
+    "full_person": 100,
+    "upper_body": 90,
+    "torso": 85,
+    "chest": 80,
+    "pelvis_hips": 76,
+    "waist": 74,
+    "legs": 70,
+    "both_thighs": 65,
+    "left_thigh": 60,
+    "right_thigh": 60,
+    "pelvis_buttocks_candidate": 55,
+}
 
 
 @dataclass(frozen=True)
@@ -73,8 +86,22 @@ class SearchExecutionOptions:
     diversify_by_person: bool = False
     unassigned_only: bool = False
     seed_tag: str | None = None
+    distinct_files: bool = False
+    region_types: tuple[str, ...] = ()
+    exclude_truncated: bool = False
+    usable_for_embedding_only: bool = False
+    min_crop_width: int | None = None
+    min_crop_height: int | None = None
 
     def normalized(self) -> "SearchExecutionOptions":
+        region_types = tuple(
+            dict.fromkeys(
+                part.strip()
+                for raw in self.region_types
+                for part in str(raw).split(",")
+                if part.strip()
+            )
+        )
         return SearchExecutionOptions(
             search_id=self.search_id,
             anchor_file_id=self.anchor_file_id,
@@ -95,6 +122,12 @@ class SearchExecutionOptions:
             diversify_by_person=self.diversify_by_person,
             unassigned_only=self.unassigned_only,
             seed_tag=self.seed_tag,
+            distinct_files=self.distinct_files,
+            region_types=region_types,
+            exclude_truncated=self.exclude_truncated,
+            usable_for_embedding_only=self.usable_for_embedding_only,
+            min_crop_width=None if self.min_crop_width is None else max(0, int(self.min_crop_width)),
+            min_crop_height=None if self.min_crop_height is None else max(0, int(self.min_crop_height)),
         )
 
 
@@ -282,12 +315,33 @@ def _full_body(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dic
 def _body_crop(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dict[str, Any]) -> dict[str, Any]:
     if not _has_table(db, "pose_derived_regions"):
         return _blocked(opts, capability, ["missing object: pose_derived_regions"])
-    region_type_placeholders = ",".join("?" for _ in BODY_CROP_REGION_TYPES)
+    requested_region_types = opts.region_types or BODY_CROP_REGION_TYPES
+    invalid_region_types = [region_type for region_type in requested_region_types if region_type not in BODY_CROP_REGION_TYPES]
+    if invalid_region_types:
+        return _blocked(
+            opts,
+            capability,
+            [
+                "Invalid body crop region_type value(s): "
+                f"{', '.join(invalid_region_types)}. Allowed values: {', '.join(BODY_CROP_REGION_TYPES)}"
+            ],
+        )
+    region_type_placeholders = ",".join("?" for _ in requested_region_types)
     where = [
         "COALESCE(pr.region_usable, 0) = 1",
         f"pr.region_type IN ({region_type_placeholders})",
     ]
-    params: list[Any] = [*BODY_CROP_REGION_TYPES]
+    params: list[Any] = [*requested_region_types]
+    if opts.exclude_truncated:
+        where.append("COALESCE(pr.region_truncated, 0) = 0")
+    if opts.usable_for_embedding_only:
+        where.append("COALESCE(pr.usable_for_embedding, 0) = 1")
+    if opts.min_crop_width is not None:
+        where.append("COALESCE(pr.crop_width, 0) >= ?")
+        params.append(opts.min_crop_width)
+    if opts.min_crop_height is not None:
+        where.append("COALESCE(pr.crop_height, 0) >= ?")
+        params.append(opts.min_crop_height)
     _append_file_filters(where, params, opts, "f")
     if not _has_body_crop_candidate(db, where, params):
         return {
@@ -296,35 +350,61 @@ def _body_crop(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dic
                 capability,
                 [
                     "No eligible body/person crop regions were found in pose_derived_regions. "
-                    "Face and head regions are intentionally excluded from body_crop_candidate_search."
+                    "Face/head regions and rows outside the requested body crop filters are excluded."
                 ],
             ),
             "status": "partially_available",
         }
+    needs_post_filter = opts.distinct_files or opts.diversify_by_folder or opts.diversify_by_person
+    pool_limit = _body_crop_pool_limit(opts) if needs_post_filter else opts.limit
+    sql_offset = 0 if needs_post_filter else opts.offset
     query_params = [*params]
-    query_params.extend([opts.limit, opts.offset])
+    query_params.extend([pool_limit, sql_offset])
     rows = db.fetch_all(
         f"""
         SELECT pr.*, f.path, f.root_name, f.relative_path, f.parent_folder, f.filename,
-               f.width, f.height, f.missing
+               f.width, f.height, f.missing,
+               COALESCE(pr.crop_width, 0) * COALESCE(pr.crop_height, 0) AS body_crop_area,
+               {_body_crop_priority_case()} AS body_crop_region_priority,
+               ROUND(
+                   (CASE WHEN COALESCE(pr.usable_for_embedding, 0) = 1 THEN 0.45 ELSE 0 END) +
+                   (CASE WHEN COALESCE(pr.region_truncated, 0) = 0 THEN 0.25 ELSE 0 END) +
+                   (MIN((COALESCE(pr.crop_width, 0) * COALESCE(pr.crop_height, 0)) / 500000.0, 1.0) * 0.20) +
+                   (({_body_crop_priority_case()}) / 1000.0),
+                   6
+               ) AS body_crop_score
         FROM pose_derived_regions pr
         JOIN files f ON f.file_id = pr.file_id
         WHERE {" AND ".join(where)}
-        ORDER BY COALESCE(pr.anchor_confidence, 0) DESC, pr.file_id, pr.derived_region_id
+        ORDER BY COALESCE(pr.usable_for_embedding, 0) DESC,
+                 CASE WHEN COALESCE(pr.region_truncated, 0) = 0 THEN 1 ELSE 0 END DESC,
+                 body_crop_area DESC,
+                 body_crop_region_priority DESC,
+                 COALESCE(pr.anchor_confidence, 0) DESC,
+                 pr.file_id,
+                 pr.derived_region_id
         LIMIT ? OFFSET ?
         """,
         query_params,
     )
+    scanned = len(rows)
+    if needs_post_filter:
+        scored_rows = [(float(row.get("body_crop_score") or 0.0), row) for row in rows]
+        if opts.distinct_files:
+            scored_rows = _distinct_file_rows(scored_rows)
+        if opts.diversify_by_folder or opts.diversify_by_person:
+            scored_rows = _diversify(scored_rows, opts, target_limit=opts.offset + opts.limit)
+        rows = [row for _, row in scored_rows[opts.offset : opts.offset + opts.limit]]
     results = [
         _result_payload(
             row,
-            score=_coalesce_float(row, "anchor_confidence"),
+            score=_coalesce_float(row, "body_crop_score"),
             reason=f"Stored pose_derived_regions {row.get('region_type')} crop is marked usable.",
             metadata=_region_metadata(row),
         )
         for row in rows
     ]
-    return _complete(opts, capability, results, scanned=len(rows), method="read_only_body_crop_candidates")
+    return _complete(opts, capability, results, scanned=scanned, method="read_only_body_crop_candidates")
 
 
 def _has_body_crop_candidate(db: ReadOnlySQLite, where: Sequence[str], params: Sequence[Any]) -> bool:
@@ -339,6 +419,33 @@ def _has_body_crop_candidate(db: ReadOnlySQLite, where: Sequence[str], params: S
         params,
     )
     return row is not None
+
+
+def _body_crop_pool_limit(opts: SearchExecutionOptions) -> int:
+    requested = max(opts.limit + opts.offset, (opts.limit + opts.offset) * 25, 250)
+    if opts.candidate_limit is not None:
+        requested = min(requested, opts.candidate_limit)
+    return max(opts.limit + opts.offset, min(requested, MAX_CANDIDATE_LIMIT))
+
+
+def _body_crop_priority_case() -> str:
+    cases = " ".join(
+        f"WHEN '{region_type}' THEN {priority}"
+        for region_type, priority in BODY_CROP_REGION_PRIORITY.items()
+    )
+    return f"CASE pr.region_type {cases} ELSE 0 END"
+
+
+def _distinct_file_rows(scored: Sequence[tuple[float, dict[str, Any]]]) -> list[tuple[float, dict[str, Any]]]:
+    selected: list[tuple[float, dict[str, Any]]] = []
+    seen: set[int] = set()
+    for item in scored:
+        file_id = int(item[1].get("file_id") or -1)
+        if file_id in seen:
+            continue
+        seen.add(file_id)
+        selected.append(item)
+    return selected
 
 
 def _watermark_filter(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dict[str, Any]) -> dict[str, Any]:
@@ -672,9 +779,15 @@ def _append_file_filters(where: list[str], params: list[Any], opts: SearchExecut
         where.append(f"COALESCE({file_alias}.missing, 0) = 0")
 
 
-def _diversify(scored: Sequence[tuple[float, dict[str, Any]]], opts: SearchExecutionOptions) -> list[tuple[float, dict[str, Any]]]:
+def _diversify(
+    scored: Sequence[tuple[float, dict[str, Any]]],
+    opts: SearchExecutionOptions,
+    *,
+    target_limit: int | None = None,
+) -> list[tuple[float, dict[str, Any]]]:
     if not (opts.diversify_by_folder or opts.diversify_by_person):
         return list(scored)
+    limit = target_limit or opts.limit
     selected: list[tuple[float, dict[str, Any]]] = []
     seen: set[tuple[Any, ...]] = set()
     for score, row in scored:
@@ -687,15 +800,15 @@ def _diversify(scored: Sequence[tuple[float, dict[str, Any]]], opts: SearchExecu
             continue
         seen.add(group)
         selected.append((score, row))
-        if len(selected) >= opts.limit:
+        if len(selected) >= limit:
             return selected
-    if len(selected) < opts.limit:
+    if len(selected) < limit:
         selected_ids = {int(row.get("file_id") or -1) for _, row in selected}
         for item in scored:
             file_id = int(item[1].get("file_id") or -1)
             if file_id not in selected_ids:
                 selected.append(item)
-            if len(selected) >= opts.limit:
+            if len(selected) >= limit:
                 break
     return selected
 
@@ -839,6 +952,9 @@ def _region_metadata(row: dict[str, Any]) -> dict[str, Any]:
         "region_usable": row.get("region_usable"),
         "usable_for_embedding": row.get("usable_for_embedding"),
         "anchor_confidence": row.get("anchor_confidence"),
+        "body_crop_area": row.get("body_crop_area"),
+        "body_crop_region_priority": row.get("body_crop_region_priority"),
+        "body_crop_score": row.get("body_crop_score"),
     }
 
 
