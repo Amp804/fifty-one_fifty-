@@ -1,14 +1,20 @@
 from __future__ import annotations
 
+import copy
 import csv
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import html
 import json
+import os
 from pathlib import Path
 from typing import Any
 
+from PIL import Image, ImageOps, UnidentifiedImageError
+
 
 SEARCH_EXPORT_FORMATS = frozenset({"json", "csv", "html"})
+DEFAULT_THUMBNAIL_SIZE = 256
 
 CSV_COLUMNS = (
     "generated_at",
@@ -46,9 +52,21 @@ CSV_COLUMNS = (
 )
 
 
+@dataclass(frozen=True)
+class SearchThumbnailOptions:
+    thumbnail_dir: Path
+    size: int = DEFAULT_THUMBNAIL_SIZE
+
+    def normalized(self) -> "SearchThumbnailOptions":
+        return SearchThumbnailOptions(
+            thumbnail_dir=Path(self.thumbnail_dir),
+            size=max(1, int(self.size or DEFAULT_THUMBNAIL_SIZE)),
+        )
+
+
 def build_search_manifest(result: dict[str, Any], *, generated_at: str | None = None) -> dict[str, Any]:
     """Return a JSON-serializable metadata manifest for a read-only search result."""
-    manifest = dict(result)
+    manifest = copy.deepcopy(result)
     manifest["manifest_type"] = "library_manager_search_results"
     manifest["manifest_version"] = 1
     manifest["generated_at"] = generated_at or _utc_now()
@@ -59,6 +77,7 @@ def build_search_manifest(result: dict[str, Any], *, generated_at: str | None = 
         "images_embedded": False,
         "images_copied": False,
         "thumbnails_generated": False,
+        "derivative_thumbnails": False,
         "source_images_modified": False,
         "sidecars_written": False,
     }
@@ -73,11 +92,14 @@ def write_search_export(
     output_format: str,
     *,
     generated_at: str | None = None,
+    thumbnail_options: SearchThumbnailOptions | None = None,
 ) -> Path:
     """Write a read-only search export to the explicit output path."""
     normalized_format = output_format.lower()
     if normalized_format not in SEARCH_EXPORT_FORMATS:
         raise ValueError(f"Unsupported search export format: {output_format}")
+    if thumbnail_options is not None and normalized_format != "html":
+        raise ValueError("Thumbnail generation is only supported for HTML search exports")
 
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -88,22 +110,37 @@ def write_search_export(
     elif normalized_format == "csv":
         _write_csv(path, manifest)
     else:
-        path.write_text(search_result_to_html(result, generated_at=manifest["generated_at"]), encoding="utf-8")
+        if thumbnail_options is not None:
+            manifest = attach_search_thumbnails(manifest, report_path=path, options=thumbnail_options)
+        path.write_text(search_manifest_to_html(manifest, report_path=path), encoding="utf-8")
     return path
 
 
 def search_result_to_html(result: dict[str, Any], *, generated_at: str | None = None) -> str:
-    manifest = build_search_manifest(result, generated_at=generated_at)
+    return search_manifest_to_html(build_search_manifest(result, generated_at=generated_at))
+
+
+def search_manifest_to_html(manifest: dict[str, Any], *, report_path: str | Path | None = None) -> str:
     title = f"Search review: {manifest.get('search_id')}"
-    rows = "\n".join(_html_row(index, item) for index, item in enumerate(manifest.get("results") or [], start=1))
+    thumbnails_enabled = _thumbnails_enabled(manifest)
+    rows = "\n".join(
+        _html_row(index, item, include_thumbnail=thumbnails_enabled)
+        for index, item in enumerate(manifest.get("results") or [], start=1)
+    )
     if not rows:
-        rows = "<tr><td colspan='13' class='muted'>No result rows returned.</td></tr>"
+        colspan = 14 if thumbnails_enabled else 13
+        rows = f"<tr><td colspan='{colspan}' class='muted'>No result rows returned.</td></tr>"
     parameters = json.dumps(manifest.get("parameters") or {}, indent=2, ensure_ascii=True, sort_keys=True, default=str)
     safety = manifest["export_safety"]
     safety_text = (
-        "metadata_only=true; images_embedded=false; images_copied=false; "
-        "thumbnails_generated=false; database_written=false"
+        f"metadata_only={str(bool(safety.get('metadata_only'))).lower()}; "
+        "images_embedded=false; images_copied=false; "
+        f"thumbnails_generated={str(bool(safety.get('thumbnails_generated'))).lower()}; "
+        "database_written=false"
     )
+    if report_path and safety.get("thumbnail_dir"):
+        safety_text += f"; thumbnail_dir={Path(str(safety['thumbnail_dir']))}"
+    thumbnail_header = "<th>thumbnail</th>" if thumbnails_enabled else ""
     return (
         "<!doctype html><html><head><meta charset='utf-8'>"
         f"<title>{_esc(title)}</title>"
@@ -115,9 +152,11 @@ def search_result_to_html(result: dict[str, Any], *, generated_at: str | None = 
         "th{background:#f5f5f5;text-align:left;position:sticky;top:0}"
         ".muted{color:#666}.path{font-family:Consolas,monospace;white-space:pre-wrap;word-break:break-word}"
         ".nowrap{white-space:nowrap}pre{background:#f7f7f7;border:1px solid #ddd;padding:10px;overflow:auto}"
+        ".thumb img{max-width:160px;max-height:160px;border:1px solid #ccc}.thumb-note{font-size:11px;color:#666}"
+        ".warn{color:#8a1f11}"
         "</style></head><body>"
         f"<h1>{_esc(title)}</h1>"
-        "<p class='muted'>Read-only metadata report. Local paths are displayed as text only.</p>"
+        f"<p class='muted'>{_esc(_report_note(thumbnails_enabled))}</p>"
         "<h2>Run</h2>"
         "<table><tbody>"
         f"<tr><th>generated_at</th><td>{_esc(manifest.get('generated_at'))}</td></tr>"
@@ -133,7 +172,7 @@ def search_result_to_html(result: dict[str, Any], *, generated_at: str | None = 
         f"<pre>{_esc(parameters)}</pre>"
         "<h2>Results</h2>"
         "<table><thead><tr>"
-        "<th>#</th><th>file_id</th><th>display_path</th><th>root</th><th>relative_path</th>"
+        f"<th>#</th>{thumbnail_header}<th>file_id</th><th>display_path</th><th>root</th><th>relative_path</th>"
         "<th>missing</th><th>score</th><th>similarity</th><th>region</th><th>bbox</th>"
         "<th>crop</th><th>flags</th><th>reason</th>"
         "</tr></thead><tbody>"
@@ -149,6 +188,44 @@ def infer_search_export_format(output_path: str | Path, requested_format: str | 
         return requested_format.lower()
     suffix = Path(output_path).suffix.lower().lstrip(".")
     return suffix if suffix in SEARCH_EXPORT_FORMATS else "json"
+
+
+def attach_search_thumbnails(
+    manifest: dict[str, Any],
+    *,
+    report_path: str | Path,
+    options: SearchThumbnailOptions,
+) -> dict[str, Any]:
+    """Generate local derivative thumbnails for a manifest and attach relative report links."""
+    opts = options.normalized()
+    report = Path(report_path)
+    thumbnail_dir = opts.thumbnail_dir
+    thumbnail_dir.mkdir(parents=True, exist_ok=True)
+
+    enriched = copy.deepcopy(manifest)
+    safety = dict(enriched.get("export_safety") or {})
+    safety.update(
+        {
+            "metadata_only": False,
+            "images_embedded": False,
+            "images_copied": False,
+            "thumbnails_generated": True,
+            "derivative_thumbnails": True,
+            "thumbnail_dir": str(thumbnail_dir),
+            "thumbnail_size": opts.size,
+            "source_images_modified": False,
+            "sidecars_written": False,
+        }
+    )
+    enriched["export_safety"] = safety
+
+    results = []
+    for index, item in enumerate(enriched.get("results") or [], start=1):
+        result_item = dict(item)
+        result_item["thumbnail"] = _thumbnail_for_item(result_item, index, report, thumbnail_dir, opts.size)
+        results.append(result_item)
+    enriched["results"] = results
+    return enriched
 
 
 def _write_csv(path: Path, manifest: dict[str, Any]) -> None:
@@ -198,7 +275,7 @@ def _csv_row(manifest: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _html_row(index: int, item: dict[str, Any]) -> str:
+def _html_row(index: int, item: dict[str, Any], *, include_thumbnail: bool) -> str:
     metadata = item.get("metadata") or {}
     bbox = metadata.get("bbox") or {}
     bbox_text = ""
@@ -215,6 +292,7 @@ def _html_row(index: int, item: dict[str, Any]) -> str:
     return (
         "<tr>"
         f"<td class='nowrap'>{_esc(index)}</td>"
+        f"{_thumbnail_cell(item) if include_thumbnail else ''}"
         f"<td class='nowrap'>{_esc(item.get('file_id'))}</td>"
         f"<td><div>{_esc(item.get('display_path'))}</div><div class='muted path'>{_esc(item.get('path'))}</div></td>"
         f"<td>{_esc(item.get('root_name') or item.get('root_id'))}</td>"
@@ -229,6 +307,141 @@ def _html_row(index: int, item: dict[str, Any]) -> str:
         f"<td>{_esc(item.get('reason'))}</td>"
         "</tr>"
     )
+
+
+def _thumbnail_for_item(
+    item: dict[str, Any],
+    index: int,
+    report_path: Path,
+    thumbnail_dir: Path,
+    size: int,
+) -> dict[str, Any]:
+    source_path = item.get("path")
+    thumbnail: dict[str, Any] = {
+        "generated": False,
+        "source_readonly": True,
+        "path": None,
+        "relative_path": None,
+        "kind": None,
+        "fallback_reason": None,
+        "error": None,
+    }
+    if not source_path:
+        thumbnail["error"] = "No source path is available for thumbnail generation."
+        return thumbnail
+
+    destination = thumbnail_dir / _thumbnail_filename(item, index)
+    try:
+        with Image.open(Path(str(source_path))) as image:
+            image = ImageOps.exif_transpose(image)
+            crop, kind, fallback_reason = _thumbnail_source_image(image, item.get("metadata") or {})
+            thumb = crop.convert("RGB")
+            thumb.thumbnail((size, size))
+            thumb.save(destination, "JPEG", quality=85)
+    except FileNotFoundError:
+        thumbnail["error"] = "Source image not found; source was not modified."
+        return thumbnail
+    except UnidentifiedImageError as exc:
+        thumbnail["error"] = f"Source image could not be decoded: {exc}"
+        return thumbnail
+    except OSError as exc:
+        thumbnail["error"] = f"Source image read failed: {exc}"
+        return thumbnail
+
+    thumbnail.update(
+        {
+            "generated": True,
+            "path": str(destination),
+            "relative_path": _relative_html_path(report_path, destination),
+            "kind": kind,
+            "fallback_reason": fallback_reason,
+        }
+    )
+    return thumbnail
+
+
+def _thumbnail_source_image(image: Image.Image, metadata: dict[str, Any]) -> tuple[Image.Image, str, str | None]:
+    bbox = metadata.get("bbox")
+    if not bbox:
+        return image.copy(), "whole_image", None
+    crop_box = _clamped_bbox(image, bbox)
+    if crop_box is None:
+        return image.copy(), "whole_image", "Invalid bbox; used whole-image thumbnail."
+    return image.crop(crop_box), "bbox", None
+
+
+def _clamped_bbox(image: Image.Image, bbox: Any) -> tuple[int, int, int, int] | None:
+    try:
+        left = float(bbox["x1"])
+        top = float(bbox["y1"])
+        right = float(bbox["x2"])
+        bottom = float(bbox["y2"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if right <= left or bottom <= top:
+        return None
+    width, height = image.size
+    clamped_left = max(0, min(int(round(left)), width - 1))
+    clamped_top = max(0, min(int(round(top)), height - 1))
+    clamped_right = max(0, min(int(round(right)), width))
+    clamped_bottom = max(0, min(int(round(bottom)), height))
+    if clamped_right <= clamped_left or clamped_bottom <= clamped_top:
+        return None
+    return clamped_left, clamped_top, clamped_right, clamped_bottom
+
+
+def _thumbnail_filename(item: dict[str, Any], index: int) -> str:
+    metadata = item.get("metadata") or {}
+    pieces = ["file", _safe_filename_part(item.get("file_id") or "unknown")]
+    region_id = metadata.get("region_id")
+    if region_id is not None:
+        pieces.extend(["region", _safe_filename_part(region_id)])
+    pieces.extend(["row", f"{index:04d}"])
+    return "_".join(pieces) + ".jpg"
+
+
+def _safe_filename_part(value: Any) -> str:
+    text = str(value if value is not None else "unknown")
+    safe = "".join(char if char.isalnum() or char in ("-", "_") else "_" for char in text)
+    safe = safe.strip("._ ")
+    return safe or "unknown"
+
+
+def _relative_html_path(report_path: Path, target_path: Path) -> str:
+    relative = os.path.relpath(target_path, start=report_path.parent)
+    return relative.replace(os.sep, "/")
+
+
+def _thumbnails_enabled(manifest: dict[str, Any]) -> bool:
+    safety = manifest.get("export_safety") or {}
+    return bool(safety.get("thumbnails_generated")) or any(
+        (item.get("thumbnail") or {}) for item in manifest.get("results") or []
+    )
+
+
+def _thumbnail_cell(item: dict[str, Any]) -> str:
+    thumbnail = item.get("thumbnail") or {}
+    if thumbnail.get("generated") and thumbnail.get("relative_path"):
+        note = thumbnail.get("kind") or "thumbnail"
+        if thumbnail.get("fallback_reason"):
+            note = f"{note}; {thumbnail.get('fallback_reason')}"
+        return (
+            "<td class='thumb'>"
+            f"<img src='{_esc(thumbnail.get('relative_path'))}' alt='thumbnail for file {_esc(item.get('file_id'))}'>"
+            f"<div class='thumb-note'>{_esc(note)}</div>"
+            "</td>"
+        )
+    message = thumbnail.get("error") or "No generated thumbnail."
+    return f"<td class='thumb'><span class='warn'>{_esc(message)}</span></td>"
+
+
+def _report_note(thumbnails_enabled: bool) -> str:
+    if thumbnails_enabled:
+        return (
+            "Read-only review report with opt-in local derivative thumbnails. "
+            "Image tags point only to generated thumbnail files; local source paths are displayed as text."
+        )
+    return "Read-only metadata report. Local paths are displayed as text only."
 
 
 def _utc_now() -> str:

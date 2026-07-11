@@ -4,7 +4,7 @@
 
 The Search Capability Inventory reports what the current SQLite schema and row counts can support. Track A adds a first read-only execution layer for a focused subset of those capabilities, using only data that already exists in SQLite.
 
-This layer does not generate embeddings, scores, labels, captions, crops, thumbnails, sidecars, or metadata. It opens SQLite through the existing `ReadOnlySQLite` adapter with URI `mode=ro` and `PRAGMA query_only=ON`.
+This layer does not generate embeddings, scores, labels, captions, crops, sidecars, or metadata. It opens SQLite through the existing `ReadOnlySQLite` adapter with URI `mode=ro` and `PRAGMA query_only=ON`. HTML review thumbnails are generated only when explicitly requested by the CLI and are local derivative review artifacts.
 
 ## API
 
@@ -77,6 +77,14 @@ python tools\run_search_capability.py body_crop_candidate_search --profile produ
 
 `reports/` is repo-local and gitignored. JSON exports include the full search response plus manifest metadata such as `generated_at` and safety flags. CSV exports write one row per result with file/path, score, region, bbox, crop, truncation, embedding usability, and source dimension columns. HTML exports are metadata-only review tables; they do not embed images, copy images, create crops, or generate thumbnails. The CLI writes only when `--output` is provided, and it writes only to that explicit path.
 
+HTML reports can optionally include local derivative thumbnails. This is disabled by default and only runs when all of these are true: `--output` is provided, the export format is HTML, and `--include-thumbnails` is passed. By default thumbnails are written under `reports\thumbnails`, which is ignored by git:
+
+```powershell
+python tools\run_search_capability.py body_crop_candidate_search --profile production --limit 25 --summary --distinct-files --exclude-truncated --usable-for-embedding-only --output reports\body_crop_review_thumbs.html --output-format html --include-thumbnails --thumbnail-size 256
+```
+
+For rows with bbox metadata, thumbnail generation prefers the clamped bbox region. If the bbox is invalid, it falls back to a whole-image thumbnail and records that fallback in the HTML report. The report uses relative links to generated thumbnail files and never embeds base64 image data or uses source image paths as image sources. Thumbnails are written only under the selected thumbnail directory and should stay in ignored report folders.
+
 ## Implemented Modes
 
 `global_image_similarity_search` uses exact cosine over existing global image embeddings. It prefers `file_visual_embeddings` when populated, otherwise `image_embeddings`.
@@ -105,7 +113,7 @@ python tools\run_search_capability.py body_crop_candidate_search --profile produ
 
 Track A does not implement SQL FTS/tag-search, ANN indexes, vector caches, persistent search caches, model downloads, cloud calls, new processing jobs, source media packaging, production SQLite packaging, or `tag_audit_*` schema application.
 
-It does not write production SQLite, labels, file/person/tag/identity tables, source images, EXIF, XMP, captions, sidecars, thumbnails, local config, secrets, WAL, or SHM files. The CLI may write JSON, CSV, or HTML metadata reports only to the explicit `--output` path requested by the operator.
+It does not write production SQLite, labels, file/person/tag/identity tables, source images, EXIF, XMP, captions, sidecars, local config, secrets, WAL, or SHM files. The CLI may write JSON, CSV, or HTML reports only to the explicit `--output` path requested by the operator. If thumbnail generation is explicitly enabled, it writes small derivative JPEG thumbnails only under the selected thumbnail directory.
 
 ## Body Region Mode Distinctions
 
