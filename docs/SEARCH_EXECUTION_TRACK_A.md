@@ -95,6 +95,18 @@ python tools\run_search_capability.py body_crop_candidate_search --profile produ
 
 The review controls are local static HTML and JavaScript only. They do not call the API, write SQLite, write labels, write sidecars, create crops, or modify source files. Export review JSON and Export review CSV create browser downloads containing row identifiers, path/root metadata, score/similarity, region and bbox fields, selected decision flags, and notes. These downloaded files are review manifests for later use, not database truth.
 
+HTML reports with review controls can additionally opt into static annotation proposal fields:
+
+```powershell
+python tools\run_search_capability.py body_crop_candidate_search --profile production --limit 25 --summary --distinct-files --exclude-truncated --usable-for-embedding-only --output reports\body_crop_review_annotations.html --output-format html --include-review-controls --include-annotation-controls
+```
+
+`--include-annotation-controls` requires `--include-review-controls`, an explicit `--output`, and an HTML export format. It adds per-row proposal fields for `nsfw`, `suggest_tags`, `remove_tags`, `identity_aliases`, `race_ethnicity_tags`, `body_type_tags`, `source_notes`, and `correction_notes`. Tag and alias fields are comma-separated text for now.
+
+Annotation-enabled reports also include a browser-only folder annotation proposal section for root/folder scope, subfolder inheritance, primary identity alias, folder-level global tags, folder-level race/ethnicity tags, folder aliases, folder NSFW status, and folder notes. JSON review downloads include a top-level `folder_annotation_proposal` object when any folder proposal field is filled. CSV downloads include per-row annotation columns and repeat folder proposal columns on exported rows; when the folder proposal is the only filled content, the CSV export emits one `row_kind=folder_annotation_proposal` metadata row. JSON is the preferred format for preserving folder-only proposal structure.
+
+Annotation controls capture local operator proposals for later review/import. They do not write database truth, labels, sidecars, captions, EXIF/XMP, source images, or tag audit tables. Folder/global tags and aliases remain seed metadata until a future reviewed importer applies them through approved write contracts. Race/ethnicity fields are user-provided metadata proposals, not pixel-based inference.
+
 ## Implemented Modes
 
 `global_image_similarity_search` uses exact cosine over existing global image embeddings. It prefers `file_visual_embeddings` when populated, otherwise `image_embeddings`.
@@ -126,6 +138,8 @@ Track A does not implement SQL FTS/tag-search, ANN indexes, vector caches, persi
 It does not write production SQLite, labels, file/person/tag/identity tables, source images, EXIF, XMP, captions, sidecars, local config, secrets, WAL, or SHM files. The CLI may write JSON, CSV, or HTML reports only to the explicit `--output` path requested by the operator. If thumbnail generation is explicitly enabled, it writes small derivative JPEG thumbnails only under the selected thumbnail directory.
 
 Static HTML review decision controls are browser-local annotations. Browser-exported decision JSON/CSV files are operator downloads and are not automatically persisted by the CLI or API.
+
+Static HTML annotation controls are also browser-local proposals. Browser-exported annotation JSON/CSV files are review manifests for later import design and are not database truth.
 
 ## Body Region Mode Distinctions
 

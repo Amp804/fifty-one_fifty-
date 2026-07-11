@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from contextlib import closing, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 import csv
+from html.parser import HTMLParser
 import io
 import json
 import os
@@ -19,7 +20,10 @@ from PIL import Image
 from library_manager.api.app import create_app
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.search_export import (
+    ANNOTATION_FIELDS,
+    ANNOTATION_REVIEW_EXPORT_COLUMNS,
     CSV_COLUMNS,
+    FOLDER_ANNOTATION_FIELDS,
     REVIEW_DECISION_FIELDS,
     REVIEW_EXPORT_COLUMNS,
     SearchThumbnailOptions,
@@ -283,6 +287,9 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertEqual(manifest["results"][0]["metadata"]["region_type"], "pelvis_hips")
         self.assertEqual(manifest["results"][0]["metadata"]["crop_width"], 80)
         self.assertNotIn("review_export_name", manifest)
+        self.assertNotIn("folder_annotation_proposal", manifest)
+        for field in ANNOTATION_FIELDS:
+            self.assertNotIn(field, manifest)
 
     def test_csv_export_writes_expected_columns(self) -> None:
         self._create_pose_derived_regions(
@@ -312,6 +319,8 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertEqual(rows[0]["usable_for_embedding"], "1")
         self.assertEqual(rows[0]["source_width"], "100")
         self.assertEqual(rows[0]["source_height"], "200")
+        for field in ANNOTATION_FIELDS:
+            self.assertNotIn(field, rows[0])
 
     def test_html_export_is_metadata_only_and_does_not_copy_images(self) -> None:
         self._create_pose_derived_regions(
@@ -329,6 +338,8 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertIn("parameters", html)
         self.assertNotIn("export review json", html)
         self.assertNotIn("data-review-field", html)
+        self.assertNotIn("data-annotation-field", html)
+        self.assertNotIn("folder-annotation-proposal", html)
         self.assertNotIn("search-review-rows", html)
         self.assertNotIn("<img", html)
         self.assertNotIn("data:image", html)
@@ -369,6 +380,8 @@ class SearchExecutionTests(unittest.TestCase):
         html = output_path.read_text(encoding="utf-8").lower()
         self.assertNotIn("export review json", html)
         self.assertNotIn("data-review-field", html)
+        self.assertNotIn("data-annotation-field", html)
+        self.assertNotIn("folder-annotation-proposal", html)
         self.assertNotIn("search-review-rows", html)
         self.assertNotIn("<img", html)
         self.assertNotIn("data:image", html)
@@ -408,8 +421,14 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertIn("export review csv", lower)
         self.assertIn("clear decisions", lower)
         self.assertIn("data-review-notes", lower)
+        self.assertNotIn("data-annotation-field", lower)
+        self.assertNotIn("folder-annotation-proposal", lower)
         for field in REVIEW_DECISION_FIELDS:
             self.assertIn(f"data-review-field='{field}'", html)
+        headers = _result_headers(html)
+        self.assertEqual(headers[0], "row_index")
+        self.assertGreater(headers.index("review"), headers.index("source_height"))
+        self.assertEqual(headers[-1], "review")
         context = _html_json_script(html, "search-review-context")
         self.assertEqual(context["review_export_name"], "body_crop_review_decisions")
         self.assertIn("browser-side review controls", lower)
@@ -489,6 +508,113 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertEqual(rows[0]["selected_decisions"], [])
         self.assertEqual(rows[0]["notes"], "")
 
+    def test_cli_annotation_controls_require_review_controls(self) -> None:
+        output_path = Path(self.tmp.name) / "reports" / "body_crop.html"
+        with self.assertRaises(SystemExit) as raised, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            run_search_cli(
+                [
+                    "body_crop_candidate_search",
+                    "--profile",
+                    "fixture",
+                    "--limit",
+                    "10",
+                    "--output",
+                    str(output_path),
+                    "--output-format",
+                    "html",
+                    "--include-annotation-controls",
+                ]
+            )
+        self.assertNotEqual(raised.exception.code, 0)
+        self.assertFalse(output_path.exists())
+
+    def test_html_annotation_controls_render_after_review_when_enabled(self) -> None:
+        self._create_pose_derived_regions(
+            [
+                (1, 101, "pelvis_hips", 1.0, 10, 20, 90, 180, 80, 160, 100, 200, 0, 1),
+            ]
+        )
+        before = _count(self.db_path, "pose_derived_regions")
+        output_path = Path(self.tmp.name) / "reports" / "body_crop_annotations.html"
+        with redirect_stdout(io.StringIO()):
+            code = run_search_cli(
+                [
+                    "body_crop_candidate_search",
+                    "--profile",
+                    "fixture",
+                    "--limit",
+                    "10",
+                    "--summary",
+                    "--output",
+                    str(output_path),
+                    "--output-format",
+                    "html",
+                    "--include-review-controls",
+                    "--include-annotation-controls",
+                ]
+            )
+        after = _count(self.db_path, "pose_derived_regions")
+        self.assertEqual(code, 0)
+        self.assertEqual(before, after)
+        html = output_path.read_text(encoding="utf-8")
+        lower = html.lower()
+        self.assertIn("folder-annotation-proposal", lower)
+        for field in ANNOTATION_FIELDS:
+            self.assertIn(f"data-annotation-field='{field}'", html)
+        for field in FOLDER_ANNOTATION_FIELDS:
+            self.assertIn(f"data-folder-field='{field}'", html)
+        headers = _result_headers(html)
+        self.assertEqual(headers[0], "row_index")
+        self.assertGreater(headers.index("review"), headers.index("source_height"))
+        self.assertGreater(headers.index("annotations"), headers.index("review"))
+        self.assertEqual(headers[-2:], ["review", "annotations"])
+        self.assertNotIn("<img", lower)
+        self.assertNotIn("data:image", lower)
+        self.assertNotIn("base64", lower)
+
+    def test_annotation_export_schema_includes_row_and_folder_fields(self) -> None:
+        self._create_pose_derived_regions(
+            [
+                (1, 101, "pelvis_hips", 1.0, 10, 20, 90, 180, 80, 160, 100, 200, 0, 1),
+            ]
+        )
+        result = execute_search(ReadOnlySQLite(self.db_path), SearchExecutionOptions(search_id="body_crop_candidate_search", limit=10))
+        output_path = Path(self.tmp.name) / "reports" / "body_crop_annotations.html"
+        write_search_export(
+            result,
+            output_path,
+            "html",
+            generated_at="2026-07-11T00:00:00Z",
+            include_review_controls=True,
+            include_annotation_controls=True,
+            review_export_name="candidate_annotations",
+        )
+        html = output_path.read_text(encoding="utf-8")
+        context = _html_json_script(html, "search-review-context")
+        self.assertTrue(context["annotations_enabled"])
+        fields = _html_json_script(html, "search-review-export-fields")
+        self.assertEqual(fields, list(ANNOTATION_REVIEW_EXPORT_COLUMNS))
+        for field in ANNOTATION_FIELDS:
+            self.assertIn(field, fields)
+        for field in FOLDER_ANNOTATION_FIELDS:
+            self.assertIn(f"folder_{field}", fields)
+        self.assertIn("row_kind", fields)
+        self.assertIn("folder_annotation_proposal", html)
+        self.assertIn("folderOnlyCsvRow", html)
+        annotation_fields = _html_json_script(html, "search-review-annotation-fields")
+        self.assertEqual(annotation_fields, list(ANNOTATION_FIELDS))
+        folder_fields = _html_json_script(html, "search-review-folder-fields")
+        self.assertEqual(folder_fields, list(FOLDER_ANNOTATION_FIELDS))
+        rows = _html_json_script(html, "search-review-rows")
+        self.assertFalse(rows[0]["nsfw"])
+        self.assertEqual(rows[0]["suggest_tags"], "")
+        self.assertEqual(rows[0]["identity_aliases"], "")
+        self.assertEqual(rows[0]["race_ethnicity_tags"], "")
+        self.assertEqual(rows[0]["row_kind"], "result_review")
+        lower = html.lower()
+        self.assertNotIn("data:image", lower)
+        self.assertNotIn("base64", lower)
+
     def test_cli_html_export_with_thumbnails_uses_relative_bbox_links(self) -> None:
         image_path = self._create_test_image("source.jpg", size=(100, 80))
         self._point_file_to_image(101, image_path, width=100, height=80)
@@ -532,6 +658,8 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertIn("src='thumbnails/file_101_region_1_row_0001.jpg'", html)
         self.assertIn("bbox", html)
         self.assertNotIn(str(image_path), html.split("src='", 1)[1].split("'", 1)[0])
+        headers = _result_headers(html)
+        self.assertEqual(headers[0], "thumbnail")
         lower = html.lower()
         self.assertNotIn("data:image", lower)
         self.assertNotIn("base64", lower)
@@ -856,6 +984,35 @@ def _html_json_script(html_text: str, script_id: str):
     marker = f"<script type='application/json' id='{script_id}'>"
     payload = html_text.split(marker, 1)[1].split("</script>", 1)[0]
     return json.loads(payload)
+
+
+def _result_headers(html_text: str) -> list[str]:
+    result_fragment = html_text.split("<h2>Results</h2>", 1)[1]
+    parser = _HeaderParser()
+    parser.feed(result_fragment)
+    return parser.headers
+
+
+class _HeaderParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.headers: list[str] = []
+        self._in_th = False
+        self._current: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        if tag == "th":
+            self._in_th = True
+            self._current = []
+
+    def handle_data(self, data: str) -> None:
+        if self._in_th:
+            self._current.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "th" and self._in_th:
+            self.headers.append("".join(self._current).strip())
+            self._in_th = False
 
 
 if __name__ == "__main__":
