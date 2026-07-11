@@ -8,15 +8,17 @@ import os
 import shutil
 import sqlite3
 import struct
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from library_manager.api.app import create_app
 from library_manager.db.readonly import ReadOnlySQLite
-from library_manager.search_export import CSV_COLUMNS, write_search_export
+from library_manager.search_export import CSV_COLUMNS, SearchThumbnailOptions, write_search_export
 from library_manager.search_execution import BODY_CROP_REGION_TYPES, SearchExecutionOptions, execute_search
 from tools.run_search_capability import _summary, main as run_search_cli
 
@@ -323,6 +325,130 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertNotIn("base64", html)
         self.assertEqual([path.name for path in output_dir.iterdir()], ["body_crop.html"])
 
+    def test_cli_html_export_does_not_create_thumbnails_without_opt_in(self) -> None:
+        image_path = self._create_test_image("source.jpg", size=(100, 80))
+        self._point_file_to_image(101, image_path, width=100, height=80)
+        self._create_pose_derived_regions(
+            [
+                (1, 101, "pelvis_hips", 1.0, 10, 20, 60, 40, 50, 20, 100, 80, 0, 1),
+            ]
+        )
+        output_dir = Path(self.tmp.name) / "reports"
+        output_path = output_dir / "body_crop.html"
+        thumbnail_dir = output_dir / "thumbnails"
+        with redirect_stdout(io.StringIO()):
+            code = run_search_cli(
+                [
+                    "body_crop_candidate_search",
+                    "--profile",
+                    "fixture",
+                    "--limit",
+                    "10",
+                    "--summary",
+                    "--output",
+                    str(output_path),
+                    "--output-format",
+                    "html",
+                    "--thumbnail-dir",
+                    str(thumbnail_dir),
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertTrue(output_path.exists())
+        self.assertFalse(thumbnail_dir.exists())
+        html = output_path.read_text(encoding="utf-8").lower()
+        self.assertNotIn("<img", html)
+        self.assertNotIn("data:image", html)
+        self.assertNotIn("base64", html)
+
+    def test_cli_html_export_with_thumbnails_uses_relative_bbox_links(self) -> None:
+        image_path = self._create_test_image("source.jpg", size=(100, 80))
+        self._point_file_to_image(101, image_path, width=100, height=80)
+        self._create_pose_derived_regions(
+            [
+                (1, 101, "pelvis_hips", 1.0, 10, 20, 60, 40, 50, 20, 100, 80, 0, 1),
+            ]
+        )
+        before = _count(self.db_path, "pose_derived_regions")
+        output_dir = Path(self.tmp.name) / "reports"
+        output_path = output_dir / "body_crop.html"
+        thumbnail_dir = output_dir / "thumbnails"
+        with redirect_stdout(io.StringIO()):
+            code = run_search_cli(
+                [
+                    "body_crop_candidate_search",
+                    "--profile",
+                    "fixture",
+                    "--limit",
+                    "10",
+                    "--summary",
+                    "--output",
+                    str(output_path),
+                    "--output-format",
+                    "html",
+                    "--include-thumbnails",
+                    "--thumbnail-dir",
+                    str(thumbnail_dir),
+                    "--thumbnail-size",
+                    "64",
+                ]
+            )
+        after = _count(self.db_path, "pose_derived_regions")
+        self.assertEqual(code, 0)
+        self.assertEqual(before, after)
+        thumb_path = thumbnail_dir / "file_101_region_1_row_0001.jpg"
+        self.assertTrue(thumb_path.exists())
+        with Image.open(thumb_path) as thumb:
+            self.assertEqual(thumb.size, (50, 20))
+        html = output_path.read_text(encoding="utf-8")
+        self.assertIn("src='thumbnails/file_101_region_1_row_0001.jpg'", html)
+        self.assertIn("bbox", html)
+        self.assertNotIn(str(image_path), html.split("src='", 1)[1].split("'", 1)[0])
+        lower = html.lower()
+        self.assertNotIn("data:image", lower)
+        self.assertNotIn("base64", lower)
+
+    def test_html_thumbnail_invalid_bbox_falls_back_safely(self) -> None:
+        image_path = self._create_test_image("source_invalid_bbox.jpg", size=(100, 80))
+        self._point_file_to_image(101, image_path, width=100, height=80)
+        self._create_pose_derived_regions(
+            [
+                (1, 101, "pelvis_hips", 1.0, 80, 20, 10, 40, 50, 20, 100, 80, 0, 1),
+            ]
+        )
+        result = execute_search(ReadOnlySQLite(self.db_path), SearchExecutionOptions(search_id="body_crop_candidate_search", limit=10))
+        output_dir = Path(self.tmp.name) / "fallback_report"
+        output_path = output_dir / "body_crop.html"
+        thumbnail_dir = output_dir / "thumbnails"
+        write_search_export(
+            result,
+            output_path,
+            "html",
+            generated_at="2026-07-11T00:00:00Z",
+            thumbnail_options=SearchThumbnailOptions(thumbnail_dir=thumbnail_dir, size=64),
+        )
+        thumb_path = thumbnail_dir / "file_101_region_1_row_0001.jpg"
+        self.assertTrue(thumb_path.exists())
+        with Image.open(thumb_path) as thumb:
+            self.assertEqual(thumb.size, (64, 51))
+        html = output_path.read_text(encoding="utf-8")
+        self.assertIn("Invalid bbox; used whole-image thumbnail.", html)
+        self.assertIn("src='thumbnails/file_101_region_1_row_0001.jpg'", html)
+        lower = html.lower()
+        self.assertNotIn("data:image", lower)
+        self.assertNotIn("base64", lower)
+
+    def test_report_thumbnail_directory_is_gitignored(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        completed = subprocess.run(
+            ["git", "check-ignore", "reports/thumbnails/example.jpg"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+
     def test_export_does_not_write_to_database(self) -> None:
         self._create_pose_derived_regions(
             [
@@ -566,6 +692,25 @@ class SearchExecutionTests(unittest.TestCase):
                     (1, 101, "face_primary", 0.99, 10, 20, 30, 40),
                     (2, 103, "person", 0.90, 12, 22, 62, 122),
                 ],
+            )
+            conn.commit()
+
+    def _create_test_image(self, name: str, *, size: tuple[int, int]) -> Path:
+        path = Path(self.tmp.name) / "source_images" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        image = Image.new("RGB", size, color=(20, 80, 140))
+        image.save(path, "JPEG")
+        return path
+
+    def _point_file_to_image(self, file_id: int, path: Path, *, width: int, height: int) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                """
+                UPDATE files
+                SET path = ?, width = ?, height = ?, missing = 0
+                WHERE file_id = ?
+                """,
+                (str(path), width, height, file_id),
             )
             conn.commit()
 
