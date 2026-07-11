@@ -60,6 +60,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--thumbnail-dir", help="Directory for generated thumbnails. Defaults to reports\\thumbnails.")
     parser.add_argument("--thumbnail-size", type=int, default=DEFAULT_THUMBNAIL_SIZE, help="Maximum thumbnail width/height in pixels.")
     parser.add_argument("--include-review-controls", action="store_true", help="Add local browser-side review decision controls to HTML reports. Defaults to false.")
+    parser.add_argument("--include-annotation-controls", action="store_true", help="Add local browser-side annotation proposal controls to HTML review reports. Requires --include-review-controls.")
     parser.add_argument("--review-export-name", help="Base filename for browser-downloaded review JSON/CSV. Defaults from the report filename.")
     parser.add_argument("--summary", action="store_true", help="Print summary instead of full result rows.")
     return parser
@@ -81,6 +82,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--include-review-controls requires --output")
     if args.include_review_controls and output_format != "html":
         parser.error("--include-review-controls requires --output-format html or an .html output path")
+    if args.include_annotation_controls and not args.include_review_controls:
+        parser.error("--include-annotation-controls requires --include-review-controls")
+    if args.include_annotation_controls and not args.output:
+        parser.error("--include-annotation-controls requires --output")
+    if args.include_annotation_controls and output_format != "html":
+        parser.error("--include-annotation-controls requires --output-format html or an .html output path")
     if int(args.thumbnail_size or 0) < 1:
         parser.error("--thumbnail-size must be greater than zero")
     config = load_config()
@@ -128,6 +135,7 @@ def main(argv: list[str] | None = None) -> int:
             output_format or "json",
             thumbnail_options=thumbnail_options,
             include_review_controls=args.include_review_controls,
+            include_annotation_controls=args.include_annotation_controls,
             review_export_name=args.review_export_name,
         )
         if args.open_report:

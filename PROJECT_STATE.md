@@ -14,6 +14,7 @@ Implemented:
 - read-only Track A search result export manifests/reports for JSON, CSV, and metadata-only HTML review;
 - explicit opt-in local derivative thumbnails for HTML search review reports;
 - explicit opt-in static browser-side review decision controls for HTML search reports, with local JSON/CSV decision downloads that are not database truth;
+- explicit opt-in static browser-side annotation proposal controls for HTML search reports, including row-level metadata proposals and folder-level proposal manifests that are not database truth;
 - deterministic exact-cosine face search over existing Buffalo-L embeddings;
 - read-only compatible-face search using configurable exact-cosine similarity bands;
 - batched exact face-search filter evidence retrieval without per-candidate duplicate-family lookups;
@@ -57,7 +58,7 @@ $env:PYTHONPATH = "G:\Programs\library_manager\src"
 python -m unittest discover -s tests
 ```
 
-Latest local result: 98 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-11 HTML search review thumbnail implementation.
+Latest local result: 103 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-11 HTML search review annotation proposal implementation.
 
 ## Local Service
 
