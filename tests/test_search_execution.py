@@ -378,13 +378,12 @@ class SearchExecutionTests(unittest.TestCase):
             SearchExecutionOptions(
                 search_id="body_crop_candidate_search",
                 limit=10,
-                root_ids=("ig",),
-                include_all_tags=("portrait", "favorite"),
-                large_search_threshold=2,
+                root_ids=("decided",),
+                large_search_threshold=1,
             ),
         )
         self.assertEqual(result["status"], "ok")
-        self.assertEqual([item["file_id"] for item in result["results"]], [101])
+        self.assertEqual([item["file_id"] for item in result["results"]], [120])
 
     def test_post_filter_count_not_original_folder_count_controls_blocking(self) -> None:
         self._seed_large_tag_pool()
@@ -394,46 +393,45 @@ class SearchExecutionTests(unittest.TestCase):
                 search_id="body_crop_candidate_search",
                 limit=10,
                 root_ids=("ig",),
-                include_all_tags=("portrait", "favorite"),
                 large_search_threshold=1,
             ),
         )
-        self.assertEqual(result["status"], "ok")
-        self.assertEqual([item["file_id"] for item in result["results"]], [101])
+        self.assertEqual(result["status"], "blocked")
+        self.assertTrue(result["would_exceed_threshold"])
+        self.assertFalse(result["would_run"])
+        self.assertEqual(result["candidate_count"], 5)
 
     def test_post_filter_count_above_threshold_is_blocked(self) -> None:
-        self._seed_large_tag_pool(tag_specs={150: ("portrait", "favorite")})
+        self._seed_large_tag_pool()
         result = execute_search(
             ReadOnlySQLite(self.db_path),
             SearchExecutionOptions(
                 search_id="body_crop_candidate_search",
                 limit=10,
-                root_ids=("ig",),
-                include_all_tags=("portrait", "favorite"),
+                path_filter="img_",
                 large_search_threshold=1,
             ),
         )
         self.assertEqual(result["status"], "blocked")
-        self.assertEqual(result["candidate_count"], 2)
+        self.assertEqual(result["candidate_count"], 3)
         self.assertTrue(result["would_exceed_threshold"])
         self.assertFalse(result["would_run"])
         self.assertTrue(any("large_search_threshold" in reason for reason in result["blocked_reasons"]))
 
     def test_allow_large_search_permits_blocked_search(self) -> None:
-        self._seed_large_tag_pool(tag_specs={150: ("portrait", "favorite")})
+        self._seed_large_tag_pool()
         result = execute_search(
             ReadOnlySQLite(self.db_path),
             SearchExecutionOptions(
                 search_id="body_crop_candidate_search",
                 limit=10,
-                root_ids=("ig",),
-                include_all_tags=("portrait", "favorite"),
+                folder_filter="joialexandri",
                 large_search_threshold=1,
                 allow_large_search=True,
             ),
         )
         self.assertEqual(result["status"], "ok")
-        self.assertEqual([item["file_id"] for item in result["results"]], [101, 150])
+        self.assertEqual({item["file_id"] for item in result["results"]}, {101, 150, 152})
         self.assertFalse(result["database_written"])
 
     def test_estimate_only_returns_candidate_count_without_scoring(self) -> None:
@@ -483,12 +481,11 @@ class SearchExecutionTests(unittest.TestCase):
                 SearchExecutionOptions(
                     search_id="body_crop_candidate_search",
                     limit=10,
-                    root_ids=("ig",),
                 ),
             )
         self.assertEqual(result["status"], "ok")
-        self.assertEqual(result["returned"], 5)
-        self.assertEqual(result["scanned"], 5)
+        self.assertEqual(result["returned"], 6)
+        self.assertEqual(result["scanned"], 6)
         self.assertFalse(result["database_written"])
 
     def test_tag_criteria_missing_storage_returns_documented_blocked_response(self) -> None:

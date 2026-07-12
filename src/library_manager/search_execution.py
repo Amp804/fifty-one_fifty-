@@ -194,7 +194,14 @@ def _has_tag_filters(opts: SearchExecutionOptions) -> bool:
 
 
 def _preflight_enabled(opts: SearchExecutionOptions) -> bool:
-    return bool(opts.estimate_only or opts.large_search_threshold is not None or _has_tag_filters(opts))
+    return bool(
+        opts.estimate_only
+        or opts.large_search_threshold is not None
+        or _has_tag_filters(opts)
+        or opts.root_ids
+        or opts.path_filter
+        or opts.folder_filter
+    )
 
 
 def _effective_large_search_threshold(opts: SearchExecutionOptions) -> int:
