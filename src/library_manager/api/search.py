@@ -62,7 +62,7 @@ def execute(
     min_crop_width: int | None = Query(None, ge=0),
     min_crop_height: int | None = Query(None, ge=0),
     estimate_only: bool = Query(False),
-    large_search_threshold: int = Query(50_000, ge=0),
+    large_search_threshold: int | None = Query(None, ge=0),
     allow_large_search: bool = Query(False),
     export_manifest: bool = Query(False),
 ):
@@ -143,7 +143,7 @@ def review_html(
     min_crop_width: int | None = Query(None, ge=0),
     min_crop_height: int | None = Query(None, ge=0),
     estimate_only: bool = Query(False),
-    large_search_threshold: int = Query(50_000, ge=0),
+    large_search_threshold: int | None = Query(None, ge=0),
     allow_large_search: bool = Query(False),
 ):
     result = execute_search(
@@ -222,7 +222,7 @@ def _options(
     min_crop_width: int | None,
     min_crop_height: int | None,
     estimate_only: bool,
-    large_search_threshold: int,
+    large_search_threshold: int | None,
     allow_large_search: bool,
 ) -> SearchExecutionOptions:
     roots = [*(root_ids or [])]

@@ -98,7 +98,7 @@ class SearchExecutionOptions:
     min_crop_width: int | None = None
     min_crop_height: int | None = None
     estimate_only: bool = False
-    large_search_threshold: int = DEFAULT_LARGE_SEARCH_THRESHOLD
+    large_search_threshold: int | None = None
     allow_large_search: bool = False
 
     def normalized(self) -> "SearchExecutionOptions":
@@ -145,7 +145,7 @@ class SearchExecutionOptions:
             min_crop_width=None if self.min_crop_width is None else max(0, int(self.min_crop_width)),
             min_crop_height=None if self.min_crop_height is None else max(0, int(self.min_crop_height)),
             estimate_only=self.estimate_only,
-            large_search_threshold=DEFAULT_LARGE_SEARCH_THRESHOLD if self.large_search_threshold is None else max(0, int(self.large_search_threshold)),
+            large_search_threshold=None if self.large_search_threshold is None else max(0, int(self.large_search_threshold)),
             allow_large_search=self.allow_large_search,
         )
 
@@ -193,16 +193,26 @@ def _has_tag_filters(opts: SearchExecutionOptions) -> bool:
     return bool(terms["include_all"] or terms["include_any"] or terms["exclude"])
 
 
+def _preflight_enabled(opts: SearchExecutionOptions) -> bool:
+    return bool(opts.estimate_only or opts.large_search_threshold is not None or _has_tag_filters(opts))
+
+
+def _effective_large_search_threshold(opts: SearchExecutionOptions) -> int:
+    threshold = DEFAULT_LARGE_SEARCH_THRESHOLD if opts.large_search_threshold is None else int(opts.large_search_threshold)
+    return max(0, threshold)
+
+
 def _candidate_count_threshold_exceeded(candidate_count: int, opts: SearchExecutionOptions) -> bool:
-    return candidate_count > int(opts.large_search_threshold)
+    return candidate_count > _effective_large_search_threshold(opts)
 
 
 def _large_search_block(opts: SearchExecutionOptions, capability: dict[str, Any], candidate_count: int) -> dict[str, Any]:
+    threshold = _effective_large_search_threshold(opts)
     return _blocked(
         opts,
         capability,
         [
-            f"Estimated candidate count {candidate_count} exceeds large_search_threshold={opts.large_search_threshold}.",
+            f"Estimated candidate count {candidate_count} exceeds large_search_threshold={threshold}.",
             "Use root/path/folder/tag criteria to narrow the candidate pool or pass --allow-large-search.",
         ],
     )
@@ -219,8 +229,9 @@ def _estimated(
     payload["candidate_count"] = candidate_count
     payload["candidate_count_estimate"] = candidate_count
     payload["criteria"] = _search_criteria(opts)
-    payload["would_run"] = not _candidate_count_threshold_exceeded(candidate_count, opts) or opts.allow_large_search
-    payload["would_exceed_threshold"] = _candidate_count_threshold_exceeded(candidate_count, opts)
+    threshold_exceeded = _candidate_count_threshold_exceeded(candidate_count, opts)
+    payload["would_run"] = not (_preflight_enabled(opts) and threshold_exceeded) or opts.allow_large_search
+    payload["would_exceed_threshold"] = threshold_exceeded if _preflight_enabled(opts) else False
     payload["results"] = []
     payload["scanned"] = 0
     payload["returned"] = 0
@@ -355,7 +366,7 @@ def _body_framing(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: 
     count = int(candidate_count["candidate_count"]) if candidate_count else 0
     if opts.estimate_only:
         return _estimated(opts, capability, candidate_count=count, method="read_only_body_framing_estimate")
-    if _candidate_count_threshold_exceeded(count, opts) and not opts.allow_large_search:
+    if _preflight_enabled(opts) and _candidate_count_threshold_exceeded(count, opts) and not opts.allow_large_search:
         return {
             **_large_search_block(opts, capability, count),
             "candidate_count": count,
@@ -417,7 +428,7 @@ def _full_body(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dic
     count = int(candidate_count["candidate_count"]) if candidate_count else 0
     if opts.estimate_only:
         return _estimated(opts, capability, candidate_count=count, method="read_only_full_body_candidates_estimate")
-    if _candidate_count_threshold_exceeded(count, opts) and not opts.allow_large_search:
+    if _preflight_enabled(opts) and _candidate_count_threshold_exceeded(count, opts) and not opts.allow_large_search:
         return {
             **_large_search_block(opts, capability, count),
             "candidate_count": count,
@@ -484,7 +495,7 @@ def _body_crop(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dic
     candidate_count = _count_body_crop_candidates(db, where, params)
     if opts.estimate_only:
         return _estimated(opts, capability, candidate_count=candidate_count, method="read_only_body_crop_candidates_estimate")
-    if _candidate_count_threshold_exceeded(candidate_count, opts) and not opts.allow_large_search:
+    if _preflight_enabled(opts) and _candidate_count_threshold_exceeded(candidate_count, opts) and not opts.allow_large_search:
         return {
             **_large_search_block(opts, capability, candidate_count),
             "candidate_count": candidate_count,
@@ -620,7 +631,7 @@ def _watermark_filter(db: ReadOnlySQLite, opts: SearchExecutionOptions, capabili
     count = int(candidate_count["candidate_count"]) if candidate_count else 0
     if opts.estimate_only:
         return _estimated(opts, capability, candidate_count=count, method="read_only_watermark_filter_estimate")
-    if _candidate_count_threshold_exceeded(count, opts) and not opts.allow_large_search:
+    if _preflight_enabled(opts) and _candidate_count_threshold_exceeded(count, opts) and not opts.allow_large_search:
         return {
             **_large_search_block(opts, capability, count),
             "candidate_count": count,
@@ -676,7 +687,7 @@ def _label_propagation_queue(db: ReadOnlySQLite, opts: SearchExecutionOptions, c
     candidate_count = _embedding_candidate_count(db, opts, source, anchor_ids=anchor_ids)
     if opts.estimate_only:
         return _estimated(opts, capability, candidate_count=candidate_count, method="read_only_label_propagation_candidates_estimate")
-    if _candidate_count_threshold_exceeded(candidate_count, opts) and not opts.allow_large_search:
+    if _preflight_enabled(opts) and _candidate_count_threshold_exceeded(candidate_count, opts) and not opts.allow_large_search:
         return {
             **_large_search_block(opts, capability, candidate_count),
             "candidate_count": candidate_count,
@@ -747,7 +758,7 @@ def _embedding_similarity(db: ReadOnlySQLite, opts: SearchExecutionOptions, capa
             candidate_count=candidate_count,
             method=f"read_only_exact_cosine_{source['kind']}_estimate",
         )
-    if _candidate_count_threshold_exceeded(candidate_count, opts) and not opts.allow_large_search:
+    if _preflight_enabled(opts) and _candidate_count_threshold_exceeded(candidate_count, opts) and not opts.allow_large_search:
         return {
             **_large_search_block(opts, capability, candidate_count),
             "candidate_count": candidate_count,
@@ -932,7 +943,7 @@ def _image_region_bbox(db: ReadOnlySQLite, opts: SearchExecutionOptions, capabil
     count = int(candidate_count["candidate_count"]) if candidate_count else 0
     if opts.estimate_only:
         return _estimated(opts, capability, candidate_count=count, method="read_only_person_bbox_estimate")
-    if _candidate_count_threshold_exceeded(count, opts) and not opts.allow_large_search:
+    if _preflight_enabled(opts) and _candidate_count_threshold_exceeded(count, opts) and not opts.allow_large_search:
         return {
             **_large_search_block(opts, capability, count),
             "candidate_count": count,
@@ -981,7 +992,7 @@ def _pose_region_bbox(db: ReadOnlySQLite, opts: SearchExecutionOptions, capabili
     count = int(candidate_count["candidate_count"]) if candidate_count else 0
     if opts.estimate_only:
         return _estimated(opts, capability, candidate_count=count, method="read_only_pose_region_bbox_estimate")
-    if _candidate_count_threshold_exceeded(count, opts) and not opts.allow_large_search:
+    if _preflight_enabled(opts) and _candidate_count_threshold_exceeded(count, opts) and not opts.allow_large_search:
         return {
             **_large_search_block(opts, capability, count),
             "candidate_count": count,

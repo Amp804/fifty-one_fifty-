@@ -58,7 +58,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-crop-width", type=int)
     parser.add_argument("--min-crop-height", type=int)
     parser.add_argument("--estimate-only", action="store_true", help="Return candidate count estimates without running expensive scans.")
-    parser.add_argument("--large-search-threshold", type=int, default=50_000, help="Block searches whose estimated candidate count exceeds this threshold unless explicitly allowed.")
+    parser.add_argument("--large-search-threshold", type=int, help="Block searches whose estimated candidate count exceeds this threshold unless explicitly allowed. Effective default: 50000.")
     parser.add_argument("--allow-large-search", action="store_true", help="Permit searches whose estimated candidate count exceeds the threshold.")
     parser.add_argument("--output", help="Write a read-only search export manifest/report to this explicit path.")
     parser.add_argument("--output-format", choices=("json", "csv", "html"), help="Export format. Defaults from --output extension, then json.")

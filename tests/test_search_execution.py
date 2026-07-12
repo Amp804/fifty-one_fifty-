@@ -371,18 +371,85 @@ class SearchExecutionTests(unittest.TestCase):
         )
         self.assertEqual([item["file_id"] for item in by_folder["results"]], [101])
 
+    def test_large_folder_pool_narrowed_below_threshold_by_tags_runs_normally(self) -> None:
+        self._seed_large_tag_pool()
+        result = execute_search(
+            ReadOnlySQLite(self.db_path),
+            SearchExecutionOptions(
+                search_id="body_crop_candidate_search",
+                limit=10,
+                root_ids=("ig",),
+                include_all_tags=("portrait", "favorite"),
+                large_search_threshold=2,
+            ),
+        )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual([item["file_id"] for item in result["results"]], [101])
+
+    def test_post_filter_count_not_original_folder_count_controls_blocking(self) -> None:
+        self._seed_large_tag_pool()
+        result = execute_search(
+            ReadOnlySQLite(self.db_path),
+            SearchExecutionOptions(
+                search_id="body_crop_candidate_search",
+                limit=10,
+                root_ids=("ig",),
+                include_all_tags=("portrait", "favorite"),
+                large_search_threshold=1,
+            ),
+        )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual([item["file_id"] for item in result["results"]], [101])
+
+    def test_post_filter_count_above_threshold_is_blocked(self) -> None:
+        self._seed_large_tag_pool(tag_specs={150: ("portrait", "favorite")})
+        result = execute_search(
+            ReadOnlySQLite(self.db_path),
+            SearchExecutionOptions(
+                search_id="body_crop_candidate_search",
+                limit=10,
+                root_ids=("ig",),
+                include_all_tags=("portrait", "favorite"),
+                large_search_threshold=1,
+            ),
+        )
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["candidate_count"], 2)
+        self.assertTrue(result["would_exceed_threshold"])
+        self.assertFalse(result["would_run"])
+        self.assertTrue(any("large_search_threshold" in reason for reason in result["blocked_reasons"]))
+
+    def test_allow_large_search_permits_blocked_search(self) -> None:
+        self._seed_large_tag_pool(tag_specs={150: ("portrait", "favorite")})
+        result = execute_search(
+            ReadOnlySQLite(self.db_path),
+            SearchExecutionOptions(
+                search_id="body_crop_candidate_search",
+                limit=10,
+                root_ids=("ig",),
+                include_all_tags=("portrait", "favorite"),
+                large_search_threshold=1,
+                allow_large_search=True,
+            ),
+        )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual([item["file_id"] for item in result["results"]], [101, 150])
+        self.assertFalse(result["database_written"])
+
     def test_estimate_only_returns_candidate_count_without_scoring(self) -> None:
+        self._seed_search_criteria_fixture()
         with mock.patch("library_manager.search_execution.cosine_similarity", side_effect=AssertionError("scoring should not run")):
             result = execute_search(
                 ReadOnlySQLite(self.db_path),
                 SearchExecutionOptions(
                     search_id="global_image_similarity_search",
                     anchor_file_id=101,
+                    include_any_tags=("portrait",),
                     estimate_only=True,
                 ),
             )
         self.assertEqual(result["status"], "ok")
-        self.assertGreater(result["candidate_count_estimate"], 0)
+        self.assertEqual(result["candidate_count_estimate"], 1)
         self.assertTrue(result["would_run"])
         self.assertFalse(result["would_exceed_threshold"])
         self.assertEqual(result["returned"], 0)
@@ -390,36 +457,58 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertEqual(result["results"], [])
         self.assertIn("criteria", result)
 
-    def test_large_search_threshold_blocks_and_allow_large_search_permits_execution(self) -> None:
+    def test_candidate_limit_still_truncates_expensive_scanning_after_filtering(self) -> None:
         self._seed_search_criteria_fixture()
-        db = ReadOnlySQLite(self.db_path)
-
-        blocked = execute_search(
-            db,
+        self._insert_image_embedding(120, [0.0, 0.8, 0.6, 0.0])
+        result = execute_search(
+            ReadOnlySQLite(self.db_path),
             SearchExecutionOptions(
-                search_id="body_crop_candidate_search",
-                limit=10,
-                large_search_threshold=0,
+                search_id="global_image_similarity_search",
+                anchor_file_id=101,
+                include_any_tags=("portrait", "black"),
+                candidate_limit=1,
+                limit=5,
             ),
         )
-        self.assertEqual(blocked["status"], "blocked")
-        self.assertEqual(blocked["candidate_count"], 3)
-        self.assertTrue(blocked["would_exceed_threshold"])
-        self.assertFalse(blocked["would_run"])
-        self.assertTrue(any("large_search_threshold" in reason for reason in blocked["blocked_reasons"]))
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["scanned"], 1)
+        self.assertEqual(result["returned"], 1)
+        self.assertEqual(len(result["results"]), 1)
 
-        allowed = execute_search(
-            db,
+    def test_plain_legacy_search_preserves_behavior_without_new_options(self) -> None:
+        self._seed_large_tag_pool()
+        with mock.patch("library_manager.search_execution.DEFAULT_LARGE_SEARCH_THRESHOLD", 1):
+            result = execute_search(
+                ReadOnlySQLite(self.db_path),
+                SearchExecutionOptions(
+                    search_id="body_crop_candidate_search",
+                    limit=10,
+                    root_ids=("ig",),
+                ),
+            )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["returned"], 5)
+        self.assertEqual(result["scanned"], 5)
+        self.assertFalse(result["database_written"])
+
+    def test_tag_criteria_missing_storage_returns_documented_blocked_response(self) -> None:
+        missing_tags_db_path = Path(self.tmp.name) / "missing_tags.sqlite"
+        shutil.copy2(self.db_path, missing_tags_db_path)
+        with closing(sqlite3.connect(missing_tags_db_path)) as conn:
+            conn.execute("DROP TABLE image_tags")
+            conn.commit()
+        result = execute_search(
+            ReadOnlySQLite(missing_tags_db_path),
             SearchExecutionOptions(
-                search_id="body_crop_candidate_search",
-                limit=10,
-                large_search_threshold=0,
-                allow_large_search=True,
+                search_id="global_image_similarity_search",
+                anchor_file_id=101,
+                candidate_limit=10,
+                include_any_tags=("portrait",),
             ),
         )
-        self.assertEqual(allowed["status"], "ok")
-        self.assertEqual([item["file_id"] for item in allowed["results"]], [101, 120, 103])
-        self.assertFalse(allowed["database_written"])
+        self.assertIn(result["status"], {"blocked", "partially_available"})
+        self.assertFalse(result["database_written"])
+        self.assertTrue(any("image_tags" in reason for reason in result["blocked_reasons"]))
 
     def test_cli_json_export_writes_expected_manifest_fields(self) -> None:
         self._create_pose_derived_regions(
@@ -1029,7 +1118,7 @@ class SearchExecutionTests(unittest.TestCase):
         with closing(sqlite3.connect(self.db_path)) as conn:
             conn.execute(
                 """
-                CREATE TABLE pose_derived_regions (
+                CREATE TABLE IF NOT EXISTS pose_derived_regions (
                     derived_region_id INTEGER,
                     file_id INTEGER,
                     person_instance_id INTEGER,
@@ -1181,6 +1270,74 @@ class SearchExecutionTests(unittest.TestCase):
                 rows,
             )
             conn.commit()
+
+    def _insert_image_embedding(self, file_id: int, values: list[float]) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                """
+                INSERT INTO image_embeddings (
+                    file_id, model, model_kind, embedding, embedding_dim, status, error,
+                    root_name, path, width, height, image_pixels, processed_at
+                )
+                SELECT file_id, 'fixture-global', 'full_image', ?, 4, 'ready', NULL,
+                       root_name, path, width, height, image_pixels, '2026-07-09T00:00:00Z'
+                FROM files
+                WHERE file_id = ?
+                """,
+                (_blob(values), file_id),
+            )
+            conn.commit()
+
+    def _seed_large_tag_pool(self, *, tag_specs: dict[int, tuple[str, ...]] | None = None) -> None:
+        self._seed_search_criteria_fixture()
+        self._create_file_variant(
+            101,
+            150,
+            root_name="ig",
+            relative_path="joialexandri\\img_150.jpg",
+            parent_folder="joialexandri",
+            top_folder="joialexandri",
+            filename="img_150.jpg",
+            stem="img_150",
+            path="G:\\photo_data\\working_sets\\ig\\joialexandri\\img_150.jpg",
+        )
+        self._create_file_variant(
+            103,
+            151,
+            root_name="ig",
+            relative_path="othermodel\\portrait_151.jpg",
+            parent_folder="othermodel",
+            top_folder="othermodel",
+            filename="portrait_151.jpg",
+            stem="portrait_151",
+            path="G:\\photo_data\\working_sets\\ig\\othermodel\\portrait_151.jpg",
+        )
+        self._create_file_variant(
+            101,
+            152,
+            root_name="ig",
+            relative_path="joialexandri\\img_152.jpg",
+            parent_folder="joialexandri",
+            top_folder="joialexandri",
+            filename="img_152.jpg",
+            stem="img_152",
+            path="G:\\photo_data\\working_sets\\ig\\joialexandri\\img_152.jpg",
+        )
+        self._create_pose_derived_regions(
+            [
+                (4, 150, "upper_body", 0.91, 11, 21, 91, 181, 80, 160, 100, 200, 0, 1),
+                (5, 151, "torso", 0.90, 12, 22, 92, 182, 80, 160, 100, 200, 0, 1),
+                (6, 152, "full_person", 0.89, 13, 23, 93, 183, 80, 160, 100, 200, 0, 1),
+            ]
+        )
+        if tag_specs:
+            self._insert_image_tags(
+                [
+                    (file_id, tag, tag, "content", "folder", 0.4, 0)
+                    for file_id, tags in sorted(tag_specs.items())
+                    for tag in tags
+                ]
+            )
 
     def _seed_search_criteria_fixture(self) -> None:
         self._create_file_variant(

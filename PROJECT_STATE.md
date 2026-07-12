@@ -46,6 +46,7 @@ Not implemented:
 ## Future High-Priority Scope
 
 - Folder/global identity annotation belongs on a future folder/feed/identity page rather than normal search result reports. Any browser-side folder/global tags, aliases, NSFW flags, and notes must remain proposals until a reviewed importer and approved write contract exist.
+- Search criteria preflight should grow into a clearer estimate-and-confirm workflow for large searches. The user wants existing metadata/path/tag/root criteria such as `nsfw`, `asian`, `full-body`, root/folder, and exclude-tags filters to narrow candidate pools before expensive scans, with a preflight estimate mode that reports candidate count before the scan runs. Large candidate sets should require explicit confirmation such as `--allow-large-search` or a narrower query. Race/ethnicity filters must use existing user-provided metadata, tags, path, and folder data only, not pixel-based inference.
 
 ## Safety Rules
 
@@ -63,7 +64,7 @@ $env:PYTHONPATH = "G:\Programs\library_manager\src"
 python -m unittest discover -s tests
 ```
 
-Latest local result: 103 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-11 HTML search review annotation proposal implementation.
+Latest local result: 115 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-12 search criteria preflight semantics update.
 
 ## Local Service
 
