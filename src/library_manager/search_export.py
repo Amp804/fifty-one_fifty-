@@ -267,7 +267,6 @@ def search_manifest_to_html(
     review_header = "<th>review</th>" if include_review_controls else ""
     annotation_header = "<th>annotations</th>" if include_annotation_controls else ""
     review_toolbar = _review_toolbar() if include_review_controls else ""
-    folder_annotation_section = _folder_annotation_section() if include_annotation_controls else ""
     review_scripts = (
         _review_controls_script(
             manifest,
@@ -291,11 +290,6 @@ def search_manifest_to_html(
             ".annotation-controls{min-width:260px}.annotation-grid{display:grid;grid-template-columns:1fr;gap:5px}"
             ".annotation-field{display:grid;grid-template-columns:110px minmax(120px,1fr);align-items:center;gap:6px}"
             ".annotation-field input[type=text]{width:100%;box-sizing:border-box}"
-            ".folder-proposal{border:1px solid #ddd;padding:10px;margin:10px 0 12px}"
-            ".folder-grid{display:grid;grid-template-columns:repeat(2,minmax(260px,1fr));gap:8px 12px}"
-            ".folder-field{display:grid;grid-template-columns:150px minmax(120px,1fr);align-items:center;gap:6px}"
-            ".folder-field input[type=text],.folder-field textarea{width:100%;box-sizing:border-box}"
-            ".folder-field-wide{grid-column:1/-1}.folder-field textarea{min-height:54px}"
         )
     return (
         "<!doctype html><html><head><meta charset='utf-8'>"
@@ -329,7 +323,6 @@ def search_manifest_to_html(
         f"<pre>{_esc(parameters)}</pre>"
         "<h2>Results</h2>"
         f"{review_toolbar}"
-        f"{folder_annotation_section}"
         "<table><thead><tr>"
         f"{thumbnail_header}<th>row_index</th><th>file_id</th><th>display_path</th><th>root</th>"
         "<th>score</th><th>similarity</th><th>reason</th>"
@@ -522,7 +515,8 @@ def _annotation_text_field(index: int, field: str) -> str:
     )
 
 
-def _folder_annotation_section() -> str:
+def render_folder_annotation_panel(*, collapsed: bool = True) -> str:
+    """Return the future folder/feed annotation panel; standard search reports do not render it."""
     fields = []
     for field in FOLDER_ANNOTATION_FIELDS:
         if field in FOLDER_ANNOTATION_CHECKBOX_FIELDS:
@@ -531,11 +525,12 @@ def _folder_annotation_section() -> str:
             fields.append(_folder_textarea(field))
         else:
             fields.append(_folder_text_field(field))
+    open_attr = "" if collapsed else " open"
     return (
-        "<section class='folder-proposal' id='folder-annotation-proposal'>"
-        "<h3>Folder annotation proposal</h3>"
+        f"<details class='folder-proposal' id='folder-annotation-proposal'{open_attr}>"
+        "<summary>Folder annotation proposal</summary>"
         f"<div class='folder-grid'>{''.join(fields)}</div>"
-        "</section>"
+        "</details>"
     )
 
 
@@ -563,13 +558,6 @@ def _folder_textarea(field: str) -> str:
         f"<span>{_esc(field)}</span>"
         f"<textarea data-folder-field='{_esc(field)}'></textarea>"
         "</label>"
-    )
-    return (
-        f"<td class='review-controls' data-review-row='{_esc(index)}'>"
-        f"<div class='review-grid'>{options}</div>"
-        f"<input class='review-notes' type='text' data-row-index='{_esc(index)}' data-review-notes "
-        "placeholder='notes'>"
-        "</td>"
     )
 
 
@@ -769,8 +757,6 @@ def _review_controls_script(
     export_columns = ANNOTATION_REVIEW_EXPORT_COLUMNS if include_annotation_controls else REVIEW_EXPORT_COLUMNS
     annotation_fields = ANNOTATION_FIELDS if include_annotation_controls else ()
     annotation_checkbox_fields = tuple(sorted(ANNOTATION_CHECKBOX_FIELDS)) if include_annotation_controls else ()
-    folder_fields = FOLDER_ANNOTATION_FIELDS if include_annotation_controls else ()
-    folder_checkbox_fields = tuple(sorted(FOLDER_ANNOTATION_CHECKBOX_FIELDS)) if include_annotation_controls else ()
     context = {
         "manifest_type": "library_manager_search_review_decisions",
         "manifest_version": 1,
@@ -786,8 +772,6 @@ def _review_controls_script(
     annotation_scripts = (
         f"<script type='application/json' id='search-review-annotation-fields'>{_json_for_script(annotation_fields)}</script>"
         f"<script type='application/json' id='search-review-annotation-checkbox-fields'>{_json_for_script(annotation_checkbox_fields)}</script>"
-        f"<script type='application/json' id='search-review-folder-fields'>{_json_for_script(folder_fields)}</script>"
-        f"<script type='application/json' id='search-review-folder-checkbox-fields'>{_json_for_script(folder_checkbox_fields)}</script>"
     )
     return (
         f"<script type='application/json' id='search-review-context'>{_json_for_script(context)}</script>"
@@ -804,8 +788,6 @@ def _review_controls_script(
         "const decisionFields=JSON.parse(document.getElementById('search-review-decision-fields').textContent);"
         "const annotationFields=context.annotations_enabled?JSON.parse(document.getElementById('search-review-annotation-fields').textContent):[];"
         "const annotationCheckboxFields=new Set(context.annotations_enabled?JSON.parse(document.getElementById('search-review-annotation-checkbox-fields').textContent):[]);"
-        "const folderFields=context.annotations_enabled?JSON.parse(document.getElementById('search-review-folder-fields').textContent):[];"
-        "const folderCheckboxFields=new Set(context.annotations_enabled?JSON.parse(document.getElementById('search-review-folder-checkbox-fields').textContent):[]);"
         "const rowByIndex=new Map(rows.map((row)=>[String(row.row_index),row]));"
         "function controlsFor(rowIndex){"
         "return Array.from(document.querySelectorAll('[data-row-index=\"'+rowIndex+'\"]'));"
@@ -848,26 +830,12 @@ def _review_controls_script(
         "return rows.map(decisionRow).filter((row)=>row.selected_decisions.length>0||row.notes.length>0||rowHasAnnotation(row));"
         "}"
         "function folderProposal(){"
-        "if(!context.annotations_enabled){return null;}"
-        "const out={};"
-        "for(const field of folderFields){"
-        "const input=document.querySelector('[data-folder-field=\"'+field+'\"]');"
-        "out[field]=folderCheckboxFields.has(field)?Boolean(input&&input.checked):(input?input.value.trim():'');"
+        "return null;"
         "}"
-        "return Object.values(out).some((value)=>value===true||(typeof value==='string'&&value.length>0))?out:null;"
-        "}"
-        "function withFolderColumns(row, proposal){"
+        "function withFolderColumns(row){"
         "const out=Object.assign({},row);"
-        "for(const field of folderFields){out['folder_'+field]=proposal?proposal[field]:'';}"
+        "for(const field of exportFields){if(field.startsWith('folder_')){out[field]='';}}"
         "if(!out.row_kind){out.row_kind='result_review';}"
-        "return out;"
-        "}"
-        "function folderOnlyCsvRow(proposal){"
-        "const out={row_kind:'folder_annotation_proposal',search_id:context.search_id,report_generated_at:context.report_generated_at};"
-        "for(const field of annotationFields){out[field]=annotationCheckboxFields.has(field)?false:'';}"
-        "for(const field of decisionFields){out['decision_'+field]=false;}"
-        "out.selected_decisions=[];out.notes='';"
-        "for(const field of folderFields){out['folder_'+field]=proposal?proposal[field]:'';}"
         "return out;"
         "}"
         "function reviewPayload(){"
@@ -899,13 +867,11 @@ def _review_controls_script(
         "downloadText(context.review_export_name+'.json',JSON.stringify(reviewPayload(),null,2)+'\\n','application/json');"
         "}"
         "function exportReviewCsv(){"
-        "const proposal=folderProposal();"
-        "let rowsForExport=collectDecisions().map((row)=>withFolderColumns(row,proposal));"
-        "if(rowsForExport.length===0&&proposal){rowsForExport=[folderOnlyCsvRow(proposal)];}"
+        "const rowsForExport=collectDecisions().map((row)=>withFolderColumns(row));"
         "downloadText(context.review_export_name+'.csv',toCsv(rowsForExport),'text/csv');"
         "}"
         "function currentState(){"
-        "const state={rows:{},folder_annotation_proposal:folderProposal()};"
+        "const state={rows:{}};"
         "for(const row of rows){const selected=selectedFields(row.row_index);const notes=notesFor(row.row_index);"
         "const annotations=annotationsFor(row.row_index);"
         "if(selected.length>0||notes.length>0||hasAnnotations(annotations)){state.rows[row.row_index]={selected_decisions:selected,notes:notes,annotations:annotations};}}"
@@ -929,15 +895,11 @@ def _review_controls_script(
         "if(annotationCheckboxFields.has(field)){input.checked=Boolean(annotations[field]);}else{input.value=annotations[field]||'';}}"
         "}"
         "}"
-        "const proposal=state.folder_annotation_proposal||{};"
-        "for(const input of document.querySelectorAll('[data-folder-field]')){const field=input.getAttribute('data-folder-field');"
-        "if(folderCheckboxFields.has(field)){input.checked=Boolean(proposal[field]);}else{input.value=proposal[field]||'';}}"
         "}"
         "function clearDecisions(){"
         "for(const input of document.querySelectorAll('[data-review-field]')){input.checked=false;}"
         "for(const input of document.querySelectorAll('[data-review-notes]')){input.value='';}"
         "for(const input of document.querySelectorAll('[data-annotation-field]')){if(input.type==='checkbox'){input.checked=false;}else{input.value='';}}"
-        "for(const input of document.querySelectorAll('[data-folder-field]')){if(input.type==='checkbox'){input.checked=false;}else{input.value='';}}"
         "try{window.localStorage.removeItem(context.storage_key);}catch(error){}"
         "}"
         "document.getElementById('export-review-json').addEventListener('click',exportReviewJson);"
@@ -945,10 +907,8 @@ def _review_controls_script(
         "document.getElementById('clear-review-decisions').addEventListener('click',clearDecisions);"
         "document.addEventListener('change',(event)=>{if(event.target.matches('[data-review-field]')){saveState();}});"
         "document.addEventListener('change',(event)=>{if(event.target.matches('[data-annotation-field]')){saveState();}});"
-        "document.addEventListener('change',(event)=>{if(event.target.matches('[data-folder-field]')){saveState();}});"
         "document.addEventListener('input',(event)=>{if(event.target.matches('[data-review-notes]')){saveState();}});"
         "document.addEventListener('input',(event)=>{if(event.target.matches('[data-annotation-field]')){saveState();}});"
-        "document.addEventListener('input',(event)=>{if(event.target.matches('[data-folder-field]')){saveState();}});"
         "restoreState();"
         "})();"
         "</script>"

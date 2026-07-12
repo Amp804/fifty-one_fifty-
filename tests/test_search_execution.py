@@ -23,7 +23,6 @@ from library_manager.search_export import (
     ANNOTATION_FIELDS,
     ANNOTATION_REVIEW_EXPORT_COLUMNS,
     CSV_COLUMNS,
-    FOLDER_ANNOTATION_FIELDS,
     REVIEW_DECISION_FIELDS,
     REVIEW_EXPORT_COLUMNS,
     SearchThumbnailOptions,
@@ -528,7 +527,7 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertNotEqual(raised.exception.code, 0)
         self.assertFalse(output_path.exists())
 
-    def test_html_annotation_controls_render_after_review_when_enabled(self) -> None:
+    def test_html_annotation_controls_render_rows_without_folder_panel(self) -> None:
         self._create_pose_derived_regions(
             [
                 (1, 101, "pelvis_hips", 1.0, 10, 20, 90, 180, 80, 160, 100, 200, 0, 1),
@@ -558,11 +557,10 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertEqual(before, after)
         html = output_path.read_text(encoding="utf-8")
         lower = html.lower()
-        self.assertIn("folder-annotation-proposal", lower)
+        self.assertNotIn("folder-annotation-proposal", lower)
+        self.assertNotIn("data-folder-field", lower)
         for field in ANNOTATION_FIELDS:
             self.assertIn(f"data-annotation-field='{field}'", html)
-        for field in FOLDER_ANNOTATION_FIELDS:
-            self.assertIn(f"data-folder-field='{field}'", html)
         headers = _result_headers(html)
         self.assertEqual(headers[0], "row_index")
         self.assertGreater(headers.index("review"), headers.index("source_height"))
@@ -572,7 +570,7 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertNotIn("data:image", lower)
         self.assertNotIn("base64", lower)
 
-    def test_annotation_export_schema_includes_row_and_folder_fields(self) -> None:
+    def test_annotation_export_schema_includes_row_fields_without_folder_ui(self) -> None:
         self._create_pose_derived_regions(
             [
                 (1, 101, "pelvis_hips", 1.0, 10, 20, 90, 180, 80, 160, 100, 200, 0, 1),
@@ -596,15 +594,11 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertEqual(fields, list(ANNOTATION_REVIEW_EXPORT_COLUMNS))
         for field in ANNOTATION_FIELDS:
             self.assertIn(field, fields)
-        for field in FOLDER_ANNOTATION_FIELDS:
-            self.assertIn(f"folder_{field}", fields)
         self.assertIn("row_kind", fields)
         self.assertIn("folder_annotation_proposal", html)
-        self.assertIn("folderOnlyCsvRow", html)
+        self.assertNotIn("folderOnlyCsvRow", html)
         annotation_fields = _html_json_script(html, "search-review-annotation-fields")
         self.assertEqual(annotation_fields, list(ANNOTATION_FIELDS))
-        folder_fields = _html_json_script(html, "search-review-folder-fields")
-        self.assertEqual(folder_fields, list(FOLDER_ANNOTATION_FIELDS))
         rows = _html_json_script(html, "search-review-rows")
         self.assertFalse(rows[0]["nsfw"])
         self.assertEqual(rows[0]["suggest_tags"], "")
@@ -612,6 +606,8 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertEqual(rows[0]["race_ethnicity_tags"], "")
         self.assertEqual(rows[0]["row_kind"], "result_review")
         lower = html.lower()
+        self.assertNotIn("folder-annotation-proposal", lower)
+        self.assertNotIn("data-folder-field", lower)
         self.assertNotIn("data:image", lower)
         self.assertNotIn("base64", lower)
 
