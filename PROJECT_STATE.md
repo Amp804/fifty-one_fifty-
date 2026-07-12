@@ -14,7 +14,7 @@ Implemented:
 - read-only Track A search result export manifests/reports for JSON, CSV, and metadata-only HTML review;
 - explicit opt-in local derivative thumbnails for HTML search review reports;
 - explicit opt-in static browser-side review decision controls for HTML search reports, with local JSON/CSV decision downloads that are not database truth;
-- explicit opt-in static browser-side annotation proposal controls for HTML search reports, including row-level metadata proposals and folder-level proposal manifests that are not database truth;
+- explicit opt-in static browser-side row-level annotation proposal controls for HTML search reports, with local JSON/CSV downloads that are not database truth;
 - deterministic exact-cosine face search over existing Buffalo-L embeddings;
 - read-only compatible-face search using configurable exact-cosine similarity bands;
 - batched exact face-search filter evidence retrieval without per-candidate duplicate-family lookups;
@@ -41,6 +41,11 @@ Not implemented:
 - universal model inference;
 - ANN index creation.
 - hosted workflow artifacts are defined but must be verified in GitHub Actions for each branch/tag build.
+
+## Future High-Priority Scope
+
+- Search criteria and large-search preflight: narrow searches using existing metadata, path, and tag criteria such as `nsfw`, `asian`, full-body, root/folder, and excluded tags. Large searches should support an estimate/preflight mode that reports candidate count before expensive scans. If the candidate set is too large, the CLI/API should require explicit confirmation such as `--allow-large-search` or ask the operator to narrow criteria. Race/ethnicity filters must use existing user-provided metadata, tags, path, or folder data only, not pixel-based inference.
+- Folder/global identity annotation belongs on a future folder/feed/identity page rather than normal search result reports. Any browser-side folder/global tags, aliases, NSFW flags, and notes must remain proposals until a reviewed importer and approved write contract exist.
 
 ## Safety Rules
 
