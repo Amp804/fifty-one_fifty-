@@ -65,6 +65,7 @@ class DatabaseConfig:
 @dataclass(frozen=True)
 class PathsConfig:
     reports_dir: Path = field(default_factory=default_reports_dir)
+    ig_folder_index: Path | None = None
     legacy_scripts_dir: Path | None = None
     group_by_size_scripts_dir: Path | None = None
     move_and_rename_scripts_dir: Path | None = None
@@ -74,6 +75,7 @@ class PathsConfig:
     def to_dict(self) -> dict[str, str | None]:
         return {
             "reports_dir": str(self.reports_dir),
+            "ig_folder_index": _path_to_text(self.ig_folder_index),
             "legacy_scripts_dir": _path_to_text(self.legacy_scripts_dir),
             "group_by_size_scripts_dir": _path_to_text(self.group_by_size_scripts_dir),
             "move_and_rename_scripts_dir": _path_to_text(self.move_and_rename_scripts_dir),
@@ -187,6 +189,7 @@ class AppConfig:
         )
         paths = PathsConfig(
             reports_dir=_path(paths_payload.get("reports_dir"), defaults.paths.reports_dir),
+            ig_folder_index=_optional_path(paths_payload.get("ig_folder_index"), defaults.paths.ig_folder_index),
             legacy_scripts_dir=_optional_path(paths_payload.get("legacy_scripts_dir"), defaults.paths.legacy_scripts_dir),
             group_by_size_scripts_dir=_optional_path(
                 paths_payload.get("group_by_size_scripts_dir"),
