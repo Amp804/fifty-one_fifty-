@@ -7,6 +7,7 @@ from library_manager.api import (
     datasets,
     duplicates,
     environment,
+    ingestion,
     face_search,
     files,
     health,
@@ -43,6 +44,7 @@ def create_app() -> FastAPI:
     app.include_router(face_search.router)
     app.include_router(datasets.router)
     app.include_router(tag_audit.router)
+    app.include_router(ingestion.router)
     return app
 
 
