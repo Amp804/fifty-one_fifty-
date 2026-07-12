@@ -8,7 +8,10 @@ This document is a redacted read-only inventory of what the current production S
 - production SQLite views: 18
 - production roots: 5
 - production files: 715,249
-- production exact-hash families: 28,404
+- production exact-hash files: 715,249
+- production exact-hash algorithms: sha256 = 715,249 rows
+- production exact-hash duplicate groups: 28,404
+- production exact-hash files in duplicate groups: 64,017
 - production perceptual hash rows: 1,430,498
 - production identities: 1,442
 - production identity aliases: 2,690
@@ -18,6 +21,16 @@ This document is a redacted read-only inventory of what the current production S
 - production image tags: 231,428
 - production watermark annotations: 24,953
 - production tombstones: 0
+- production relocation assessment: caution
+- production relocation blockers: none
+- production relocation warnings: tombstones table exists but still has no production rows
+- production files with root_name: 715,249
+- production files with relative_path: 715,249
+- production absolute-path-only files: 0
+- production missing root references: 0
+- production root_name + relative_path collisions: 0
+- production stable exact-hash files: 715,249
+- production IG folder index input: not_supplied
 
 ## Metadata Source Map
 
@@ -36,6 +49,25 @@ This document is a redacted read-only inventory of what the current production S
 | `watermark_annotations` | file-level watermark evidence | Set-level and per-file watermark evidence are tracked as review inputs. | provisional review evidence. | partial | `wm` / `nc` folders are set-level evidence only. |
 | `tombstones` | rejected / intentionally removed evidence | Tombstones reserve rejected-file records with file-hash and reason evidence. | reserved lifecycle table, currently empty in production. | yes | Closest current lifecycle evidence for rejected files. |
 
+## Measured Provenance Summary
+
+### Image Tags
+
+| source | tag_type | is_manual | row_count | distinct_files | distinct_tags |
+| --- | --- | --- | --- | --- | --- |
+| `folder_path` | `source_folder` | `0` | 231,428 | 170,284 | 23 |
+
+### Identity Links
+
+| source | link_type | row_count | distinct_files | distinct_identities |
+| --- | --- | --- | --- | --- |
+| `ig_parent_folder` | `home_folder_member` | 504,590 | 504,590 | 1,442 |
+
+Notes:
+
+- The current production schema does not expose an `evidence_source` column for these tables, so the inventory reports the available `source`, `tag_type`, `is_manual`, and `link_type` fields only.
+- The measured summaries above are the source of truth for current production provenance; narrative claims elsewhere in this document should be read as shorthand for those counts.
+
 ## Tag Storage Map
 
 | object | status | evidence |
@@ -44,7 +76,7 @@ This document is a redacted read-only inventory of what the current production S
 | `canonical_tags` | missing | No production canonical registry exists yet. |
 | `tag_aliases` | missing | No production alias/ambiguity table exists yet. |
 | `tag_assertions` | missing | No production observation/proposal/manual assertion split exists yet. |
-| `metadata_observations` | missing | Windows Properties / EXIF-style observations live only in the IG folder index export today. |
+| `metadata_observations` | missing | Windows Properties / EXIF-style observations live only in the IG folder index export when one is supplied to the inventory tool. |
 | `tag_normalization_batches` | missing | No reversible normalization batch history exists in production. |
 
 ## Override And Proposal Patterns Already Present
@@ -58,14 +90,27 @@ This document is a redacted read-only inventory of what the current production S
 
 The current production model can regenerate absolute paths from `root_name` and `relative_path`, but it does not yet store a full asset / location history model.
 
-| capability | evidence |
+| capability | measured evidence |
 | --- | --- |
-| current file inventory | `files` |
-| logical roots | `roots` |
-| root-relative path regeneration | `root_name` + `relative_path` + configured root path |
-| exact hash evidence | `asset_hashes` |
-| duplicate families | `asset_families`, `asset_family_members` |
+| current file inventory | 715,249 files |
+| logical roots | 5 roots |
+| files with `root_name` | 715,249 |
+| files with `relative_path` | 715,249 |
+| absolute-path-only files | 0 |
+| missing root references | 0 |
+| duplicate `root_name` + `relative_path` collisions | 0 collision keys / 0 rows |
+| files with stable exact hashes | 715,249 |
+| exact hash coverage | 100.0% of files |
+| exact hash duplicate groups | 28,404 groups / 64,017 files |
 | relocation history | missing in production (`root_locations`, `asset_locations`, `asset_location_events`, `relocation_operations`, `relocation_conflicts`) |
+
+Explicit blockers in the current smoke:
+
+- none
+
+Warnings in the current smoke:
+
+- the `tombstones` table exists but still has no production rows, so rejected/restored lifecycle evidence is not yet populated.
 
 Hard-coded drive assumptions still appear in fixture helpers, tests, and some historical docs. They should be treated as operational references, not permanent identity.
 
@@ -84,7 +129,7 @@ Hard-coded drive assumptions still appear in fixture helpers, tests, and some hi
 
 - Instagram folder / handle evidence is currently represented by identity aliases and folder-name evidence, not by post/media/URL tables.
 - EroMe 1 / EroMe 2 / decided movement is visible through root names, phases, and path evidence, not through explicit move-event history tables.
-- The IG folder index export is the only local source that currently preserves Windows Properties / ExifTool-style metadata fields such as `Keywords`, `Subject`, and `XPKeywords`.
+- The IG folder index export is the only local source that currently preserves Windows Properties / ExifTool-style metadata fields such as `Keywords`, `Subject`, and `XPKeywords`, and the inventory reports that input as `not_supplied` unless a path is provided through CLI, config, or `LIBRARY_MANAGER_IG_FOLDER_INDEX`.
 
 ## IG Folder Index Summary
 
@@ -95,6 +140,8 @@ Hard-coded drive assumptions still appear in fixture helpers, tests, and some hi
 - folders with direct tags: 194
 - total direct tagged images: 61,677
 - metadata field keys observed: `Keywords`, `Subject`, `XPKeywords`
+
+If the IG folder index path is not supplied to the inventory tool, the report records `status: not_supplied` instead of guessing a local path.
 
 ## Draft Folder Manifest Shape
 

@@ -21,9 +21,11 @@ class MetadataLifecycleInventoryTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.db_path = Path(self.tmp.name) / "fixture.sqlite"
         shutil.copy2(FIXTURE, self.db_path)
+        self._ensure_asset_hashes_table()
         self.db = ReadOnlySQLite(self.db_path)
 
     def tearDown(self) -> None:
+        self.db = None  # type: ignore[assignment]
         self.tmp.cleanup()
 
     def test_inventory_reports_current_metadata_and_gaps(self) -> None:
@@ -36,12 +38,21 @@ class MetadataLifecycleInventoryTests(unittest.TestCase):
         self.assertTrue(any("asset/location history" in item for item in inventory["lifecycle_gap_report"]))
         self.assertTrue(inventory["objects"]["image_tags"]["exists"])
         self.assertFalse(inventory["objects"].get("canonical_tags", {}).get("exists"))
+        self.assertTrue(inventory["image_tag_provenance"])
+        self.assertTrue(inventory["identity_link_provenance"])
+        self.assertEqual(inventory["ig_folder_index"]["status"], "not_supplied")
+        self.assertIn("distinct_files_with_exact_hashes", inventory["hash_coverage"])
+        self.assertIn("assessment", inventory["relocation_readiness"])
 
     def test_markdown_summary_is_redacted_and_includes_key_sections(self) -> None:
         inventory = collect_inventory(self.db, repo_root=REPO_ROOT)
         markdown = render_markdown(inventory)
         self.assertIn("## Folder Manifest Draft", markdown)
         self.assertIn("## Draft SQLite Table/View Options", markdown)
+        self.assertIn("## Tag Provenance", markdown)
+        self.assertIn("## Identity-Link Provenance", markdown)
+        self.assertIn("## Relocation Readiness", markdown)
+        self.assertIn("status: `not_supplied`", markdown)
         self.assertNotIn(r"G:\photo_data\working_sets", markdown)
         self.assertNotIn(r"G:\Programs\scripts\library_index", markdown)
         self.assertIn("<working_sets>", markdown)
@@ -87,11 +98,105 @@ class MetadataLifecycleInventoryTests(unittest.TestCase):
         inventory = collect_inventory(self.db, repo_root=REPO_ROOT, ig_folder_index_path=ig_index)
         ig_summary = inventory["ig_folder_index"]
         self.assertEqual(ig_summary["schema_version"], "ig_folder_index.v1")
+        self.assertEqual(ig_summary["status"], "present")
         self.assertEqual(ig_summary["folder_count"], 2)
         self.assertEqual(ig_summary["metadata_field_keys"], ["Keywords", "Subject", "XPKeywords"])
         self.assertIn("metadata_fields", ig_summary["sample_folder_fields"])
         self.assertEqual(ig_summary["metadata_field_key_counts"]["Keywords"], 1)
         self.assertEqual(ig_summary["scan_root"], "<working_sets>\\ig")
+
+    def test_inventory_reports_measured_relocation_hash_and_provenance_gaps(self) -> None:
+        baseline = collect_inventory(self.db, repo_root=REPO_ROOT)
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            file_rows = conn.execute(
+                "SELECT file_id, root_name, relative_path FROM files ORDER BY file_id LIMIT 5"
+            ).fetchall()
+            hash_rows = conn.execute(
+                "SELECT file_id FROM asset_hashes ORDER BY file_id LIMIT 2"
+            ).fetchall()
+            identity_id = int(conn.execute("SELECT identity_id FROM identities ORDER BY identity_id LIMIT 1").fetchone()[0])
+            target_file_id = int(file_rows[4]["file_id"])
+            conn.execute(
+                "UPDATE files SET root_name = '', relative_path = '' WHERE file_id = ?",
+                (int(file_rows[0]["file_id"]),),
+            )
+            conn.execute(
+                "UPDATE files SET relative_path = '' WHERE file_id = ?",
+                (int(file_rows[1]["file_id"]),),
+            )
+            conn.execute(
+                "UPDATE files SET root_name = ?, relative_path = ? WHERE file_id = ?",
+                ("missing_root", "orphan/example.jpg", int(file_rows[2]["file_id"])),
+            )
+            conn.execute(
+                "UPDATE files SET root_name = ?, relative_path = ? WHERE file_id = ?",
+                (file_rows[4]["root_name"], file_rows[4]["relative_path"], int(file_rows[3]["file_id"])),
+            )
+            conn.execute(
+                "UPDATE asset_hashes SET content_hash = NULL WHERE file_id = ?",
+                (int(hash_rows[0]["file_id"]),),
+            )
+            conn.execute(
+                "UPDATE asset_hashes SET content_hash = ? WHERE file_id = ?",
+                ("not-a-real-hash", int(hash_rows[1]["file_id"])),
+            )
+            conn.execute(
+                """
+                INSERT INTO image_tags (
+                    file_id, tag, tag_norm, tag_type, source, confidence, is_manual, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    target_file_id,
+                    "custom_provenance_tag",
+                    "custom_provenance_tag",
+                    "quality",
+                    "unexpected_source",
+                    1.0,
+                    1,
+                    "2026-07-12T00:00:00Z",
+                    "2026-07-12T00:00:00Z",
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO file_identity_links (
+                    file_id, identity_id, link_type, source, confidence, face_similarity, notes, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    target_file_id,
+                    identity_id,
+                    "curated_override",
+                    "unexpected_identity_source",
+                    0.25,
+                    0.0,
+                    "unexpected provenance test row",
+                    "2026-07-12T00:00:00Z",
+                    "2026-07-12T00:00:00Z",
+                ),
+            )
+            conn.commit()
+
+        inventory = collect_inventory(self.db, repo_root=REPO_ROOT)
+        relocation = inventory["relocation_readiness"]
+        hash_coverage = inventory["hash_coverage"]
+        tag_provenance = inventory["image_tag_provenance"]
+        link_provenance = inventory["identity_link_provenance"]
+
+        self.assertEqual(relocation["total_files"], baseline["relocation_readiness"]["total_files"])
+        self.assertEqual(relocation["files_with_root_name"], baseline["relocation_readiness"]["files_with_root_name"] - 1)
+        self.assertEqual(relocation["files_with_relative_path"], baseline["relocation_readiness"]["files_with_relative_path"] - 2)
+        self.assertEqual(relocation["absolute_path_only_files"], baseline["relocation_readiness"]["absolute_path_only_files"] + 1)
+        self.assertEqual(relocation["missing_root_references"], baseline["relocation_readiness"]["missing_root_references"] + 1)
+        self.assertGreaterEqual(relocation["duplicate_root_relative_collision_keys"], 1)
+        self.assertEqual(hash_coverage["missing_or_blank_hash_rows"], baseline["hash_coverage"]["missing_or_blank_hash_rows"] + 1)
+        self.assertEqual(hash_coverage["invalid_hash_rows"], baseline["hash_coverage"]["invalid_hash_rows"] + 1)
+        self.assertTrue(any(row.get("source") == "unexpected_source" and row.get("tag_type") == "quality" and row.get("is_manual") == 1 for row in tag_provenance))
+        self.assertTrue(any(row.get("source") == "unexpected_identity_source" and row.get("link_type") == "curated_override" for row in link_provenance))
+        self.assertTrue(relocation["blockers"])
+        self.assertTrue(hash_coverage["warnings"])
 
     def test_inventory_detects_group_and_per_file_override_views_when_present(self) -> None:
         with sqlite3.connect(self.db_path) as conn:
@@ -138,6 +243,10 @@ class MetadataLifecycleInventoryTests(unittest.TestCase):
         self.assertEqual(payload["inventory_type"], "metadata_lifecycle_inventory")
         self.assertIn("folder_manifest_draft", payload)
         self.assertIn("draft_sqlite_table_options", payload)
+        self.assertEqual(payload["ig_folder_index"]["status"], "not_supplied")
+        self.assertIn("image_tag_provenance", payload)
+        self.assertIn("identity_link_provenance", payload)
+        self.assertIn("algorithm_counts", payload["hash_coverage"])
 
     def test_read_only_queries_are_used(self) -> None:
         before = self._count("sqlite_schema")
@@ -159,6 +268,47 @@ class MetadataLifecycleInventoryTests(unittest.TestCase):
     def _count(self, table: str) -> int:
         with sqlite3.connect(self.db_path) as conn:
             return int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+
+    def _ensure_asset_hashes_table(self) -> None:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'asset_hashes'"
+            ).fetchone()
+            if not has_table:
+                conn.execute(
+                    """
+                    CREATE TABLE asset_hashes (
+                        hash_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        file_id INTEGER NOT NULL,
+                        hash_algorithm TEXT,
+                        content_hash TEXT,
+                        size_bytes INTEGER,
+                        source_mtime_ns INTEGER,
+                        processed_at TEXT,
+                        status TEXT,
+                        error TEXT
+                    )
+                    """
+                )
+                rows = conn.execute("SELECT file_id FROM files ORDER BY file_id").fetchall()
+                for row in rows:
+                    file_id = int(row["file_id"])
+                    conn.execute(
+                        """
+                        INSERT INTO asset_hashes (
+                            file_id, hash_algorithm, content_hash, size_bytes, source_mtime_ns, processed_at, status, error
+                        ) VALUES (?, ?, ?, NULL, NULL, ?, ?, NULL)
+                        """,
+                        (
+                            file_id,
+                            "sha256",
+                            f"{file_id:064x}",
+                            "2026-07-12T00:00:00Z",
+                            "ok",
+                        ),
+                    )
+            conn.commit()
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@ Implemented:
 - explicit opt-in local derivative thumbnails for HTML search review reports;
 - explicit opt-in static browser-side review decision controls for HTML search reports, with local JSON/CSV decision downloads that are not database truth;
 - explicit opt-in static browser-side row-level annotation proposal controls for HTML search reports, with local JSON/CSV downloads that are not database truth;
-- read-only metadata and lifecycle inventory tooling for production SQLite, IG folder index exports, relocation readiness, and draft manifest/table options;
+- read-only metadata and lifecycle inventory tooling for production SQLite, IG folder index exports, measured relocation/hash summaries, and draft manifest/table options;
 - deterministic exact-cosine face search over existing Buffalo-L embeddings;
 - read-only compatible-face search using configurable exact-cosine similarity bands;
 - batched exact face-search filter evidence retrieval without per-candidate duplicate-family lookups;
@@ -56,6 +56,7 @@ Not implemented:
 - Do not commit production SQLite databases, WAL/SHM files, source images, model weights, generated reports, local configs, API keys, or caches.
 - Generated reports live under `reports/` and are ignored.
 - Machine-local configuration defaults to `%LOCALAPPDATA%\FiftyOneFifty\config.json` or `LIBRARY_MANAGER_CONFIG`.
+- Optional IG folder index inventory input can be supplied through CLI, config, or `LIBRARY_MANAGER_IG_FOLDER_INDEX`; otherwise the inventory reports `not_supplied`.
 - The synthetic fixture `tests/fixtures/synthetic_library_fixture.sqlite` is intentionally versioned because tests require it.
 - The FiftyOne virtual environment at `G:\Programs\fiftyone\venv` is read-only and outside this repo.
 
@@ -66,7 +67,7 @@ $env:PYTHONPATH = "G:\Programs\library_manager\src"
 python -m unittest discover -s tests
 ```
 
-Latest local result: 115 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-12 search criteria preflight semantics update.
+Latest local result: 123 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-12 inventory evidence update.
 
 ## Local Service
 

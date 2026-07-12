@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -17,6 +18,7 @@ from library_manager.metadata_lifecycle_inventory import (
     DEFAULT_REPORT_BASENAME,
     collect_inventory,
     render_markdown,
+    resolve_ig_folder_index_path,
     write_inventory_reports,
 )
 
@@ -51,10 +53,11 @@ def main(argv: list[str] | None = None) -> int:
         config.database.production_path if args.profile == "production" else config.database.fixture_path
     )
     db = ReadOnlySQLite(db_path, query_timeout_ms=120_000)
+    ig_folder_index_path = resolve_ig_folder_index_path(args.ig_folder_index, config=config, environ=os.environ)
     inventory = collect_inventory(
         db,
         repo_root=REPO_ROOT,
-        ig_folder_index_path=Path(args.ig_folder_index) if args.ig_folder_index else None,
+        ig_folder_index_path=ig_folder_index_path,
     )
     paths = write_inventory_reports(inventory, args.output_root, report_basename=args.report_basename)
     if args.render_markdown:
@@ -73,7 +76,9 @@ def _summary_payload(inventory: dict, paths) -> dict:
         "metadata_source_count": len(inventory.get("metadata_source_map", [])),
         "tag_storage_count": len(inventory.get("tag_storage_map", [])),
         "source_identifier_count": len(inventory.get("source_identifier_map", [])),
-        "hash_coverage_count": len(inventory.get("hash_coverage", [])),
+        "image_tag_provenance_count": len(inventory.get("image_tag_provenance", [])),
+        "identity_link_provenance_count": len(inventory.get("identity_link_provenance", [])),
+        "hash_algorithm_count": len(inventory.get("hash_coverage", {}).get("algorithm_counts", [])),
         "gap_count": len(inventory.get("lifecycle_gap_report", [])),
     }
 

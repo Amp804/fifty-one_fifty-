@@ -3,17 +3,17 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import json
+import os
 import re
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from .db.readonly import ReadOnlySQLite
 from .db.schema_catalog import describe_object, find_columns, schema_summary
 
-
-DEFAULT_IG_FOLDER_INDEX_PATH = Path(r"C:\Users\ajone\Documents\files\ig_folder_index.json")
 DEFAULT_REPORT_BASENAME = "metadata_lifecycle_inventory"
 DEFAULT_REPO_SCAN_DIRS = ("src", "tools", "tests", "docs")
+IG_FOLDER_INDEX_ENV_VAR = "LIBRARY_MANAGER_IG_FOLDER_INDEX"
 
 
 @dataclass(frozen=True)
@@ -108,9 +108,12 @@ def collect_inventory(
     ig_folder_index_path: str | Path | None = None,
 ) -> dict[str, Any]:
     repo_root_path = Path(repo_root)
-    ig_index_path = Path(ig_folder_index_path) if ig_folder_index_path else DEFAULT_IG_FOLDER_INDEX_PATH
+    ig_index_path = Path(ig_folder_index_path) if ig_folder_index_path else None
     schema = schema_summary(db)
     objects = {name: _snapshot_object(db, name) for name in RELEVANT_OBJECTS}
+    image_tag_provenance = _image_tag_provenance_summary(db, objects)
+    identity_link_provenance = _identity_link_provenance_summary(db, objects)
+    hash_coverage = _hash_coverage(db, objects)
     inventory = {
         "inventory_type": "metadata_lifecycle_inventory",
         "generated_at": _utc_now(),
@@ -123,8 +126,10 @@ def collect_inventory(
         "metadata_source_map": _metadata_source_map(objects),
         "tag_storage_map": _tag_storage_map(objects),
         "source_identifier_map": _source_identifier_map(objects),
-        "hash_coverage": _hash_coverage(objects),
-        "relocation_readiness": _relocation_readiness(objects),
+        "image_tag_provenance": image_tag_provenance,
+        "identity_link_provenance": identity_link_provenance,
+        "hash_coverage": hash_coverage,
+        "relocation_readiness": _relocation_readiness(objects, db, hash_coverage),
         "lifecycle_state_report": _lifecycle_state_report(objects),
         "lifecycle_gap_report": _lifecycle_gap_report(objects),
         "folder_manifest_draft": _folder_manifest_draft(),
@@ -162,15 +167,44 @@ def render_markdown(inventory: dict[str, Any]) -> str:
     lines.extend(_markdown_rows(inventory.get("tag_storage_map", [])))
     lines.extend(["", "## Source Identifiers", ""])
     lines.extend(_markdown_rows(inventory.get("source_identifier_map", [])))
+    lines.extend(["", "## Tag Provenance", ""])
+    lines.extend(_markdown_rows(inventory.get("image_tag_provenance", [])))
+    lines.extend(["", "## Identity-Link Provenance", ""])
+    lines.extend(_markdown_rows(inventory.get("identity_link_provenance", [])))
     lines.extend(["", "## Hash Coverage", ""])
-    lines.extend(_markdown_rows(inventory.get("hash_coverage", [])))
+    hash_coverage = inventory.get("hash_coverage", {})
+    lines.append(f"- total_files: `{hash_coverage.get('total_files')}`")
+    lines.append(f"- distinct_files_with_exact_hashes: `{hash_coverage.get('distinct_files_with_exact_hashes')}`")
+    lines.append(f"- coverage_percent: `{hash_coverage.get('coverage_percent')}`")
+    lines.append(f"- missing_or_blank_hash_rows: `{hash_coverage.get('missing_or_blank_hash_rows')}`")
+    lines.append(f"- invalid_hash_rows: `{hash_coverage.get('invalid_hash_rows')}`")
+    lines.append(f"- duplicate_hash_groups: `{hash_coverage.get('duplicate_hash_groups')}`")
+    lines.append(f"- files_in_duplicate_hash_groups: `{hash_coverage.get('files_in_duplicate_hash_groups')}`")
+    lines.extend(["", "### Hash Algorithms", ""])
+    lines.extend(_markdown_rows(hash_coverage.get("algorithm_counts", [])))
     lines.extend(["", "## Relocation Readiness", ""])
     relocation = inventory.get("relocation_readiness", {})
-    lines.append(f"- ready_for_move: `{relocation.get('ready_for_move')}`")
-    lines.append(f"- relative_paths_preserved: `{relocation.get('relative_paths_preserved')}`")
-    lines.append(f"- absolute_paths_regenerated: `{relocation.get('absolute_paths_regenerated')}`")
-    lines.append(f"- stable_ids_supported: `{relocation.get('stable_ids_supported')}`")
-    lines.append("")
+    lines.append(f"- assessment: `{relocation.get('assessment')}`")
+    lines.append(f"- total_files: `{relocation.get('total_files')}`")
+    lines.append(f"- files_with_root_name: `{relocation.get('files_with_root_name')}`")
+    lines.append(f"- files_with_relative_path: `{relocation.get('files_with_relative_path')}`")
+    lines.append(f"- absolute_path_only_files: `{relocation.get('absolute_path_only_files')}`")
+    lines.append(f"- missing_root_references: `{relocation.get('missing_root_references')}`")
+    lines.append(f"- duplicate_root_relative_collision_keys: `{relocation.get('duplicate_root_relative_collision_keys')}`")
+    lines.append(f"- duplicate_root_relative_collision_rows: `{relocation.get('duplicate_root_relative_collision_rows')}`")
+    lines.append(f"- files_with_stable_exact_hashes: `{relocation.get('files_with_stable_exact_hashes')}`")
+    lines.extend(["", "### Blockers", ""])
+    blockers = relocation.get("blockers", []) or []
+    if blockers:
+        lines.extend(f"- {item}" for item in blockers)
+    else:
+        lines.append("- none")
+    lines.extend(["", "### Warnings", ""])
+    warnings = relocation.get("warnings", []) or []
+    if warnings:
+        lines.extend(f"- {item}" for item in warnings)
+    else:
+        lines.append("- none")
     lines.append("## Lifecycle Gaps")
     lines.extend(f"- {item}" for item in inventory.get("lifecycle_gap_report", []))
     lines.extend(["", "## Folder Manifest Draft", ""])
@@ -184,9 +218,10 @@ def render_markdown(inventory: dict[str, Any]) -> str:
     lines.extend(["", "## IG Folder Index", ""])
     ig_index = inventory.get("ig_folder_index", {})
     if not ig_index:
-        lines.append("- not supplied")
+        lines.append("- status: `not_supplied`")
     else:
         lines.append(f"- path: `{ig_index.get('path')}`")
+        lines.append(f"- status: `{ig_index.get('status')}`")
         lines.append(f"- schema_version: `{ig_index.get('schema_version')}`")
         lines.append(f"- folder_count: `{ig_index.get('folder_count')}`")
         lines.append(f"- supported_image_count: `{ig_index.get('supported_image_count')}`")
@@ -477,59 +512,200 @@ def _source_identifier_map(objects: dict[str, dict[str, Any]]) -> list[dict[str,
     ]
 
 
-def _hash_coverage(objects: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
-    return [
-        _entry(
-            "asset_hashes",
-            scope="exact content hash evidence",
-            provenance="SHA-256 rows exist for every file in production.",
-            normalization_state="stable hash evidence.",
-            searchable="partial",
-            object_name="asset_hashes",
-            notes="Used for exact duplicate families and relocation-safe file recognition.",
-            objects=objects,
-        ),
-        _entry(
-            "perceptual_hashes",
-            scope="perceptual hash evidence",
-            provenance="pHash/dHash rows exist for the production library with some decode errors recorded.",
-            normalization_state="stable perceptual evidence.",
-            searchable="partial",
-            object_name="perceptual_hashes",
-            notes="Supports near-duplicate and change-detection reasoning.",
-            objects=objects,
-        ),
-        _entry(
-            "asset_families",
-            scope="exact-hash duplicate families",
-            provenance="Exact-copy family membership is preserved independently of file path.",
-            normalization_state="resolved duplicate grouping.",
-            searchable="partial",
-            object_name="asset_families",
-            notes="This is the current exact-duplicate preservation surface.",
-            objects=objects,
-        ),
-        _entry(
-            "perceptual_duplicate_candidates",
-            scope="near-duplicate candidate review",
-            provenance="Perceptual duplicate candidates preserve review status and relationship tier.",
-            normalization_state="review queue evidence.",
-            searchable="partial",
-            object_name="perceptual_duplicate_candidates",
-            notes="Useful for watermark / resize / recompress candidate review.",
-            objects=objects,
-        ),
+def _image_tag_provenance_summary(db: ReadOnlySQLite, objects: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    if not objects.get("image_tags", {}).get("exists"):
+        return []
+    group_columns = ["source", "tag_type", "is_manual"]
+    if "evidence_source" in _table_columns(db, "image_tags"):
+        group_columns.append("evidence_source")
+    select_fields = ", ".join(group_columns)
+    order_clause = ", ".join(group_columns)
+    rows = db.fetch_all(
+        f"""
+        SELECT
+          {select_fields},
+          COUNT(*) AS row_count,
+          COUNT(DISTINCT file_id) AS distinct_files,
+          COUNT(DISTINCT tag_norm) AS distinct_tags
+        FROM image_tags
+        GROUP BY {order_clause}
+        ORDER BY row_count DESC, {order_clause}
+        """
+    )
+    return [dict(row) for row in rows]
+
+
+def _identity_link_provenance_summary(db: ReadOnlySQLite, objects: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    if not objects.get("file_identity_links", {}).get("exists"):
+        return []
+    group_columns = ["source", "link_type"]
+    if "evidence_source" in _table_columns(db, "file_identity_links"):
+        group_columns.append("evidence_source")
+    select_fields = ", ".join(group_columns)
+    order_clause = ", ".join(group_columns)
+    rows = db.fetch_all(
+        f"""
+        SELECT
+          {select_fields},
+          COUNT(*) AS row_count,
+          COUNT(DISTINCT file_id) AS distinct_files,
+          COUNT(DISTINCT identity_id) AS distinct_identities
+        FROM file_identity_links
+        GROUP BY {order_clause}
+        ORDER BY row_count DESC, {order_clause}
+        """
+    )
+    return [dict(row) for row in rows]
+
+
+def _hash_coverage(db: ReadOnlySQLite, objects: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    total_files = _table_count(db, "files") or 0
+    asset_hash_columns = _table_columns(db, "asset_hashes")
+    has_source_column = "source" in asset_hash_columns
+    algorithm_counts: dict[str, dict[str, Any]] = {}
+    distinct_files_with_exact_hashes: set[int] = set()
+    duplicate_groups: dict[tuple[str, str], int] = {}
+    missing_or_blank_hash_rows = 0
+    invalid_hash_rows = 0
+    orphan_hash_rows = 0
+    exact_hash_rows = 0
+
+    select_columns = ["file_id", "hash_algorithm", "content_hash", "status"]
+    if has_source_column:
+        select_columns.append("source")
+    query = f"SELECT f.file_id AS matched_file_id, ah.{', ah.'.join(select_columns)} FROM asset_hashes ah LEFT JOIN files f ON f.file_id = ah.file_id"
+    for row in db.iter_all(query):
+        file_id = row.get("file_id")
+        matched_file_id = row.get("matched_file_id")
+        algorithm = _normalize_text(row.get("hash_algorithm"))
+        content_hash = _normalize_text(row.get("content_hash"))
+        status = _normalize_text(row.get("status"))
+        if matched_file_id is None:
+            orphan_hash_rows += 1
+        else:
+            distinct_files_with_exact_hashes.add(int(file_id))
+        if not content_hash:
+            missing_or_blank_hash_rows += 1
+            continue
+        if not _is_valid_hash_value(algorithm, content_hash):
+            invalid_hash_rows += 1
+            continue
+        if status and status != "ok":
+            invalid_hash_rows += 1
+            continue
+        exact_hash_rows += 1
+        alg_key = algorithm or "unknown"
+        alg_payload = algorithm_counts.setdefault(
+            alg_key,
+            {"hash_algorithm": alg_key, "row_count": 0, "distinct_files": set(), "distinct_hashes": set()},
+        )
+        alg_payload["row_count"] += 1
+        if file_id is not None:
+            alg_payload["distinct_files"].add(int(file_id))
+        alg_payload["distinct_hashes"].add(content_hash)
+        duplicate_groups[(alg_key, content_hash)] = duplicate_groups.get((alg_key, content_hash), 0) + 1
+
+    algorithm_rows = [
+        {
+            "name": item["hash_algorithm"],
+            "hash_algorithm": item["hash_algorithm"],
+            "row_count": item["row_count"],
+            "distinct_files": len(item["distinct_files"]),
+            "distinct_hashes": len(item["distinct_hashes"]),
+        }
+        for item in sorted(algorithm_counts.values(), key=lambda entry: (-entry["row_count"], entry["hash_algorithm"]))
     ]
-
-
-def _relocation_readiness(objects: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    duplicate_hash_groups = sum(1 for count in duplicate_groups.values() if count > 1)
+    files_in_duplicate_hash_groups = sum(count for count in duplicate_groups.values() if count > 1)
+    coverage_percent = round((len(distinct_files_with_exact_hashes) / total_files) * 100.0, 4) if total_files else None
+    blockers: list[str] = []
+    warnings: list[str] = []
+    if total_files == 0:
+        blockers.append("No files rows were found, so hash coverage cannot be measured.")
+    if missing_or_blank_hash_rows:
+        warnings.append(f"{missing_or_blank_hash_rows} hash rows were missing or blank.")
+    if invalid_hash_rows:
+        warnings.append(f"{invalid_hash_rows} hash rows were malformed or had unsupported status values.")
+    if orphan_hash_rows:
+        warnings.append(f"{orphan_hash_rows} hash rows were not linked to a file row.")
     return {
-        "ready_for_move": bool(objects.get("roots", {}).get("exists") and objects.get("files", {}).get("exists")),
-        "relative_paths_preserved": bool(objects.get("files", {}).get("exists")),
-        "absolute_paths_regenerated": bool(objects.get("roots", {}).get("exists") and objects.get("files", {}).get("exists")),
-        "stable_ids_supported": bool(objects.get("files", {}).get("exists") and objects.get("asset_hashes", {}).get("exists")),
+        "total_files": total_files,
+        "distinct_files_with_exact_hashes": len(distinct_files_with_exact_hashes),
+        "coverage_percent": coverage_percent,
+        "missing_or_blank_hash_rows": missing_or_blank_hash_rows,
+        "invalid_hash_rows": invalid_hash_rows,
+        "orphan_hash_rows": orphan_hash_rows,
+        "exact_hash_rows": exact_hash_rows,
+        "algorithm_counts": algorithm_rows,
+        "duplicate_hash_groups": duplicate_hash_groups,
+        "files_in_duplicate_hash_groups": files_in_duplicate_hash_groups,
+        "blockers": blockers,
+        "warnings": warnings,
+        "notes": [
+            "Coverage is measured against distinct files with valid exact-hash evidence.",
+            "Only hashes with known exact-hash validation are counted as stable exact hashes.",
+        ],
+    }
+
+
+def _relocation_readiness(
+    objects: dict[str, dict[str, Any]],
+    db: ReadOnlySQLite,
+    hash_coverage: dict[str, Any],
+) -> dict[str, Any]:
+    total_files = _table_count(db, "files") or 0
+    files_with_root_name = _count_where(db, "files", "root_name IS NOT NULL AND TRIM(root_name) <> ''")
+    files_with_relative_path = _count_where(db, "files", "relative_path IS NOT NULL AND TRIM(relative_path) <> ''")
+    absolute_path_only_files = _count_where(
+        db,
+        "files",
+        "(root_name IS NULL OR TRIM(root_name) = '') AND (relative_path IS NULL OR TRIM(relative_path) = '')",
+    )
+    missing_root_references = _count_missing_root_references(db)
+    duplicate_root_relative_collision_keys, duplicate_root_relative_collision_rows = _count_root_relative_collisions(db)
+    files_with_stable_exact_hashes = int(hash_coverage.get("distinct_files_with_exact_hashes") or 0)
+
+    blockers: list[str] = []
+    warnings: list[str] = []
+    if total_files == 0:
+        blockers.append("No files rows were found.")
+    if absolute_path_only_files:
+        blockers.append(f"{absolute_path_only_files} files have only absolute-path evidence and no root-relative identity.")
+    if missing_root_references:
+        blockers.append(f"{missing_root_references} files reference roots that do not exist in the roots table.")
+    if duplicate_root_relative_collision_keys:
+        blockers.append(
+            f"{duplicate_root_relative_collision_keys} root_name + relative_path collisions were detected across {duplicate_root_relative_collision_rows} rows."
+        )
+    if files_with_root_name < total_files:
+        blockers.append(f"{total_files - files_with_root_name} files are missing root_name values.")
+    if files_with_relative_path < total_files:
+        blockers.append(f"{total_files - files_with_relative_path} files are missing relative_path values.")
+    if total_files and files_with_stable_exact_hashes < total_files:
+        warnings.append(f"Only {files_with_stable_exact_hashes} of {total_files} files have stable exact hashes.")
+    if objects.get("tombstones", {}).get("exists") and _table_count(db, "tombstones") == 0:
+        warnings.append("The tombstones table exists but still has no production rows.")
+
+    assessment = "ready"
+    if blockers:
+        assessment = "not_ready"
+    elif warnings:
+        assessment = "caution"
+
+    return {
+        "assessment": assessment,
+        "total_files": total_files,
+        "files_with_root_name": files_with_root_name,
+        "files_with_relative_path": files_with_relative_path,
+        "absolute_path_only_files": absolute_path_only_files,
+        "missing_root_references": missing_root_references,
+        "duplicate_root_relative_collision_keys": duplicate_root_relative_collision_keys,
+        "duplicate_root_relative_collision_rows": duplicate_root_relative_collision_rows,
+        "files_with_stable_exact_hashes": files_with_stable_exact_hashes,
+        "blockers": blockers,
+        "warnings": warnings,
         "current_root_dependency": "root_name + relative_path + root path configuration",
-        "hardcoded_drive_dependency": "Several docs, tests, and fixture helpers still reference G: paths; see code_path_dependencies.",
+        "hardcoded_drive_dependency": "Several docs, tests, and fixture helpers still reference drive-specific paths; see code_path_dependencies.",
     }
 
 
@@ -763,9 +939,11 @@ def _code_path_dependencies(repo_root: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def _ig_folder_index_summary(path: Path) -> dict[str, Any]:
+def _ig_folder_index_summary(path: Path | None) -> dict[str, Any]:
+    if path is None:
+        return {"exists": False, "status": "not_supplied"}
     if not path.exists():
-        return {"path": str(path), "exists": False}
+        return {"path": str(path), "exists": False, "status": "missing"}
     payload = json.loads(path.read_text(encoding="utf-8"))
     folders = payload.get("folders") or []
     metadata_field_counts: dict[str, int] = {}
@@ -780,6 +958,7 @@ def _ig_folder_index_summary(path: Path) -> dict[str, Any]:
     return {
         "path": str(path),
         "exists": True,
+        "status": "present",
         "schema_version": payload.get("schema_version"),
         "generated_at_utc": payload.get("generated_at_utc"),
         "scan_root": _redact_path_text(str(payload.get("scan_root") or "")),
@@ -797,6 +976,96 @@ def _ig_folder_index_summary(path: Path) -> dict[str, Any]:
             "Observed metadata field keys are the user-visible folder metadata surface for the IG scan export.",
         ],
     }
+
+
+def resolve_ig_folder_index_path(
+    explicit_path: str | Path | None = None,
+    *,
+    config: Any | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> Path | None:
+    if explicit_path not in (None, ""):
+        return Path(explicit_path)
+    config_path = getattr(getattr(config, "paths", None), "ig_folder_index", None)
+    if config_path not in (None, ""):
+        return Path(config_path)
+    env = environ or os.environ
+    env_path = str(env.get(IG_FOLDER_INDEX_ENV_VAR) or "").strip()
+    if env_path:
+        return Path(env_path)
+    return None
+
+
+def _table_columns(db: ReadOnlySQLite, name: str) -> set[str]:
+    if not db.object_exists(name, ("table", "view")):
+        return set()
+    return {str(row["name"]) for row in db.fetch_all(f'PRAGMA table_info("{name}")')}
+
+
+def _table_count(db: ReadOnlySQLite, name: str) -> int | None:
+    if not db.object_exists(name, ("table", "view")):
+        return None
+    row = db.fetch_one(f'SELECT COUNT(*) AS row_count FROM "{name}"')
+    return int(row["row_count"]) if row else None
+
+
+def _count_where(db: ReadOnlySQLite, table: str, predicate: str) -> int:
+    row = db.fetch_one(f'SELECT COUNT(*) AS row_count FROM "{table}" WHERE {predicate}')
+    return int(row["row_count"]) if row else 0
+
+
+def _count_missing_root_references(db: ReadOnlySQLite) -> int:
+    row = db.fetch_one(
+        """
+        SELECT COUNT(*) AS row_count
+        FROM files f
+        LEFT JOIN roots r ON r.root_name = f.root_name
+        WHERE f.root_name IS NOT NULL
+          AND TRIM(f.root_name) <> ''
+          AND r.root_name IS NULL
+        """
+    )
+    return int(row["row_count"]) if row else 0
+
+
+def _count_root_relative_collisions(db: ReadOnlySQLite) -> tuple[int, int]:
+    row = db.fetch_one(
+        """
+        WITH keyed AS (
+          SELECT root_name, relative_path, COUNT(*) AS row_count
+          FROM files
+          WHERE root_name IS NOT NULL
+            AND TRIM(root_name) <> ''
+            AND relative_path IS NOT NULL
+            AND TRIM(relative_path) <> ''
+          GROUP BY root_name, relative_path
+          HAVING COUNT(*) > 1
+        )
+        SELECT COUNT(*) AS collision_keys, COALESCE(SUM(row_count), 0) AS collision_rows
+        FROM keyed
+        """
+    )
+    if not row:
+        return 0, 0
+    return int(row["collision_keys"]), int(row["collision_rows"])
+
+
+def _normalize_text(value: Any) -> str:
+    return str(value).strip() if value not in (None, "") else ""
+
+
+def _is_valid_hash_value(algorithm: str, content_hash: str) -> bool:
+    if not algorithm or not content_hash:
+        return False
+    normalized_algorithm = algorithm.lower()
+    normalized_hash = content_hash.strip()
+    if normalized_algorithm == "sha256":
+        return bool(re.fullmatch(r"[0-9a-fA-F]{64}", normalized_hash))
+    if normalized_algorithm == "sha1":
+        return bool(re.fullmatch(r"[0-9a-fA-F]{40}", normalized_hash))
+    if normalized_algorithm == "md5":
+        return bool(re.fullmatch(r"[0-9a-fA-F]{32}", normalized_hash))
+    return bool(re.fullmatch(r"[0-9a-fA-F]{16,128}", normalized_hash))
 
 
 def _sample_folder_fields(folders: Sequence[Any]) -> list[str]:
@@ -864,7 +1133,7 @@ def _markdown_rows(rows: Sequence[dict[str, Any]]) -> list[str]:
         return ["- none"]
     lines: list[str] = []
     for row in rows:
-        name = row.get("name") or row.get("path") or row.get("state") or "item"
+        name = row.get("name") or row.get("path") or row.get("state") or row.get("hash_algorithm") or row.get("source") or row.get("link_type") or "item"
         lines.append(f"- **{_redact_path_text(str(name))}**")
         for key in ("scope", "provenance", "normalization_state", "searchable", "notes", "line", "snippet", "path", "exists", "row_count"):
             if key in row and row[key] not in (None, "", [], {}):
