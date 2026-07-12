@@ -36,6 +36,7 @@ class IngestionPreflightTests(unittest.TestCase):
         self.root = self.repo_root / "ingest_root"
         self.root.mkdir()
         (self.root / "nested").mkdir()
+        self._write_bytes("nested/nested_keep.jpg", b"nested-image-bytes")
         self._write_bytes("keep.jpg", b"keep-image-bytes")
         self._write_bytes("changed.jpg", b"changed-image-bytes")
         self._write_bytes("duplicate.jpg", b"keep-image-bytes")
@@ -122,14 +123,14 @@ class IngestionPreflightTests(unittest.TestCase):
         self.assertEqual(result["status"], "ok")
         self.assertEqual(result["unchanged_count"], 2)
         self.assertEqual(result["changed_count"], 1)
-        self.assertEqual(result["proposed_new_count"], 2)
+        self.assertEqual(result["proposed_new_count"], 3)
         self.assertEqual(result["requires_hash_count"], 1)
         self.assertFalse(result["would_exceed_threshold"])
         self.assertFalse(result["blocked_reasons"])
         classifications = result["classification_counts"]
         self.assertEqual(classifications["unchanged"], 2)
         self.assertEqual(classifications["changed_at_existing_path"], 1)
-        self.assertEqual(classifications["new"], 2)
+        self.assertEqual(classifications["new"], 3)
         self.assertEqual(classifications["requires_hash_for_classification"], 1)
 
     def test_exact_duplicate_detection_requires_hashing(self) -> None:
@@ -168,6 +169,205 @@ class IngestionPreflightTests(unittest.TestCase):
         self.assertTrue(result["would_exceed_threshold"])
         self.assertFalse(result["would_run"])
         self.assertTrue(any("large_scan_threshold" in reason for reason in result["blocked_reasons"]))
+
+    def test_threshold_zero_is_honored(self) -> None:
+        result = self._service().preflight(
+            IngestionPreflightRequest(
+                profile="fixture",
+                root_id="ingest_root",
+                compute_hashes=False,
+                large_scan_threshold=0,
+                sample_limit=5,
+            )
+        )
+        self.assertEqual(result["threshold"], 0)
+        self.assertEqual(result["status"], "blocked")
+        self.assertTrue(result["would_exceed_threshold"])
+        self.assertEqual(result["discovered_count"], 1)
+
+    def test_streaming_iterator_stops_at_threshold_plus_one_before_hashing(self) -> None:
+        service = self._service()
+        seen = {"count": 0}
+
+        def iterator(*args, **kwargs):
+            for index in range(1000):
+                seen["count"] += 1
+                yield {
+                    "path": str(self.root / f"huge_{index}.jpg"),
+                    "relative_path": None,
+                    "filename": f"huge_{index}.jpg",
+                    "extension": ".jpg",
+                    "size_bytes": 10,
+                    "mtime_ns": 10_000 + index,
+                    "supported": True,
+                    "readable": True,
+                    "classification": None,
+                    "reason": "",
+                    "hash_needed": False,
+                    "hash_algorithm": None,
+                    "content_hash": None,
+                }
+
+        with mock.patch.object(service, "_iter_discovered_files", side_effect=iterator), mock.patch(
+            "library_manager.ingestion_preflight._hash_file", side_effect=AssertionError("hashing should not run")
+        ):
+            result = service.preflight(
+                IngestionPreflightRequest(
+                    profile="fixture",
+                    root_id="ingest_root",
+                    compute_hashes=True,
+                    large_scan_threshold=5,
+                    sample_limit=5,
+                )
+            )
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["discovered_count"], 6)
+        self.assertEqual(seen["count"], 6)
+        self.assertFalse(result["would_run"])
+        self.assertTrue(result["would_exceed_threshold"])
+
+    def test_max_files_and_threshold_have_distinct_behavior(self) -> None:
+        service = self._service()
+
+        def iterator(*args, **kwargs):
+            for index in range(20):
+                yield {
+                    "path": str(self.root / f"cap_{index}.jpg"),
+                    "relative_path": None,
+                    "filename": f"cap_{index}.jpg",
+                    "extension": ".jpg",
+                    "size_bytes": 10,
+                    "mtime_ns": 20_000 + index,
+                    "supported": True,
+                    "readable": True,
+                    "classification": None,
+                    "reason": "",
+                    "hash_needed": False,
+                    "hash_algorithm": None,
+                    "content_hash": None,
+                }
+
+        with mock.patch.object(service, "_iter_discovered_files", side_effect=iterator):
+            result = service.preflight(
+                IngestionPreflightRequest(
+                    profile="fixture",
+                    root_id="ingest_root",
+                    compute_hashes=False,
+                    max_files=3,
+                    large_scan_threshold=100,
+                    allow_large_scan=True,
+                    sample_limit=5,
+                )
+            )
+        self.assertEqual(result["status"], "partially_available")
+        self.assertTrue(result["scan_capped"])
+        self.assertFalse(result["would_exceed_threshold"])
+        self.assertEqual(result["retained_count"], 3)
+        self.assertEqual(result["discovered_count"], 4)
+        self.assertEqual(len(result["sample_rows"]), 3)
+
+    def test_capped_scan_reports_partial_counts(self) -> None:
+        service = self._service()
+
+        def iterator(*args, **kwargs):
+            for index in range(8):
+                yield {
+                    "path": str(self.root / f"partial_{index}.jpg"),
+                    "relative_path": None,
+                    "filename": f"partial_{index}.jpg",
+                    "extension": ".jpg",
+                    "size_bytes": 10,
+                    "mtime_ns": 30_000 + index,
+                    "supported": True,
+                    "readable": True,
+                    "classification": None,
+                    "reason": "",
+                    "hash_needed": False,
+                    "hash_algorithm": None,
+                    "content_hash": None,
+                }
+
+        with mock.patch.object(service, "_iter_discovered_files", side_effect=iterator):
+            result = service.preflight(
+                IngestionPreflightRequest(
+                    profile="fixture",
+                    root_id="ingest_root",
+                    compute_hashes=False,
+                    max_files=2,
+                    large_scan_threshold=100,
+                    allow_large_scan=True,
+                )
+            )
+        self.assertEqual(result["status"], "partially_available")
+        self.assertTrue(result["scan_capped"])
+        self.assertEqual(result["retained_count"], 2)
+        self.assertEqual(result["discovered_count"], 3)
+        self.assertTrue(any("max_files cap" in warning for warning in result["warnings"]))
+
+    def test_small_subfolder_uses_scope_limited_queries(self) -> None:
+        service = self._service()
+        result = service.preflight(
+            IngestionPreflightRequest(profile="fixture", root_id="ingest_root", relative_path="nested", compute_hashes=False)
+        )
+        self.assertEqual(result["resolved_root_name"], "ingest_root")
+        sql_log = [entry.sql.lower() for entry in service.db.query_log]
+        self.assertTrue(any("relative_path" in sql and "root_name = ?" in sql for sql in sql_log if "from files" in sql))
+        self.assertFalse(any("select ah.file_id, ah.hash_algorithm, ah.content_hash, ah.status" in sql for sql in sql_log))
+        self.assertFalse(any("order by ah.file_id, ah.hash_id" in sql for sql in sql_log))
+        self.assertFalse(
+            any(
+                "select file_id, root_name, relative_path, parent_folder, filename, extension" in sql
+                and "from files" in sql
+                and "where root_name = ?" in sql
+                and "and (" not in sql
+                and "order by file_id" in sql
+                for sql in sql_log
+            )
+        )
+
+    def test_requested_root_id_alias_uses_canonical_root_name(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            db_path = Path(tmp.name) / "alias.sqlite"
+            shutil.copy2(self.db_path, db_path)
+            config_path = Path(tmp.name) / "config.json"
+            config_path.write_text(
+                json.dumps(
+                    {
+                        "database": {"production_path": str(db_path), "fixture_path": str(db_path)},
+                        "paths": {"reports_dir": str(Path(tmp.name) / "reports")},
+                        "library_roots": [
+                            {
+                                "root_id": "ingest_alias",
+                                "name": "ingest_root",
+                                "path": str(self.root),
+                                "role": "library",
+                                "enabled": True,
+                                "order": 0,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            previous = os.environ.get("LIBRARY_MANAGER_CONFIG")
+            os.environ["LIBRARY_MANAGER_CONFIG"] = str(config_path)
+            try:
+                service = IngestionPreflightService(ReadOnlySQLite(db_path), config=self._config_with_root("ingest_alias", "ingest_root"))
+                result = service.preflight(
+                    IngestionPreflightRequest(profile="fixture", root_id="ingest_alias", compute_hashes=False)
+                )
+            finally:
+                if previous is None:
+                    os.environ.pop("LIBRARY_MANAGER_CONFIG", None)
+                else:
+                    os.environ["LIBRARY_MANAGER_CONFIG"] = previous
+            self.assertEqual(result["requested_root_id"], "ingest_alias")
+            self.assertEqual(result["resolved_root_name"], "ingest_root")
+            self.assertEqual(result["root_name"], "ingest_root")
+            self.assertGreater(result["discovered_count"], 0)
+        finally:
+            tmp.cleanup()
 
     def test_allow_large_scan_permits_threshold_block(self) -> None:
         result = self._service().preflight(
@@ -548,6 +748,9 @@ class IngestionPreflightTests(unittest.TestCase):
         return IngestionPreflightService(ReadOnlySQLite(self.db_path), config=self._config())
 
     def _config(self):
+        return self._config_with_root("ingest_root", "ingest_root")
+
+    def _config_with_root(self, root_id: str, root_name: str):
         from library_manager.config import AppConfig
 
         payload = {
@@ -558,8 +761,8 @@ class IngestionPreflightTests(unittest.TestCase):
             "paths": {"reports_dir": str(self.repo_root / "reports")},
             "library_roots": [
                 {
-                    "root_id": "ingest_root",
-                    "name": "ingest_root",
+                    "root_id": root_id,
+                    "name": root_name,
                     "path": str(self.root),
                     "role": "library",
                     "enabled": True,

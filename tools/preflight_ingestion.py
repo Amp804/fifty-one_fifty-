@@ -103,12 +103,16 @@ def _summary(result: dict) -> dict:
         "read_only": result.get("read_only"),
         "database_written": result.get("database_written"),
         "source_files_written": result.get("source_files_written"),
+        "requested_root_id": result.get("requested_root_id"),
         "root_id": result.get("root_id"),
         "normalized_relative_scope": result.get("normalized_relative_scope"),
         "recursive": result.get("recursive"),
+        "resolved_root_name": result.get("resolved_root_name"),
         "source_type": result.get("source_type"),
         "source_reference": result.get("source_reference"),
         "discovered_count": result.get("discovered_count"),
+        "retained_count": result.get("retained_count"),
+        "hash_eligible_count": result.get("hash_eligible_count"),
         "supported_count": result.get("supported_count"),
         "proposed_new_count": result.get("proposed_new_count"),
         "unchanged_count": result.get("unchanged_count"),
@@ -131,4 +135,3 @@ def _summary(result: dict) -> dict:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

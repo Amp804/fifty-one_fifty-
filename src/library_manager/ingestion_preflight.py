@@ -70,7 +70,7 @@ class IngestionPreflightRequest:
             source_reference=_normalized_text(self.source_reference),
             compute_hashes=bool(self.compute_hashes),
             max_files=_clamp_int(self.max_files, default=DEFAULT_MAX_FILES, minimum=1, maximum=MAX_FILES),
-            large_scan_threshold=max(0, int(self.large_scan_threshold or DEFAULT_LARGE_SCAN_THRESHOLD)),
+            large_scan_threshold=_normalized_nonnegative_int(self.large_scan_threshold, DEFAULT_LARGE_SCAN_THRESHOLD),
             allow_large_scan=bool(self.allow_large_scan),
             sample_limit=_clamp_int(self.sample_limit, default=DEFAULT_SAMPLE_LIMIT, minimum=1, maximum=MAX_SAMPLE_LIMIT),
         )
@@ -133,24 +133,55 @@ class IngestionPreflightService:
                 reason=f"Requested scope does not exist: {scoped_root}",
             )
 
-        existing_rows = self._existing_file_rows(normalized.root_id)
-        existing_by_relative = _group_by(existing_rows, "relative_path")
-        existing_by_filename_size = _group_by_filename_size(existing_rows)
-        existing_paths_in_scope = {
-            str(row.get("relative_path") or ""): row
-            for row in existing_rows
-            if self._row_in_scope(str(row.get("relative_path") or ""), normalized.relative_path, normalized.recursive)
-        }
-        existing_hash_index = self._load_existing_hash_index(normalized.root_id)
-        hash_index_available = bool(existing_hash_index["available"])
-        preferred_hash_algorithm = self._preferred_hash_algorithm(existing_hash_index) if hash_index_available else "sha256"
+        resolved_root_name = self._resolve_database_root_name(root)
+        hash_index_available = self.db.table_exists("asset_hashes")
+        preferred_hash_algorithm = self._preferred_hash_algorithm(resolved_root_name) if hash_index_available else "sha256"
         if normalized.compute_hashes and not hash_index_available:
             warnings.append("asset_hashes table is unavailable; exact duplicate and replacement comparisons are limited.")
-        scanned_rows: list[dict[str, Any]] = []
+        threshold = normalized.large_scan_threshold
+        processed_rows: list[dict[str, Any]] = []
+        hash_candidates: list[dict[str, Any]] = []
+        discovered_count = 0
         scan_started = perf_counter()
         scan_capped = False
-        for discovered in self._discover_files(scoped_root, normalized.recursive):
-            if len(scanned_rows) >= normalized.max_files:
+        for discovered in self._iter_discovered_files(scoped_root, normalized.recursive):
+            discovered_count += 1
+            if discovered_count > threshold and not normalized.allow_large_scan:
+                blocked_reasons.extend(
+                    [
+                        f"Discovered candidate count {discovered_count} exceeds large_scan_threshold={threshold}.",
+                        "Use a smaller root/path/folder scope or pass --allow-large-scan.",
+                    ]
+                )
+                scan_ms = round((perf_counter() - scan_started) * 1000.0, 3)
+                classification_counts = self._classification_counts(processed_rows)
+                missing_rows = self._missing_rows(resolved_root_name, normalized.relative_path, normalized.recursive, processed_rows)
+                return self._result_payload(
+                    normalized,
+                    root=root,
+                    warnings=warnings,
+                    blocked_reasons=blocked_reasons,
+                    status="blocked",
+                    discovered_count=discovered_count,
+                    retained_count=len(processed_rows),
+                    hash_eligible_count=len(hash_candidates),
+                    supported_count=sum(1 for row in processed_rows if row["supported"]),
+                    classification_counts=classification_counts,
+                    missing_rows=missing_rows,
+                    sample_rows=self._sample_rows(processed_rows, normalized.sample_limit),
+                    threshold=threshold,
+                    would_exceed_threshold=True,
+                    would_run=False,
+                    hash_index_available=hash_index_available,
+                    preferred_hash_algorithm=preferred_hash_algorithm,
+                    started=started,
+                    scan_ms=scan_ms,
+                    hash_ms=0.0,
+                    scan_capped=scan_capped,
+                    requested_root_id=normalized.root_id,
+                    resolved_root_name=resolved_root_name,
+                )
+            if len(processed_rows) >= normalized.max_files:
                 scan_capped = True
                 warnings.append(f"max_files cap reached at {normalized.max_files} discovered entries.")
                 break
@@ -158,64 +189,38 @@ class IngestionPreflightService:
                 discovered,
                 normalized,
                 root_real,
-                existing_by_relative,
-                existing_by_filename_size,
+                resolved_root_name,
             )
-            scanned_rows.append(info)
+            processed_rows.append(info)
+            if info.get("hash_needed") and info.get("supported") and info.get("readable"):
+                hash_candidates.append(info)
         scan_ms = round((perf_counter() - scan_started) * 1000.0, 3)
 
-        discovered_count = len(scanned_rows)
-        supported_count = sum(1 for row in scanned_rows if row["supported"])
-        classification_counts = self._classification_counts(scanned_rows)
-        missing_rows = self._missing_rows(existing_paths_in_scope, scanned_rows)
-        missing_count = len(missing_rows)
-
-        threshold = max(0, int(normalized.large_scan_threshold))
+        retained_count = len(processed_rows)
         would_exceed_threshold = discovered_count > threshold
+        hash_started = perf_counter()
+        if normalized.compute_hashes:
+            self._apply_hashes(processed_rows, preferred_hash_algorithm, resolved_root_name)
+        hash_ms = round((perf_counter() - hash_started) * 1000.0, 3)
+
+        classification_counts = self._classification_counts(processed_rows)
+        missing_rows = self._missing_rows(resolved_root_name, normalized.relative_path, normalized.recursive, processed_rows)
+        supported_count = sum(1 for row in processed_rows if row["supported"])
+        status = "ok"
+        if scan_capped or (normalized.compute_hashes and not hash_index_available):
+            status = "partially_available"
+        if scan_capped:
+            warnings.append("max_files cap reached; counts and missing rows may be incomplete for the full scope.")
+        if not hash_index_available and normalized.compute_hashes:
+            warnings.append("Exact duplicate detection is partially available because asset_hashes is missing.")
         if would_exceed_threshold and not normalized.allow_large_scan:
-            blocked_reasons.extend(
+            warnings.extend(
                 [
                     f"Discovered candidate count {discovered_count} exceeds large_scan_threshold={threshold}.",
                     "Use a smaller root/path/folder scope or pass --allow-large-scan.",
                 ]
             )
-            payload = self._result_payload(
-                normalized,
-                root=root,
-                warnings=warnings,
-                blocked_reasons=blocked_reasons,
-                status="blocked",
-                discovered_count=discovered_count,
-                supported_count=supported_count,
-                classification_counts=classification_counts,
-                missing_rows=missing_rows,
-                sample_rows=self._sample_rows(scanned_rows, normalized.sample_limit),
-                threshold=threshold,
-                would_exceed_threshold=True,
-                would_run=False,
-                hash_index_available=hash_index_available,
-                preferred_hash_algorithm=preferred_hash_algorithm,
-                started=started,
-                scan_ms=scan_ms,
-                hash_ms=0.0,
-                scan_capped=scan_capped,
-            )
-            return payload
-
-        hash_started = perf_counter()
-        if normalized.compute_hashes:
-            self._apply_hashes(scanned_rows, existing_hash_index)
-        hash_ms = round((perf_counter() - hash_started) * 1000.0, 3)
-
-        classification_counts = self._classification_counts(scanned_rows)
-        missing_rows = self._missing_rows(existing_paths_in_scope, scanned_rows)
-        missing_count = len(missing_rows)
-        supported_count = sum(1 for row in scanned_rows if row["supported"])
-        status = "ok"
-        if scan_capped or (normalized.compute_hashes and not hash_index_available):
-            status = "partially_available"
-        if not hash_index_available and normalized.compute_hashes:
-            warnings.append("Exact duplicate detection is partially available because asset_hashes is missing.")
+            status = "blocked"
 
         payload = self._result_payload(
             normalized,
@@ -224,19 +229,23 @@ class IngestionPreflightService:
             blocked_reasons=blocked_reasons,
             status=status,
             discovered_count=discovered_count,
+            retained_count=retained_count,
+            hash_eligible_count=len(hash_candidates),
             supported_count=supported_count,
             classification_counts=classification_counts,
             missing_rows=missing_rows,
-            sample_rows=self._sample_rows(scanned_rows, normalized.sample_limit),
+            sample_rows=self._sample_rows(processed_rows, normalized.sample_limit),
             threshold=threshold,
             would_exceed_threshold=would_exceed_threshold,
-            would_run=True,
+            would_run=not would_exceed_threshold or normalized.allow_large_scan,
             hash_index_available=hash_index_available,
             preferred_hash_algorithm=preferred_hash_algorithm,
             started=started,
             scan_ms=scan_ms,
             hash_ms=hash_ms,
             scan_capped=scan_capped,
+            requested_root_id=normalized.root_id,
+            resolved_root_name=resolved_root_name,
         )
         return payload
 
@@ -257,6 +266,28 @@ class IngestionPreflightService:
         except ValueError as exc:
             raise ValueError("Requested scope escapes the configured root") from exc
         return scoped_real
+
+    def _resolve_database_root_name(self, root: LibraryRootConfig) -> str:
+        if self.db.table_exists("roots"):
+            row = self.db.fetch_one(
+                """
+                SELECT root_name
+                FROM roots
+                WHERE path = ?
+                   OR root_name = ?
+                   OR root_name = ?
+                ORDER BY CASE
+                    WHEN path = ? THEN 0
+                    WHEN root_name = ? THEN 1
+                    ELSE 2
+                END
+                LIMIT 1
+                """,
+                (str(root.path), root.root_id, root.root_name, str(root.path), root.root_id),
+            )
+            if row and row.get("root_name"):
+                return str(row["root_name"])
+        return root.root_id or root.root_name
 
     def _existing_file_rows(self, root_id: str) -> list[dict[str, Any]]:
         if not self.db.table_exists("files"):
@@ -315,8 +346,7 @@ class IngestionPreflightService:
             ],
         }
 
-    def _discover_files(self, scoped_root: Path, recursive: bool) -> list[dict[str, Any]]:
-        discovered: list[dict[str, Any]] = []
+    def _iter_discovered_files(self, scoped_root: Path, recursive: bool):
         stack = [scoped_root]
         visited: set[str] = set()
         while stack:
@@ -328,46 +358,42 @@ class IngestionPreflightService:
             try:
                 entries = sorted(os.scandir(current), key=lambda item: item.name.lower())
             except OSError as exc:
-                discovered.append(
-                    {
-                        "path": str(current),
-                        "relative_path": None,
-                        "filename": current.name,
-                        "extension": current.suffix.lower(),
-                        "size_bytes": None,
-                        "mtime_ns": None,
-                        "supported": False,
-                        "readable": False,
-                        "classification": "unreadable",
-                        "reason": f"Unable to read directory: {exc}",
-                        "hash_needed": False,
-                        "hash_algorithm": None,
-                        "content_hash": None,
-                    }
-                )
+                yield {
+                    "path": str(current),
+                    "relative_path": None,
+                    "filename": current.name,
+                    "extension": current.suffix.lower(),
+                    "size_bytes": None,
+                    "mtime_ns": None,
+                    "supported": False,
+                    "readable": False,
+                    "classification": "unreadable",
+                    "reason": f"Unable to read directory: {exc}",
+                    "hash_needed": False,
+                    "hash_algorithm": None,
+                    "content_hash": None,
+                }
                 continue
             for entry in entries:
                 try:
                     entry_path = Path(entry.path)
                     if entry.is_dir(follow_symlinks=False):
                         if entry.is_symlink():
-                            discovered.append(
-                                {
-                                    "path": str(entry_path),
-                                    "relative_path": None,
-                                    "filename": entry.name,
-                                    "extension": "",
-                                    "size_bytes": None,
-                                    "mtime_ns": None,
-                                    "supported": False,
-                                    "readable": False,
-                                    "classification": "path_conflict",
-                                    "reason": "Directory symlink or reparse point was skipped to preserve root containment.",
-                                    "hash_needed": False,
-                                    "hash_algorithm": None,
-                                    "content_hash": None,
-                                }
-                            )
+                            yield {
+                                "path": str(entry_path),
+                                "relative_path": None,
+                                "filename": entry.name,
+                                "extension": "",
+                                "size_bytes": None,
+                                "mtime_ns": None,
+                                "supported": False,
+                                "readable": False,
+                                "classification": "path_conflict",
+                                "reason": "Directory symlink or reparse point was skipped to preserve root containment.",
+                                "hash_needed": False,
+                                "hash_algorithm": None,
+                                "content_hash": None,
+                            }
                             continue
                         if recursive:
                             stack.append(entry_path)
@@ -375,50 +401,44 @@ class IngestionPreflightService:
                     if not entry.is_file(follow_symlinks=False):
                         continue
                     stat = entry.stat(follow_symlinks=False)
-                    discovered.append(
-                        {
-                            "path": str(entry_path),
-                            "relative_path": None,
-                            "filename": entry.name,
-                            "extension": entry_path.suffix.lower(),
-                            "size_bytes": int(stat.st_size),
-                            "mtime_ns": int(stat.st_mtime_ns),
-                            "supported": entry_path.suffix.lower() in IMAGE_EXTENSIONS,
-                            "readable": True,
-                            "classification": None,
-                            "reason": "",
-                            "hash_needed": False,
-                            "hash_algorithm": None,
-                            "content_hash": None,
-                        }
-                    )
+                    yield {
+                        "path": str(entry_path),
+                        "relative_path": None,
+                        "filename": entry.name,
+                        "extension": entry_path.suffix.lower(),
+                        "size_bytes": int(stat.st_size),
+                        "mtime_ns": int(stat.st_mtime_ns),
+                        "supported": entry_path.suffix.lower() in IMAGE_EXTENSIONS,
+                        "readable": True,
+                        "classification": None,
+                        "reason": "",
+                        "hash_needed": False,
+                        "hash_algorithm": None,
+                        "content_hash": None,
+                    }
                 except OSError as exc:
-                    discovered.append(
-                        {
-                            "path": str(entry.path),
-                            "relative_path": None,
-                            "filename": entry.name,
-                            "extension": Path(entry.name).suffix.lower(),
-                            "size_bytes": None,
-                            "mtime_ns": None,
-                            "supported": Path(entry.name).suffix.lower() in IMAGE_EXTENSIONS,
-                            "readable": False,
-                            "classification": "unreadable",
-                            "reason": f"Unable to inspect file: {exc}",
-                            "hash_needed": False,
-                            "hash_algorithm": None,
-                            "content_hash": None,
-                        }
-                    )
-        return discovered
+                    yield {
+                        "path": str(entry.path),
+                        "relative_path": None,
+                        "filename": entry.name,
+                        "extension": Path(entry.name).suffix.lower(),
+                        "size_bytes": None,
+                        "mtime_ns": None,
+                        "supported": Path(entry.name).suffix.lower() in IMAGE_EXTENSIONS,
+                        "readable": False,
+                        "classification": "unreadable",
+                        "reason": f"Unable to inspect file: {exc}",
+                        "hash_needed": False,
+                        "hash_algorithm": None,
+                        "content_hash": None,
+                    }
 
     def _build_discovered_row(
         self,
         row: dict[str, Any],
         request: IngestionPreflightRequest,
         root_path: Path,
-        existing_by_relative: dict[str, list[dict[str, Any]]],
-        existing_by_filename_size: dict[tuple[str, int | None], list[dict[str, Any]]],
+        resolved_root_name: str,
     ) -> dict[str, Any]:
         path = Path(row["path"])
         try:
@@ -440,7 +460,7 @@ class IngestionPreflightService:
             row["classification"] = "unsupported"
             row["reason"] = "File extension is not in the supported image list."
             return row
-        existing_rows = existing_by_relative.get(root_relative_path or "", [])
+        existing_rows = self._lookup_existing_rows(resolved_root_name, root_relative_path)
         if len(existing_rows) > 1:
             row["classification"] = "path_conflict"
             row["reason"] = "More than one existing file row shares this root-relative path."
@@ -465,13 +485,16 @@ class IngestionPreflightService:
             row["existing_display_path"] = display_path(existing.get("root_name"), existing.get("relative_path"), existing.get("absolute_path"))
             return row
 
-        same_name_size_matches = existing_by_filename_size.get((str(row.get("filename") or "").lower(), row.get("size_bytes")))
+        same_name_size_matches = self._lookup_existing_name_size_matches(
+            resolved_root_name,
+            str(row.get("filename") or ""),
+            row.get("size_bytes"),
+        )
         if same_name_size_matches:
             row["classification"] = "requires_hash_for_classification"
             row["reason"] = "A same-root file with the same filename and size exists, so exact duplicate classification needs a hash."
             row["hash_needed"] = True
-            if same_name_size_matches:
-                row["candidate_existing_file_ids"] = [match.get("file_id") for match in same_name_size_matches if match.get("file_id") is not None][:10]
+            row["candidate_existing_file_ids"] = [match.get("file_id") for match in same_name_size_matches if match.get("file_id") is not None][:10]
             return row
 
         row["classification"] = "new"
@@ -479,75 +502,198 @@ class IngestionPreflightService:
         row["hash_needed"] = True
         return row
 
-    def _apply_hashes(self, rows: list[dict[str, Any]], hash_index: dict[str, Any]) -> None:
-        if not hash_index["available"]:
-            for row in rows:
-                if row.get("hash_needed") and row.get("supported") and row.get("readable"):
-                    row["hash_algorithm"] = "sha256"
-                    row["content_hash"] = _hash_file(Path(row["path"]), algorithm="sha256")
+    def _apply_hashes(self, rows: list[dict[str, Any]], preferred_hash_algorithm: str, resolved_root_name: str) -> None:
+        if not rows:
             return
+        candidate_rows = [row for row in rows if row.get("hash_needed") and row.get("supported") and row.get("readable")]
+        if not candidate_rows:
+            return
+        if not self.db.table_exists("asset_hashes"):
+            for row in candidate_rows:
+                row["hash_algorithm"] = "sha256"
+                row["content_hash"] = _hash_file(Path(row["path"]), algorithm="sha256")
+                self._finalize_hash_row(row, [])
+            return
+        for start in range(0, len(candidate_rows), 100):
+            batch = candidate_rows[start : start + 100]
+            hashes_by_value: dict[str, list[int]] = {}
+            for row in batch:
+                algorithm = preferred_hash_algorithm
+                content_hash = _hash_file(Path(row["path"]), algorithm=algorithm)
+                row["hash_algorithm"] = algorithm
+                row["content_hash"] = content_hash
+                hashes_by_value.setdefault(content_hash.lower(), []).append(id(row))
+            matched = self._lookup_hash_matches(resolved_root_name, preferred_hash_algorithm, [row["content_hash"] for row in batch if row.get("content_hash")])
+            for row in batch:
+                self._finalize_hash_row(row, matched.get(str(row.get("content_hash") or "").lower(), []))
 
-        by_value: dict[tuple[str, str], set[int]] = hash_index["by_value"]
-        by_file: dict[int, list[dict[str, Any]]] = hash_index["by_file"]
-        for row in rows:
-            if not row.get("hash_needed") or not row.get("supported") or not row.get("readable"):
-                continue
-            algorithm = self._preferred_hash_algorithm(hash_index)
-            content_hash = _hash_file(Path(row["path"]), algorithm=algorithm)
-            row["hash_algorithm"] = algorithm
-            row["content_hash"] = content_hash
-            existing_file_id = row.get("existing_file_id")
-            own_matches = {
-                item["content_hash"]
-                for item in by_file.get(int(existing_file_id), [])
-                if int(existing_file_id) == item["file_id"]
-            } if existing_file_id is not None else set()
-            if existing_file_id is not None and content_hash in own_matches:
-                row["classification"] = "unchanged"
-                row["reason"] = "Exact hash confirms the file matches the existing file row."
-                continue
-            matched_file_ids = sorted(by_value.get((algorithm, content_hash.lower()), set()))
-            if matched_file_ids:
-                if existing_file_id is None:
-                    row["classification"] = "exact_duplicate_existing_file"
-                    row["reason"] = "Computed hash matches an existing file row."
-                else:
-                    row["classification"] = "possible_replacement"
-                    row["reason"] = "Computed hash matches a different existing file row, so this path may have been replaced."
-                row["matched_exact_file_ids"] = matched_file_ids
+    def _finalize_hash_row(self, row: dict[str, Any], matched_file_ids: list[int]) -> None:
+        existing_file_id = row.get("existing_file_id")
+        if existing_file_id is not None and existing_file_id in matched_file_ids:
+            row["classification"] = "unchanged"
+            row["reason"] = "Exact hash confirms the file matches the existing file row."
+            return
+        if matched_file_ids:
+            if existing_file_id is None:
+                row["classification"] = "exact_duplicate_existing_file"
+                row["reason"] = "Computed hash matches an existing file row."
             else:
-                if row["classification"] == "changed_at_existing_path":
-                    row["reason"] = "Cheap evidence changed and the computed hash did not match an existing exact hash."
-                elif row["classification"] == "requires_hash_for_classification":
-                    row["classification"] = "new"
-                    row["reason"] = "Computed hash did not match any existing exact hash."
-                else:
-                    row["reason"] = "Computed hash did not match an existing exact hash."
+                row["classification"] = "possible_replacement"
+                row["reason"] = "Computed hash matches a different existing file row, so this path may have been replaced."
+            row["matched_exact_file_ids"] = matched_file_ids
+            return
+        if row["classification"] == "changed_at_existing_path":
+            row["reason"] = "Cheap evidence changed and the computed hash did not match an existing exact hash."
+        elif row["classification"] == "requires_hash_for_classification":
+            row["classification"] = "new"
+            row["reason"] = "Computed hash did not match any existing exact hash."
+        else:
+            row["reason"] = "Computed hash did not match an existing exact hash."
 
-    def _preferred_hash_algorithm(self, hash_index: dict[str, Any]) -> str:
-        counts = hash_index.get("algorithm_counts") or []
-        for item in counts:
-            if str(item.get("hash_algorithm") or "").lower() == "sha256":
-                return "sha256"
-        if counts:
-            return str(counts[0].get("hash_algorithm") or "sha256").lower()
-        return "sha256"
+    def _preferred_hash_algorithm(self, root_name: str) -> str:
+        if not self.db.table_exists("asset_hashes"):
+            return "sha256"
+        row = self.db.fetch_one(
+            """
+            SELECT ah.hash_algorithm AS hash_algorithm, COUNT(*) AS row_count
+            FROM asset_hashes ah
+            JOIN files f ON f.file_id = ah.file_id
+            WHERE f.root_name = ?
+              AND ah.content_hash IS NOT NULL
+              AND TRIM(ah.content_hash) <> ''
+              AND ah.status IN ('ok', 'ready', 'verified')
+            GROUP BY ah.hash_algorithm
+            ORDER BY row_count DESC, LOWER(ah.hash_algorithm) ASC
+            LIMIT 1
+            """,
+            (root_name,),
+        )
+        if not row:
+            return "sha256"
+        return str(row.get("hash_algorithm") or "sha256").lower()
 
-    def _missing_rows(self, existing_rows: dict[str, dict[str, Any]], scanned_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        discovered = {str(row.get("relative_path") or "") for row in scanned_rows}
-        missing = []
-        for relative_path, row in existing_rows.items():
-            if relative_path not in discovered:
-                missing.append(
-                    {
-                        "file_id": row.get("file_id"),
-                        "relative_path": relative_path,
-                        "path": row.get("absolute_path"),
-                        "root_name": row.get("root_name"),
-                        "display_path": display_path(row.get("root_name"), row.get("relative_path"), row.get("absolute_path")),
-                    }
-                )
+    def _lookup_existing_rows(self, root_name: str, relative_path: str) -> list[dict[str, Any]]:
+        if not self.db.table_exists("files"):
+            return []
+        return self.db.fetch_all(
+            """
+            SELECT file_id, root_name, relative_path, parent_folder, filename, extension,
+                   size_bytes, mtime_ns, missing, read_error, path AS absolute_path
+            FROM files
+            WHERE root_name = ?
+              AND (
+                    relative_path = ?
+                    OR relative_path = REPLACE(?, '\\', '/')
+                    OR relative_path = REPLACE(?, '/', '\\')
+                  )
+            ORDER BY file_id
+            LIMIT 2
+            """,
+            (root_name, relative_path, relative_path, relative_path),
+        )
+
+    def _lookup_existing_name_size_matches(self, root_name: str, filename: str, size_bytes: int | None) -> list[dict[str, Any]]:
+        if size_bytes is None or not self.db.table_exists("files"):
+            return []
+        return self.db.fetch_all(
+            """
+            SELECT file_id
+            FROM files
+            WHERE root_name = ?
+              AND LOWER(filename) = LOWER(?)
+              AND size_bytes = ?
+            ORDER BY file_id
+            LIMIT 10
+            """,
+            (root_name, filename, int(size_bytes)),
+        )
+
+    def _lookup_hash_matches(self, root_name: str, hash_algorithm: str, content_hashes: list[str]) -> dict[str, list[int]]:
+        if not content_hashes or not self.db.table_exists("asset_hashes"):
+            return {}
+        matches: dict[str, list[int]] = {}
+        for start in range(0, len(content_hashes), 100):
+            batch = [str(value).lower() for value in content_hashes[start : start + 100] if value]
+            if not batch:
+                continue
+            placeholders = ",".join("?" for _ in batch)
+            rows = self.db.fetch_all(
+                f"""
+                SELECT LOWER(ah.content_hash) AS content_hash, ah.file_id AS file_id
+                FROM asset_hashes ah
+                JOIN files f ON f.file_id = ah.file_id
+                WHERE f.root_name = ?
+                  AND ah.hash_algorithm = ?
+                  AND ah.content_hash IN ({placeholders})
+                  AND ah.content_hash IS NOT NULL
+                  AND TRIM(ah.content_hash) <> ''
+                  AND ah.status IN ('ok', 'ready', 'verified')
+                ORDER BY ah.file_id
+                """,
+                [root_name, hash_algorithm, *batch],
+            )
+            for row in rows:
+                matches.setdefault(str(row.get("content_hash") or "").lower(), []).append(int(row["file_id"]))
+        return matches
+
+    def _missing_rows(
+        self,
+        root_name: str,
+        scope: str | None,
+        recursive: bool,
+        scanned_rows: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        discovered = {str(row.get("relative_path") or "") for row in scanned_rows if row.get("relative_path")}
+        missing: list[dict[str, Any]] = []
+        if not self.db.table_exists("files"):
+            return missing
+        for row in self._iter_existing_rows_in_scope(root_name, scope, recursive):
+            relative_path = str(row.get("relative_path") or "")
+            if relative_path in discovered:
+                continue
+            missing.append(
+                {
+                    "file_id": row.get("file_id"),
+                    "relative_path": relative_path,
+                    "path": row.get("absolute_path"),
+                    "root_name": row.get("root_name"),
+                    "display_path": display_path(row.get("root_name"), row.get("relative_path"), row.get("absolute_path")),
+                }
+            )
         return missing
+
+    def _iter_existing_rows_in_scope(self, root_name: str, scope: str | None, recursive: bool):
+        if not self.db.table_exists("files"):
+            return
+        sql = """
+            SELECT file_id, root_name, relative_path, parent_folder, filename, extension,
+                   size_bytes, mtime_ns, missing, read_error, path AS absolute_path
+            FROM files
+            WHERE root_name = ?
+        """
+        params: list[Any] = [root_name]
+        if scope:
+            scope_slash = scope.replace("\\", "/")
+            scope_back = scope.replace("/", "\\")
+            if recursive:
+                sql += """
+                  AND (
+                        relative_path = ?
+                        OR relative_path LIKE ?
+                        OR relative_path LIKE ?
+                      )
+                """
+                params.extend([scope, f"{scope_slash}/%", f"{scope_back}\\%"])
+            else:
+                sql += """
+                  AND (
+                        relative_path = ?
+                        OR parent_folder = ?
+                      )
+                """
+                params.extend([scope, scope])
+        sql += " ORDER BY file_id"
+        yield from self.db.iter_all(sql, params, batch_size=1000)
 
     def _row_in_scope(self, relative_path: str, scope: str | None, recursive: bool) -> bool:
         path = PureWindowsPath(relative_path.replace("/", "\\"))
@@ -603,6 +749,8 @@ class IngestionPreflightService:
         blocked_reasons: list[str],
         status: str,
         discovered_count: int,
+        retained_count: int,
+        hash_eligible_count: int,
         supported_count: int,
         classification_counts: dict[str, int],
         missing_rows: list[dict[str, Any]],
@@ -612,6 +760,8 @@ class IngestionPreflightService:
         would_run: bool,
         hash_index_available: bool,
         preferred_hash_algorithm: str,
+        requested_root_id: str,
+        resolved_root_name: str,
         started: float,
         scan_ms: float,
         hash_ms: float,
@@ -624,8 +774,11 @@ class IngestionPreflightService:
             "read_only": True,
             "database_written": False,
             "source_files_written": False,
+            "requested_root_id": requested_root_id,
             "root_id": root.root_id,
-            "root_name": root.root_name,
+            "root_name": resolved_root_name,
+            "configured_root_name": root.root_name,
+            "resolved_root_name": resolved_root_name,
             "root_path": str(root.path),
             "normalized_relative_scope": request.relative_path or "",
             "recursive": request.recursive,
@@ -634,6 +787,8 @@ class IngestionPreflightService:
             "compute_hashes": request.compute_hashes,
             "hash_index_available": hash_index_available,
             "discovered_count": discovered_count,
+            "retained_count": retained_count,
+            "hash_eligible_count": hash_eligible_count,
             "supported_count": supported_count,
             "proposed_new_count": counts.get("new", 0),
             "unchanged_count": counts.get("unchanged", 0),
@@ -655,7 +810,9 @@ class IngestionPreflightService:
             "proposed_processing_states": list(PROPOSED_PROCESSING_STATES),
             "proposed_ingestion_batch": {
                 "root_id": root.root_id,
-                "root_name": root.root_name,
+                "root_name": resolved_root_name,
+                "configured_root_name": root.root_name,
+                "resolved_root_name": resolved_root_name,
                 "root_path": str(root.path),
                 "normalized_relative_scope": request.relative_path or "",
                 "recursive": request.recursive,
@@ -665,6 +822,8 @@ class IngestionPreflightService:
                 "threshold": threshold,
                 "hash_algorithm": preferred_hash_algorithm,
                 "discovered_count": discovered_count,
+                "retained_count": retained_count,
+                "hash_eligible_count": hash_eligible_count,
                 "supported_count": supported_count,
                 "new_count": counts.get("new", 0),
                 "changed_count": counts.get("changed_at_existing_path", 0) + counts.get("possible_replacement", 0),
@@ -697,8 +856,11 @@ class IngestionPreflightService:
             "read_only": True,
             "database_written": False,
             "source_files_written": False,
+            "requested_root_id": request.root_id,
             "root_id": request.root_id,
             "root_name": root.root_name if root else None,
+            "configured_root_name": root.root_name if root else None,
+            "resolved_root_name": root.root_name if root else None,
             "root_path": str(root.path) if root else None,
             "normalized_relative_scope": request.relative_path or "",
             "recursive": request.recursive,
@@ -707,6 +869,8 @@ class IngestionPreflightService:
             "compute_hashes": request.compute_hashes,
             "hash_index_available": False,
             "discovered_count": 0,
+            "retained_count": 0,
+            "hash_eligible_count": 0,
             "supported_count": 0,
             "proposed_new_count": 0,
             "unchanged_count": 0,
@@ -717,7 +881,7 @@ class IngestionPreflightService:
             "conflict_count": 0,
             "missing_count": 0,
             "requires_hash_count": 0,
-            "threshold": max(0, int(request.large_scan_threshold or DEFAULT_LARGE_SCAN_THRESHOLD)),
+            "threshold": _normalized_nonnegative_int(request.large_scan_threshold, DEFAULT_LARGE_SCAN_THRESHOLD),
             "would_exceed_threshold": False,
             "would_run": False,
             "classification_counts": {},
@@ -821,6 +985,15 @@ def _clamp_int(value: Any, *, default: int, minimum: int, maximum: int) -> int:
         return max(minimum, min(maximum, int(value)))
     except (TypeError, ValueError):
         return max(minimum, min(maximum, int(default)))
+
+
+def _normalized_nonnegative_int(value: Any, default: int) -> int:
+    if value in (None, ""):
+        return max(0, int(default))
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return max(0, int(default))
 
 
 def _normalized_scope_fragment(value: Any) -> str | None:

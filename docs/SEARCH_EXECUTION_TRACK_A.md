@@ -58,8 +58,10 @@ Similarity scans require an explicit `candidate_limit` so production work stays 
 The CLI defaults to the synthetic fixture:
 
 ```powershell
-python tools\run_search_capability.py global_image_similarity_search --profile fixture --anchor-file-id 101 --candidate-limit 10 --summary
+python tools\run_search_capability.py global_image_similarity_search --profile fixture --anchor-file-id 101 --candidate-limit 10 --limit 5 --summary
 ```
+
+This is a legacy no-root prefilter example and should continue to succeed under the PR #14 gating rules.
 
 Production runs are read-only and should use tiny limits while tuning:
 
