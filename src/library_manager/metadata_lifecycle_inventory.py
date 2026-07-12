@@ -560,6 +560,33 @@ def _identity_link_provenance_summary(db: ReadOnlySQLite, objects: dict[str, dic
 
 def _hash_coverage(db: ReadOnlySQLite, objects: dict[str, dict[str, Any]]) -> dict[str, Any]:
     total_files = _table_count(db, "files") or 0
+    blockers: list[str] = []
+    warnings: list[str] = []
+    if total_files == 0:
+        blockers.append("No files rows were found, so hash coverage cannot be measured.")
+    if not db.object_exists("asset_hashes", ("table", "view")):
+        blockers.append("asset_hashes table is missing.")
+        warnings.append("Hash coverage is unavailable until asset_hashes exists.")
+        return {
+            "status": "missing_table",
+            "total_files": total_files,
+            "distinct_files_with_exact_hashes": 0,
+            "coverage_percent": 0.0 if total_files else 0.0,
+            "missing_or_blank_hash_rows": 0,
+            "invalid_hash_rows": 0,
+            "orphan_hash_rows": 0,
+            "exact_hash_rows": 0,
+            "algorithm_counts": [],
+            "duplicate_hash_groups": 0,
+            "files_in_duplicate_hash_groups": 0,
+            "blockers": blockers,
+            "warnings": warnings,
+            "notes": [
+                "Coverage is measured against distinct files with valid exact-hash evidence.",
+                "Only hashes with known exact-hash validation are counted as stable exact hashes.",
+            ],
+        }
+
     asset_hash_columns = _table_columns(db, "asset_hashes")
     has_source_column = "source" in asset_hash_columns
     algorithm_counts: dict[str, dict[str, Any]] = {}
@@ -570,38 +597,37 @@ def _hash_coverage(db: ReadOnlySQLite, objects: dict[str, dict[str, Any]]) -> di
     orphan_hash_rows = 0
     exact_hash_rows = 0
 
-    select_columns = ["file_id", "hash_algorithm", "content_hash", "status"]
+    select_columns = ["ah.file_id AS file_id", "ah.hash_algorithm", "ah.content_hash", "ah.status"]
     if has_source_column:
-        select_columns.append("source")
-    query = f"SELECT f.file_id AS matched_file_id, ah.{', ah.'.join(select_columns)} FROM asset_hashes ah LEFT JOIN files f ON f.file_id = ah.file_id"
+        select_columns.append("ah.source")
+    query = f"SELECT {', '.join(select_columns)}, f.file_id AS matched_file_id FROM asset_hashes ah LEFT JOIN files f ON f.file_id = ah.file_id"
     for row in db.iter_all(query):
-        file_id = row.get("file_id")
         matched_file_id = row.get("matched_file_id")
         algorithm = _normalize_text(row.get("hash_algorithm"))
         content_hash = _normalize_text(row.get("content_hash"))
         status = _normalize_text(row.get("status"))
         if matched_file_id is None:
             orphan_hash_rows += 1
-        else:
-            distinct_files_with_exact_hashes.add(int(file_id))
         if not content_hash:
             missing_or_blank_hash_rows += 1
             continue
         if not _is_valid_hash_value(algorithm, content_hash):
             invalid_hash_rows += 1
             continue
-        if status and status != "ok":
+        if not _is_acceptable_hash_status(status):
             invalid_hash_rows += 1
             continue
+        if matched_file_id is None:
+            continue
         exact_hash_rows += 1
+        distinct_files_with_exact_hashes.add(int(matched_file_id))
         alg_key = algorithm or "unknown"
         alg_payload = algorithm_counts.setdefault(
             alg_key,
             {"hash_algorithm": alg_key, "row_count": 0, "distinct_files": set(), "distinct_hashes": set()},
         )
         alg_payload["row_count"] += 1
-        if file_id is not None:
-            alg_payload["distinct_files"].add(int(file_id))
+        alg_payload["distinct_files"].add(int(matched_file_id))
         alg_payload["distinct_hashes"].add(content_hash)
         duplicate_groups[(alg_key, content_hash)] = duplicate_groups.get((alg_key, content_hash), 0) + 1
 
@@ -617,11 +643,7 @@ def _hash_coverage(db: ReadOnlySQLite, objects: dict[str, dict[str, Any]]) -> di
     ]
     duplicate_hash_groups = sum(1 for count in duplicate_groups.values() if count > 1)
     files_in_duplicate_hash_groups = sum(count for count in duplicate_groups.values() if count > 1)
-    coverage_percent = round((len(distinct_files_with_exact_hashes) / total_files) * 100.0, 4) if total_files else None
-    blockers: list[str] = []
-    warnings: list[str] = []
-    if total_files == 0:
-        blockers.append("No files rows were found, so hash coverage cannot be measured.")
+    coverage_percent = round((len(distinct_files_with_exact_hashes) / total_files) * 100.0, 4) if total_files else 0.0
     if missing_or_blank_hash_rows:
         warnings.append(f"{missing_or_blank_hash_rows} hash rows were missing or blank.")
     if invalid_hash_rows:
@@ -629,6 +651,7 @@ def _hash_coverage(db: ReadOnlySQLite, objects: dict[str, dict[str, Any]]) -> di
     if orphan_hash_rows:
         warnings.append(f"{orphan_hash_rows} hash rows were not linked to a file row.")
     return {
+        "status": "present",
         "total_files": total_files,
         "distinct_files_with_exact_hashes": len(distinct_files_with_exact_hashes),
         "coverage_percent": coverage_percent,
@@ -1066,6 +1089,10 @@ def _is_valid_hash_value(algorithm: str, content_hash: str) -> bool:
     if normalized_algorithm == "md5":
         return bool(re.fullmatch(r"[0-9a-fA-F]{32}", normalized_hash))
     return bool(re.fullmatch(r"[0-9a-fA-F]{16,128}", normalized_hash))
+
+
+def _is_acceptable_hash_status(status: str) -> bool:
+    return status.lower() in {"ok"}
 
 
 def _sample_folder_fields(folders: Sequence[Any]) -> list[str]:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import gc
 import shutil
 import sqlite3
 import tempfile
@@ -26,6 +27,7 @@ class MetadataLifecycleInventoryTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.db = None  # type: ignore[assignment]
+        gc.collect()
         self.tmp.cleanup()
 
     def test_inventory_reports_current_metadata_and_gaps(self) -> None:
@@ -42,6 +44,7 @@ class MetadataLifecycleInventoryTests(unittest.TestCase):
         self.assertTrue(inventory["identity_link_provenance"])
         self.assertEqual(inventory["ig_folder_index"]["status"], "not_supplied")
         self.assertIn("distinct_files_with_exact_hashes", inventory["hash_coverage"])
+        self.assertEqual(inventory["hash_coverage"]["status"], "present")
         self.assertIn("assessment", inventory["relocation_readiness"])
 
     def test_markdown_summary_is_redacted_and_includes_key_sections(self) -> None:
@@ -113,7 +116,7 @@ class MetadataLifecycleInventoryTests(unittest.TestCase):
                 "SELECT file_id, root_name, relative_path FROM files ORDER BY file_id LIMIT 5"
             ).fetchall()
             hash_rows = conn.execute(
-                "SELECT file_id FROM asset_hashes ORDER BY file_id LIMIT 2"
+                "SELECT hash_id, file_id FROM asset_hashes ORDER BY file_id LIMIT 3"
             ).fetchall()
             identity_id = int(conn.execute("SELECT identity_id FROM identities ORDER BY identity_id LIMIT 1").fetchone()[0])
             target_file_id = int(file_rows[4]["file_id"])
@@ -134,12 +137,16 @@ class MetadataLifecycleInventoryTests(unittest.TestCase):
                 (file_rows[4]["root_name"], file_rows[4]["relative_path"], int(file_rows[3]["file_id"])),
             )
             conn.execute(
-                "UPDATE asset_hashes SET content_hash = NULL WHERE file_id = ?",
-                (int(hash_rows[0]["file_id"]),),
+                "UPDATE asset_hashes SET content_hash = NULL WHERE hash_id = ?",
+                (int(hash_rows[0]["hash_id"]),),
             )
             conn.execute(
-                "UPDATE asset_hashes SET content_hash = ? WHERE file_id = ?",
-                ("not-a-real-hash", int(hash_rows[1]["file_id"])),
+                "UPDATE asset_hashes SET content_hash = ? WHERE hash_id = ?",
+                ("not-a-real-hash", int(hash_rows[1]["hash_id"])),
+            )
+            conn.execute(
+                "UPDATE asset_hashes SET file_id = ?, content_hash = ? WHERE hash_id = ?",
+                (999999, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", int(hash_rows[2]["hash_id"])),
             )
             conn.execute(
                 """
@@ -193,10 +200,52 @@ class MetadataLifecycleInventoryTests(unittest.TestCase):
         self.assertGreaterEqual(relocation["duplicate_root_relative_collision_keys"], 1)
         self.assertEqual(hash_coverage["missing_or_blank_hash_rows"], baseline["hash_coverage"]["missing_or_blank_hash_rows"] + 1)
         self.assertEqual(hash_coverage["invalid_hash_rows"], baseline["hash_coverage"]["invalid_hash_rows"] + 1)
+        self.assertEqual(hash_coverage["orphan_hash_rows"], baseline["hash_coverage"]["orphan_hash_rows"] + 1)
+        self.assertEqual(
+            hash_coverage["distinct_files_with_exact_hashes"],
+            baseline["hash_coverage"]["distinct_files_with_exact_hashes"] - 3,
+        )
+        self.assertLess(hash_coverage["coverage_percent"], baseline["hash_coverage"]["coverage_percent"])
+        self.assertEqual(relocation["files_with_stable_exact_hashes"], hash_coverage["distinct_files_with_exact_hashes"])
         self.assertTrue(any(row.get("source") == "unexpected_source" and row.get("tag_type") == "quality" and row.get("is_manual") == 1 for row in tag_provenance))
         self.assertTrue(any(row.get("source") == "unexpected_identity_source" and row.get("link_type") == "curated_override" for row in link_provenance))
         self.assertTrue(relocation["blockers"])
         self.assertTrue(hash_coverage["warnings"])
+
+    def test_inventory_handles_missing_asset_hashes_table(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        db = None
+        try:
+            db_path = Path(tmp.name) / "no_hashes.sqlite"
+            shutil.copy2(FIXTURE, db_path)
+            db = ReadOnlySQLite(db_path)
+            inventory = collect_inventory(db, repo_root=REPO_ROOT)
+            hash_coverage = inventory["hash_coverage"]
+            self.assertEqual(hash_coverage["status"], "missing_table")
+            self.assertEqual(hash_coverage["distinct_files_with_exact_hashes"], 0)
+            self.assertEqual(hash_coverage["coverage_percent"], 0.0)
+            self.assertTrue(hash_coverage["blockers"])
+            self.assertTrue(hash_coverage["warnings"])
+            self.assertEqual(inventory["relocation_readiness"]["files_with_stable_exact_hashes"], 0)
+            output_root = Path(tmp.name) / "reports"
+            code = inventory_main(
+                [
+                    "--db-path",
+                    str(db_path),
+                    "--output-root",
+                    str(output_root),
+                    "--report-basename",
+                    "missing_hashes",
+                    "--summary",
+                ]
+            )
+            self.assertEqual(code, 0)
+            payload = json.loads((output_root / "missing_hashes.json").read_text(encoding="utf-8"))
+            self.assertEqual(payload["hash_coverage"]["status"], "missing_table")
+        finally:
+            db = None
+            gc.collect()
+            tmp.cleanup()
 
     def test_inventory_detects_group_and_per_file_override_views_when_present(self) -> None:
         with sqlite3.connect(self.db_path) as conn:
