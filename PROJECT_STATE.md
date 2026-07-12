@@ -16,6 +16,7 @@ Implemented:
 - explicit opt-in local derivative thumbnails for HTML search review reports;
 - explicit opt-in static browser-side review decision controls for HTML search reports, with local JSON/CSV decision downloads that are not database truth;
 - explicit opt-in static browser-side row-level annotation proposal controls for HTML search reports, with local JSON/CSV downloads that are not database truth;
+- read-only metadata and lifecycle inventory tooling for production SQLite, IG folder index exports, relocation readiness, and draft manifest/table options;
 - deterministic exact-cosine face search over existing Buffalo-L embeddings;
 - read-only compatible-face search using configurable exact-cosine similarity bands;
 - batched exact face-search filter evidence retrieval without per-candidate duplicate-family lookups;
@@ -47,6 +48,7 @@ Not implemented:
 
 - Folder/global identity annotation belongs on a future folder/feed/identity page rather than normal search result reports. Any browser-side folder/global tags, aliases, NSFW flags, and notes must remain proposals until a reviewed importer and approved write contract exist.
 - Search criteria preflight should grow into a clearer estimate-and-confirm workflow for large searches. The user wants existing metadata/path/tag/root criteria such as `nsfw`, `asian`, `full-body`, root/folder, and exclude-tags filters to narrow candidate pools before expensive scans, with a preflight estimate mode that reports candidate count before the scan runs. Large candidate sets should require explicit confirmation such as `--allow-large-search` or a narrower query. Race/ethnicity filters must use existing user-provided metadata, tags, path, and folder data only, not pixel-based inference.
+- Metadata / lifecycle schema work should stay read-only until the current inventory is used to settle the draft folder-manifest and table/view contract. The existing production evidence for tags, aliases, roots, relocation, and lifecycle is incomplete, so new write paths should not be designed against assumptions.
 
 ## Safety Rules
 
