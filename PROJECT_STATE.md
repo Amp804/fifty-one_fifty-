@@ -68,7 +68,7 @@ $env:PYTHONPATH = "G:\Programs\library_manager\src"
 python -m unittest discover -s tests
 ```
 
-Latest local result: 136 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-12 read-only ingestion preflight update.
+Latest local result: 144 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-12 read-only ingestion preflight update, and a small read-only production preflight succeeded against `ig/120901_`.
 
 ## Local Service
 

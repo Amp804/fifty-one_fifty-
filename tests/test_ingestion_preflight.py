@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import stat
 import shutil
 import sqlite3
 import tempfile
@@ -155,19 +156,48 @@ class IngestionPreflightTests(unittest.TestCase):
         self.assertEqual(unicode_row["relative_path"], "unicode_ñ.jpg")
 
     def test_large_scan_threshold_blocks_before_hashing(self) -> None:
-        with mock.patch("library_manager.ingestion_preflight._hash_file", side_effect=AssertionError("hashing should not run")):
-            result = self._service().preflight(
+        service = self._service()
+        seen = {"count": 0}
+
+        def iterator(*args, **kwargs):
+            for index in range(20):
+                seen["count"] += 1
+                yield {
+                    "path": str(self.root / f"threshold_{index}.jpg"),
+                    "relative_path": None,
+                    "filename": f"threshold_{index}.jpg",
+                    "extension": ".jpg",
+                    "size_bytes": 10,
+                    "mtime_ns": 10_000 + index,
+                    "supported": True,
+                    "readable": True,
+                    "classification": None,
+                    "reason": "",
+                    "hash_needed": False,
+                    "hash_algorithm": None,
+                    "content_hash": None,
+                }
+
+        with mock.patch.object(service, "_iter_discovered_files", side_effect=iterator), mock.patch(
+            "library_manager.ingestion_preflight._hash_file", side_effect=AssertionError("hashing should not run")
+        ):
+            result = service.preflight(
                 IngestionPreflightRequest(
                     profile="fixture",
                     root_id="ingest_root",
                     compute_hashes=True,
-                    large_scan_threshold=1,
+                    max_files=3,
+                    large_scan_threshold=10,
                     sample_limit=10,
                 )
             )
         self.assertEqual(result["status"], "blocked")
         self.assertTrue(result["would_exceed_threshold"])
         self.assertFalse(result["would_run"])
+        self.assertEqual(result["discovered_count"], 11)
+        self.assertEqual(result["retained_count"], 3)
+        self.assertEqual(len(result["sample_rows"]), 3)
+        self.assertEqual(seen["count"], 11)
         self.assertTrue(any("large_scan_threshold" in reason for reason in result["blocked_reasons"]))
 
     def test_threshold_zero_is_honored(self) -> None:
@@ -225,6 +255,69 @@ class IngestionPreflightTests(unittest.TestCase):
         self.assertEqual(seen["count"], 6)
         self.assertFalse(result["would_run"])
         self.assertTrue(result["would_exceed_threshold"])
+
+    def test_hash_match_queries_are_bounded_in_batches(self) -> None:
+        service = self._service()
+        content_hashes = [f"{index:064x}" for index in range(250)]
+        with mock.patch.object(service.db, "fetch_all", wraps=service.db.fetch_all) as fetch_all:
+            service._lookup_hash_matches("ingest_root", "sha256", content_hashes)
+        batch_queries = [call for call in fetch_all.call_args_list if "content_hash in (" in str(call.args[0]).lower()]
+        self.assertEqual(len(batch_queries), 3)
+        for call in batch_queries:
+            sql = str(call.args[0]).lower()
+            self.assertLessEqual(sql.count("?"), 102)
+
+    def test_directory_reparse_point_is_skipped_conservatively_where_testable(self) -> None:
+        if os.name != "nt" or not hasattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT"):
+            self.skipTest("Windows reparse-point attributes are not available")
+
+        class FakeStat:
+            st_file_attributes = stat.FILE_ATTRIBUTE_REPARSE_POINT
+
+        class FakeEntry:
+            def __init__(self, name: str, path: Path):
+                self.name = name
+                self.path = str(path)
+
+            def is_dir(self, follow_symlinks: bool = False) -> bool:
+                return True
+
+            def is_file(self, follow_symlinks: bool = False) -> bool:
+                return False
+
+            def is_symlink(self) -> bool:
+                return False
+
+            def stat(self, follow_symlinks: bool = False):
+                return FakeStat()
+
+        class FakeScandir:
+            def __init__(self, entries: list[FakeEntry]):
+                self.entries = entries
+
+            def __iter__(self):
+                return iter(self.entries)
+
+            def __enter__(self):
+                return self.entries
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        escape_dir = self.root / "junction"
+
+        def fake_scandir(path):
+            if Path(path) == self.root:
+                return FakeScandir([FakeEntry("junction", escape_dir)])
+            return FakeScandir([])
+
+        with mock.patch("library_manager.ingestion_preflight.os.scandir", side_effect=fake_scandir):
+            result = self._service().preflight(
+                IngestionPreflightRequest(profile="fixture", root_id="ingest_root", compute_hashes=False)
+            )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["conflict_count"], 1)
+        self.assertTrue(any("reparse point" in row["reason"].lower() for row in result["sample_rows"]))
 
     def test_max_files_and_threshold_have_distinct_behavior(self) -> None:
         service = self._service()
@@ -302,7 +395,7 @@ class IngestionPreflightTests(unittest.TestCase):
         self.assertTrue(result["scan_capped"])
         self.assertEqual(result["retained_count"], 2)
         self.assertEqual(result["discovered_count"], 3)
-        self.assertTrue(any("max_files cap" in warning for warning in result["warnings"]))
+        self.assertTrue(any("processing cap" in warning for warning in result["warnings"]))
 
     def test_small_subfolder_uses_scope_limited_queries(self) -> None:
         service = self._service()

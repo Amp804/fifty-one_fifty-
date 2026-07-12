@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import stat
 from pathlib import Path, PureWindowsPath
 from time import perf_counter
 from typing import Any
@@ -21,6 +22,7 @@ MAX_FILES = 10_000
 DEFAULT_LARGE_SCAN_THRESHOLD = 50_000
 DEFAULT_SAMPLE_LIMIT = 25
 MAX_SAMPLE_LIMIT = 100
+MAX_DISCOVERY_COUNT = 100_000
 HASH_CHUNK_SIZE = 1024 * 1024
 SUPPORTED_STATUSES = frozenset({"ok", "ready", "verified"})
 
@@ -139,14 +141,21 @@ class IngestionPreflightService:
         if normalized.compute_hashes and not hash_index_available:
             warnings.append("asset_hashes table is unavailable; exact duplicate and replacement comparisons are limited.")
         threshold = normalized.large_scan_threshold
-        processed_rows: list[dict[str, Any]] = []
+        retained_rows: list[dict[str, Any]] = []
         hash_candidates: list[dict[str, Any]] = []
         discovered_count = 0
         scan_started = perf_counter()
-        scan_capped = False
+        processing_capped = False
+        discovery_capped = False
         for discovered in self._iter_discovered_files(scoped_root, normalized.recursive):
             discovered_count += 1
-            if discovered_count > threshold and not normalized.allow_large_scan:
+            if discovered_count > MAX_DISCOVERY_COUNT:
+                discovery_capped = True
+                warnings.append(
+                    f"Discovery hard cap reached at {MAX_DISCOVERY_COUNT} entries; counts may be incomplete."
+                )
+                break
+            if not normalized.allow_large_scan and discovered_count > threshold:
                 blocked_reasons.extend(
                     [
                         f"Discovered candidate count {discovered_count} exceeds large_scan_threshold={threshold}.",
@@ -154,8 +163,13 @@ class IngestionPreflightService:
                     ]
                 )
                 scan_ms = round((perf_counter() - scan_started) * 1000.0, 3)
-                classification_counts = self._classification_counts(processed_rows)
-                missing_rows = self._missing_rows(resolved_root_name, normalized.relative_path, normalized.recursive, processed_rows)
+                classification_counts = self._classification_counts(retained_rows)
+                missing_rows = self._missing_rows(
+                    resolved_root_name,
+                    normalized.relative_path,
+                    normalized.recursive,
+                    retained_rows,
+                )
                 return self._result_payload(
                     normalized,
                     root=root,
@@ -163,12 +177,12 @@ class IngestionPreflightService:
                     blocked_reasons=blocked_reasons,
                     status="blocked",
                     discovered_count=discovered_count,
-                    retained_count=len(processed_rows),
+                    retained_count=len(retained_rows),
                     hash_eligible_count=len(hash_candidates),
-                    supported_count=sum(1 for row in processed_rows if row["supported"]),
+                    supported_count=sum(1 for row in retained_rows if row["supported"]),
                     classification_counts=classification_counts,
                     missing_rows=missing_rows,
-                    sample_rows=self._sample_rows(processed_rows, normalized.sample_limit),
+                    sample_rows=self._sample_rows(retained_rows, normalized.sample_limit),
                     threshold=threshold,
                     would_exceed_threshold=True,
                     would_run=False,
@@ -177,40 +191,47 @@ class IngestionPreflightService:
                     started=started,
                     scan_ms=scan_ms,
                     hash_ms=0.0,
-                    scan_capped=scan_capped,
+                    scan_capped=processing_capped or discovery_capped,
                     requested_root_id=normalized.root_id,
                     resolved_root_name=resolved_root_name,
                 )
-            if len(processed_rows) >= normalized.max_files:
-                scan_capped = True
-                warnings.append(f"max_files cap reached at {normalized.max_files} discovered entries.")
-                break
+            if discovered_count > normalized.max_files:
+                processing_capped = True
+                if normalized.allow_large_scan:
+                    break
+                continue
             info = self._build_discovered_row(
                 discovered,
                 normalized,
                 root_real,
                 resolved_root_name,
             )
-            processed_rows.append(info)
+            retained_rows.append(info)
             if info.get("hash_needed") and info.get("supported") and info.get("readable"):
                 hash_candidates.append(info)
         scan_ms = round((perf_counter() - scan_started) * 1000.0, 3)
 
-        retained_count = len(processed_rows)
+        retained_count = len(retained_rows)
         would_exceed_threshold = discovered_count > threshold
         hash_started = perf_counter()
         if normalized.compute_hashes:
-            self._apply_hashes(processed_rows, preferred_hash_algorithm, resolved_root_name)
+            self._apply_hashes(retained_rows, preferred_hash_algorithm, resolved_root_name)
         hash_ms = round((perf_counter() - hash_started) * 1000.0, 3)
 
-        classification_counts = self._classification_counts(processed_rows)
-        missing_rows = self._missing_rows(resolved_root_name, normalized.relative_path, normalized.recursive, processed_rows)
-        supported_count = sum(1 for row in processed_rows if row["supported"])
+        classification_counts = self._classification_counts(retained_rows)
+        missing_rows = self._missing_rows(resolved_root_name, normalized.relative_path, normalized.recursive, retained_rows)
+        supported_count = sum(1 for row in retained_rows if row["supported"])
         status = "ok"
-        if scan_capped or (normalized.compute_hashes and not hash_index_available):
+        if processing_capped or discovery_capped or (normalized.compute_hashes and not hash_index_available):
             status = "partially_available"
-        if scan_capped:
-            warnings.append("max_files cap reached; counts and missing rows may be incomplete for the full scope.")
+        if processing_capped:
+            warnings.append(
+                f"max_files processing cap reached at {normalized.max_files}; only the retained subset was classified and eligible for hashing."
+            )
+        if discovery_capped:
+            warnings.append(
+                f"Discovery hard cap reached at {MAX_DISCOVERY_COUNT}; counts may be incomplete for the full scope."
+            )
         if not hash_index_available and normalized.compute_hashes:
             warnings.append("Exact duplicate detection is partially available because asset_hashes is missing.")
         if would_exceed_threshold and not normalized.allow_large_scan:
@@ -234,7 +255,7 @@ class IngestionPreflightService:
             supported_count=supported_count,
             classification_counts=classification_counts,
             missing_rows=missing_rows,
-            sample_rows=self._sample_rows(processed_rows, normalized.sample_limit),
+            sample_rows=self._sample_rows(retained_rows, normalized.sample_limit),
             threshold=threshold,
             would_exceed_threshold=would_exceed_threshold,
             would_run=not would_exceed_threshold or normalized.allow_large_scan,
@@ -243,7 +264,7 @@ class IngestionPreflightService:
             started=started,
             scan_ms=scan_ms,
             hash_ms=hash_ms,
-            scan_capped=scan_capped,
+            scan_capped=processing_capped or discovery_capped,
             requested_root_id=normalized.root_id,
             resolved_root_name=resolved_root_name,
         )
@@ -287,7 +308,7 @@ class IngestionPreflightService:
             )
             if row and row.get("root_name"):
                 return str(row["root_name"])
-        return root.root_id or root.root_name
+        return root.root_name
 
     def _existing_file_rows(self, root_id: str) -> list[dict[str, Any]]:
         if not self.db.table_exists("files"):
@@ -356,7 +377,65 @@ class IngestionPreflightService:
                 continue
             visited.add(current_key)
             try:
-                entries = sorted(os.scandir(current), key=lambda item: item.name.lower())
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        try:
+                            entry_path = Path(entry.path)
+                            if entry.is_dir(follow_symlinks=False):
+                                if self._is_directory_escape(entry):
+                                    yield {
+                                        "path": str(entry_path),
+                                        "relative_path": None,
+                                        "filename": entry.name,
+                                        "extension": "",
+                                        "size_bytes": None,
+                                        "mtime_ns": None,
+                                        "supported": False,
+                                        "readable": False,
+                                        "classification": "path_conflict",
+                                        "reason": "Directory symlink or reparse point was skipped to preserve root containment.",
+                                        "hash_needed": False,
+                                        "hash_algorithm": None,
+                                        "content_hash": None,
+                                    }
+                                    continue
+                                if recursive:
+                                    stack.append(entry_path)
+                                continue
+                            if not entry.is_file(follow_symlinks=False):
+                                continue
+                            stat_result = entry.stat(follow_symlinks=False)
+                            yield {
+                                "path": str(entry_path),
+                                "relative_path": None,
+                                "filename": entry.name,
+                                "extension": entry_path.suffix.lower(),
+                                "size_bytes": int(stat_result.st_size),
+                                "mtime_ns": int(stat_result.st_mtime_ns),
+                                "supported": entry_path.suffix.lower() in IMAGE_EXTENSIONS,
+                                "readable": True,
+                                "classification": None,
+                                "reason": "",
+                                "hash_needed": False,
+                                "hash_algorithm": None,
+                                "content_hash": None,
+                            }
+                        except OSError as exc:
+                            yield {
+                                "path": str(entry.path),
+                                "relative_path": None,
+                                "filename": entry.name,
+                                "extension": Path(entry.name).suffix.lower(),
+                                "size_bytes": None,
+                                "mtime_ns": None,
+                                "supported": Path(entry.name).suffix.lower() in IMAGE_EXTENSIONS,
+                                "readable": False,
+                                "classification": "unreadable",
+                                "reason": f"Unable to inspect file: {exc}",
+                                "hash_needed": False,
+                                "hash_algorithm": None,
+                                "content_hash": None,
+                            }
             except OSError as exc:
                 yield {
                     "path": str(current),
@@ -373,65 +452,19 @@ class IngestionPreflightService:
                     "hash_algorithm": None,
                     "content_hash": None,
                 }
-                continue
-            for entry in entries:
-                try:
-                    entry_path = Path(entry.path)
-                    if entry.is_dir(follow_symlinks=False):
-                        if entry.is_symlink():
-                            yield {
-                                "path": str(entry_path),
-                                "relative_path": None,
-                                "filename": entry.name,
-                                "extension": "",
-                                "size_bytes": None,
-                                "mtime_ns": None,
-                                "supported": False,
-                                "readable": False,
-                                "classification": "path_conflict",
-                                "reason": "Directory symlink or reparse point was skipped to preserve root containment.",
-                                "hash_needed": False,
-                                "hash_algorithm": None,
-                                "content_hash": None,
-                            }
-                            continue
-                        if recursive:
-                            stack.append(entry_path)
-                        continue
-                    if not entry.is_file(follow_symlinks=False):
-                        continue
-                    stat = entry.stat(follow_symlinks=False)
-                    yield {
-                        "path": str(entry_path),
-                        "relative_path": None,
-                        "filename": entry.name,
-                        "extension": entry_path.suffix.lower(),
-                        "size_bytes": int(stat.st_size),
-                        "mtime_ns": int(stat.st_mtime_ns),
-                        "supported": entry_path.suffix.lower() in IMAGE_EXTENSIONS,
-                        "readable": True,
-                        "classification": None,
-                        "reason": "",
-                        "hash_needed": False,
-                        "hash_algorithm": None,
-                        "content_hash": None,
-                    }
-                except OSError as exc:
-                    yield {
-                        "path": str(entry.path),
-                        "relative_path": None,
-                        "filename": entry.name,
-                        "extension": Path(entry.name).suffix.lower(),
-                        "size_bytes": None,
-                        "mtime_ns": None,
-                        "supported": Path(entry.name).suffix.lower() in IMAGE_EXTENSIONS,
-                        "readable": False,
-                        "classification": "unreadable",
-                        "reason": f"Unable to inspect file: {exc}",
-                        "hash_needed": False,
-                        "hash_algorithm": None,
-                        "content_hash": None,
-                    }
+
+    def _is_directory_escape(self, entry: Any) -> bool:
+        if entry.is_symlink():
+            return True
+        if os.name != "nt":
+            return False
+        try:
+            stat_result = entry.stat(follow_symlinks=False)
+        except OSError:
+            return True
+        attributes = getattr(stat_result, "st_file_attributes", 0)
+        reparse_bit = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        return bool(attributes & reparse_bit)
 
     def _build_discovered_row(
         self,

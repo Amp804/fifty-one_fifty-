@@ -57,7 +57,17 @@ When `compute_hashes=false`, the service does not hash files and returns `requir
 
 Large scans are gated before expensive hashing. If the discovered candidate count exceeds `large_scan_threshold` and `allow_large_scan` is false, the result is blocked with a clear warning and suggestion to narrow by root, path, or folder scope.
 
-`allow_large_scan` bypasses the block but does not remove the hard `max_files` cap.
+`allow_large_scan` bypasses the block but does not remove the hard processing cap.
+
+The service separates:
+
+- `discovered_count`: how many filesystem entries were actually seen while traversing the approved scope;
+- `retained_count`: how many rows were classified and kept for reporting;
+- `max_files`: the bounded number of rows that may be classified, retained, and hashed;
+- `large_scan_threshold`: the count used for the preflight block;
+- a documented discovery hard cap used to stop pathological traversals.
+
+This means the default `large_scan_threshold=50000` remains meaningful even when `max_files` is lower. Large scopes can be detected without retaining every row in memory, and small scopes can still complete normally. Canonical SQLite root names are used for file and hash lookups after the configured root is resolved.
 
 ## Output
 
