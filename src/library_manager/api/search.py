@@ -37,6 +37,10 @@ def execute(
     root_ids: list[str] | None = Query(None),
     path_filter: str | None = Query(None),
     folder_filter: str | None = Query(None),
+    include_tags: list[str] | None = Query(None),
+    include_all_tags: list[str] | None = Query(None),
+    include_any_tags: list[str] | None = Query(None),
+    exclude_tags: list[str] | None = Query(None),
     limit: int = Query(25, ge=1, le=100),
     offset: int = Query(0, ge=0),
     candidate_limit: int | None = Query(None, ge=1, le=10000),
@@ -57,6 +61,9 @@ def execute(
     usable_for_embedding_only: bool = Query(False),
     min_crop_width: int | None = Query(None, ge=0),
     min_crop_height: int | None = Query(None, ge=0),
+    estimate_only: bool = Query(False),
+    large_search_threshold: int | None = Query(None, ge=0),
+    allow_large_search: bool = Query(False),
     export_manifest: bool = Query(False),
 ):
     result = execute_search(
@@ -69,6 +76,10 @@ def execute(
             root_ids=root_ids,
             path_filter=path_filter,
             folder_filter=folder_filter,
+            include_tags=include_tags,
+            include_all_tags=include_all_tags,
+            include_any_tags=include_any_tags,
+            exclude_tags=exclude_tags,
             limit=limit,
             offset=offset,
             candidate_limit=candidate_limit,
@@ -89,6 +100,9 @@ def execute(
             usable_for_embedding_only=usable_for_embedding_only,
             min_crop_width=min_crop_width,
             min_crop_height=min_crop_height,
+            estimate_only=estimate_only,
+            large_search_threshold=large_search_threshold,
+            allow_large_search=allow_large_search,
         ),
     )
     return envelope(build_search_manifest(result) if export_manifest else result)
@@ -104,6 +118,10 @@ def review_html(
     root_ids: list[str] | None = Query(None),
     path_filter: str | None = Query(None),
     folder_filter: str | None = Query(None),
+    include_tags: list[str] | None = Query(None),
+    include_all_tags: list[str] | None = Query(None),
+    include_any_tags: list[str] | None = Query(None),
+    exclude_tags: list[str] | None = Query(None),
     limit: int = Query(25, ge=1, le=100),
     offset: int = Query(0, ge=0),
     candidate_limit: int | None = Query(None, ge=1, le=10000),
@@ -124,6 +142,9 @@ def review_html(
     usable_for_embedding_only: bool = Query(False),
     min_crop_width: int | None = Query(None, ge=0),
     min_crop_height: int | None = Query(None, ge=0),
+    estimate_only: bool = Query(False),
+    large_search_threshold: int | None = Query(None, ge=0),
+    allow_large_search: bool = Query(False),
 ):
     result = execute_search(
         get_db(profile),
@@ -135,6 +156,10 @@ def review_html(
             root_ids=root_ids,
             path_filter=path_filter,
             folder_filter=folder_filter,
+            include_tags=include_tags,
+            include_all_tags=include_all_tags,
+            include_any_tags=include_any_tags,
+            exclude_tags=exclude_tags,
             limit=limit,
             offset=offset,
             candidate_limit=candidate_limit,
@@ -155,6 +180,9 @@ def review_html(
             usable_for_embedding_only=usable_for_embedding_only,
             min_crop_width=min_crop_width,
             min_crop_height=min_crop_height,
+            estimate_only=estimate_only,
+            large_search_threshold=large_search_threshold,
+            allow_large_search=allow_large_search,
         ),
     )
     return search_result_to_html(result)
@@ -169,6 +197,10 @@ def _options(
     root_ids: list[str] | None,
     path_filter: str | None,
     folder_filter: str | None,
+    include_tags: list[str] | None,
+    include_all_tags: list[str] | None,
+    include_any_tags: list[str] | None,
+    exclude_tags: list[str] | None,
     limit: int,
     offset: int,
     candidate_limit: int | None,
@@ -189,6 +221,9 @@ def _options(
     usable_for_embedding_only: bool,
     min_crop_width: int | None,
     min_crop_height: int | None,
+    estimate_only: bool,
+    large_search_threshold: int | None,
+    allow_large_search: bool,
 ) -> SearchExecutionOptions:
     roots = [*(root_ids or [])]
     if root_id:
@@ -203,6 +238,10 @@ def _options(
         root_ids=tuple(dict.fromkeys(roots)),
         path_filter=path_filter,
         folder_filter=folder_filter,
+        include_tags=tuple(include_tags or ()),
+        include_all_tags=tuple(include_all_tags or ()),
+        include_any_tags=tuple(include_any_tags or ()),
+        exclude_tags=tuple(exclude_tags or ()),
         limit=limit,
         offset=offset,
         candidate_limit=candidate_limit,
@@ -222,4 +261,7 @@ def _options(
         usable_for_embedding_only=usable_for_embedding_only,
         min_crop_width=min_crop_width,
         min_crop_height=min_crop_height,
+        estimate_only=estimate_only,
+        large_search_threshold=large_search_threshold,
+        allow_large_search=allow_large_search,
     )

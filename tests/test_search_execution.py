@@ -12,6 +12,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -244,6 +245,267 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertEqual(top["region_truncated"], 0)
         self.assertEqual(top["usable_for_embedding"], 1)
         self.assertIn("score", top)
+
+    def test_cli_estimate_only_parses_tag_filters(self) -> None:
+        self._seed_search_criteria_fixture()
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            code = run_search_cli(
+                [
+                    "body_crop_candidate_search",
+                    "--profile",
+                    "fixture",
+                    "--limit",
+                    "10",
+                    "--estimate-only",
+                    "--include-tags",
+                    "portrait",
+                    "--include-any-tags",
+                    "favorite",
+                    "--exclude-tags",
+                    "watermark_present_candidate",
+                ]
+            )
+        self.assertEqual(code, 0)
+        result = json.loads(stdout.getvalue())
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["candidate_count_estimate"], 1)
+        self.assertFalse(result["would_exceed_threshold"])
+        self.assertTrue(result["would_run"])
+        self.assertEqual(result["criteria"]["include_tags"], ["portrait"])
+        self.assertEqual(result["criteria"]["include_any_tags"], ["favorite"])
+        self.assertEqual(result["criteria"]["exclude_tags"], ["watermark_present_candidate"])
+        self.assertEqual(result["returned"], 0)
+        self.assertEqual(result["scanned"], 0)
+
+    def test_api_estimate_only_parses_tag_filters(self) -> None:
+        self._seed_search_criteria_fixture()
+        client = TestClient(create_app())
+        response = client.get(
+            "/search/execute/body_crop_candidate_search",
+            params=[
+                ("profile", "fixture"),
+                ("limit", "10"),
+                ("estimate_only", "true"),
+                ("include_tags", "portrait"),
+                ("include_any_tags", "favorite"),
+                ("exclude_tags", "watermark_present_candidate"),
+            ],
+        )
+        self.assertEqual(response.status_code, 200)
+        data = response.json()["data"]
+        self.assertEqual(data["status"], "ok")
+        self.assertEqual(data["candidate_count_estimate"], 1)
+        self.assertFalse(data["would_exceed_threshold"])
+        self.assertTrue(data["would_run"])
+        self.assertEqual(data["criteria"]["include_tags"], ["portrait"])
+        self.assertEqual(data["criteria"]["include_any_tags"], ["favorite"])
+        self.assertEqual(data["criteria"]["exclude_tags"], ["watermark_present_candidate"])
+
+    def test_tag_filters_narrow_body_crop_candidates(self) -> None:
+        self._seed_search_criteria_fixture()
+        db = ReadOnlySQLite(self.db_path)
+
+        all_tags = execute_search(
+            db,
+            SearchExecutionOptions(
+                search_id="body_crop_candidate_search",
+                limit=10,
+                include_all_tags=("portrait", "favorite"),
+            ),
+        )
+        self.assertEqual([item["file_id"] for item in all_tags["results"]], [101])
+
+        any_tags = execute_search(
+            db,
+            SearchExecutionOptions(
+                search_id="body_crop_candidate_search",
+                limit=10,
+                include_any_tags=("favorite", "black"),
+            ),
+        )
+        self.assertEqual([item["file_id"] for item in any_tags["results"]], [101, 120])
+
+        excluded = execute_search(
+            db,
+            SearchExecutionOptions(
+                search_id="body_crop_candidate_search",
+                limit=10,
+                exclude_tags=("favorite",),
+            ),
+        )
+        self.assertEqual([item["file_id"] for item in excluded["results"]], [120, 103])
+        self.assertFalse(excluded["database_written"])
+
+    def test_root_path_and_folder_filters_narrow_candidates(self) -> None:
+        self._seed_search_criteria_fixture()
+        db = ReadOnlySQLite(self.db_path)
+
+        by_root = execute_search(
+            db,
+            SearchExecutionOptions(
+                search_id="body_crop_candidate_search",
+                limit=10,
+                root_ids=("decided",),
+            ),
+        )
+        self.assertEqual([item["file_id"] for item in by_root["results"]], [120])
+
+        by_path = execute_search(
+            db,
+            SearchExecutionOptions(
+                search_id="body_crop_candidate_search",
+                limit=10,
+                path_filter="portrait.jpg",
+            ),
+        )
+        self.assertEqual([item["file_id"] for item in by_path["results"]], [103])
+
+        by_folder = execute_search(
+            db,
+            SearchExecutionOptions(
+                search_id="body_crop_candidate_search",
+                limit=10,
+                folder_filter="joialexandri",
+            ),
+        )
+        self.assertEqual([item["file_id"] for item in by_folder["results"]], [101])
+
+    def test_large_folder_pool_narrowed_below_threshold_by_tags_runs_normally(self) -> None:
+        self._seed_large_tag_pool()
+        result = execute_search(
+            ReadOnlySQLite(self.db_path),
+            SearchExecutionOptions(
+                search_id="body_crop_candidate_search",
+                limit=10,
+                root_ids=("decided",),
+                large_search_threshold=1,
+            ),
+        )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual([item["file_id"] for item in result["results"]], [120])
+
+    def test_post_filter_count_not_original_folder_count_controls_blocking(self) -> None:
+        self._seed_large_tag_pool()
+        result = execute_search(
+            ReadOnlySQLite(self.db_path),
+            SearchExecutionOptions(
+                search_id="body_crop_candidate_search",
+                limit=10,
+                root_ids=("ig",),
+                large_search_threshold=1,
+            ),
+        )
+        self.assertEqual(result["status"], "blocked")
+        self.assertTrue(result["would_exceed_threshold"])
+        self.assertFalse(result["would_run"])
+        self.assertEqual(result["candidate_count"], 5)
+
+    def test_post_filter_count_above_threshold_is_blocked(self) -> None:
+        self._seed_large_tag_pool()
+        result = execute_search(
+            ReadOnlySQLite(self.db_path),
+            SearchExecutionOptions(
+                search_id="body_crop_candidate_search",
+                limit=10,
+                path_filter="img_",
+                large_search_threshold=1,
+            ),
+        )
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["candidate_count"], 3)
+        self.assertTrue(result["would_exceed_threshold"])
+        self.assertFalse(result["would_run"])
+        self.assertTrue(any("large_search_threshold" in reason for reason in result["blocked_reasons"]))
+
+    def test_allow_large_search_permits_blocked_search(self) -> None:
+        self._seed_large_tag_pool()
+        result = execute_search(
+            ReadOnlySQLite(self.db_path),
+            SearchExecutionOptions(
+                search_id="body_crop_candidate_search",
+                limit=10,
+                folder_filter="joialexandri",
+                large_search_threshold=1,
+                allow_large_search=True,
+            ),
+        )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual({item["file_id"] for item in result["results"]}, {101, 150, 152})
+        self.assertFalse(result["database_written"])
+
+    def test_estimate_only_returns_candidate_count_without_scoring(self) -> None:
+        self._seed_search_criteria_fixture()
+        with mock.patch("library_manager.search_execution.cosine_similarity", side_effect=AssertionError("scoring should not run")):
+            result = execute_search(
+                ReadOnlySQLite(self.db_path),
+                SearchExecutionOptions(
+                    search_id="global_image_similarity_search",
+                    anchor_file_id=101,
+                    include_any_tags=("portrait",),
+                    estimate_only=True,
+                ),
+            )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["candidate_count_estimate"], 1)
+        self.assertTrue(result["would_run"])
+        self.assertFalse(result["would_exceed_threshold"])
+        self.assertEqual(result["returned"], 0)
+        self.assertEqual(result["scanned"], 0)
+        self.assertEqual(result["results"], [])
+        self.assertIn("criteria", result)
+
+    def test_candidate_limit_still_truncates_expensive_scanning_after_filtering(self) -> None:
+        self._seed_search_criteria_fixture()
+        self._insert_image_embedding(120, [0.0, 0.8, 0.6, 0.0])
+        result = execute_search(
+            ReadOnlySQLite(self.db_path),
+            SearchExecutionOptions(
+                search_id="global_image_similarity_search",
+                anchor_file_id=101,
+                include_any_tags=("portrait", "black"),
+                candidate_limit=1,
+                limit=5,
+            ),
+        )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["scanned"], 1)
+        self.assertEqual(result["returned"], 1)
+        self.assertEqual(len(result["results"]), 1)
+
+    def test_plain_legacy_search_preserves_behavior_without_new_options(self) -> None:
+        self._seed_large_tag_pool()
+        with mock.patch("library_manager.search_execution.DEFAULT_LARGE_SEARCH_THRESHOLD", 1):
+            result = execute_search(
+                ReadOnlySQLite(self.db_path),
+                SearchExecutionOptions(
+                    search_id="body_crop_candidate_search",
+                    limit=10,
+                ),
+            )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["returned"], 6)
+        self.assertEqual(result["scanned"], 6)
+        self.assertFalse(result["database_written"])
+
+    def test_tag_criteria_missing_storage_returns_documented_blocked_response(self) -> None:
+        missing_tags_db_path = Path(self.tmp.name) / "missing_tags.sqlite"
+        shutil.copy2(self.db_path, missing_tags_db_path)
+        with closing(sqlite3.connect(missing_tags_db_path)) as conn:
+            conn.execute("DROP TABLE image_tags")
+            conn.commit()
+        result = execute_search(
+            ReadOnlySQLite(missing_tags_db_path),
+            SearchExecutionOptions(
+                search_id="global_image_similarity_search",
+                anchor_file_id=101,
+                candidate_limit=10,
+                include_any_tags=("portrait",),
+            ),
+        )
+        self.assertIn(result["status"], {"blocked", "partially_available"})
+        self.assertFalse(result["database_written"])
+        self.assertTrue(any("image_tags" in reason for reason in result["blocked_reasons"]))
 
     def test_cli_json_export_writes_expected_manifest_fields(self) -> None:
         self._create_pose_derived_regions(
@@ -853,7 +1115,7 @@ class SearchExecutionTests(unittest.TestCase):
         with closing(sqlite3.connect(self.db_path)) as conn:
             conn.execute(
                 """
-                CREATE TABLE pose_derived_regions (
+                CREATE TABLE IF NOT EXISTS pose_derived_regions (
                     derived_region_id INTEGER,
                     file_id INTEGER,
                     person_instance_id INTEGER,
@@ -946,6 +1208,159 @@ class SearchExecutionTests(unittest.TestCase):
                 ],
             )
             conn.commit()
+
+    def _create_file_variant(
+        self,
+        source_file_id: int,
+        new_file_id: int,
+        *,
+        root_name: str,
+        relative_path: str,
+        parent_folder: str,
+        top_folder: str,
+        filename: str,
+        stem: str,
+        path: str,
+    ) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                """
+                INSERT INTO files (
+                    file_id, path, root_name, role, priority, phase, relative_path, parent_folder, top_folder,
+                    filename, stem, extension, size_bytes, mtime_ns, width, height, image_pixels, ig_timestamp_ms,
+                    first_seen, last_seen, last_changed, missing, needs_metadata, needs_face_embedding,
+                    needs_image_embedding, needs_tag_normalization, read_error, face_status, face_count,
+                    primary_face_score, primary_face_area_ratio, primary_face_center_score, extra_face_count, face_processed_at
+                )
+                SELECT
+                    ?, ?, ?, role, priority, phase, ?, ?, ?,
+                    ?, ?, extension, size_bytes, mtime_ns, width, height, image_pixels, ig_timestamp_ms,
+                    first_seen, last_seen, last_changed, missing, needs_metadata, needs_face_embedding,
+                    needs_image_embedding, needs_tag_normalization, read_error, face_status, face_count,
+                    primary_face_score, primary_face_area_ratio, primary_face_center_score, extra_face_count, face_processed_at
+                FROM files
+                WHERE file_id = ?
+                """,
+                (
+                    new_file_id,
+                    path,
+                    root_name,
+                    relative_path,
+                    parent_folder,
+                    top_folder,
+                    filename,
+                    stem,
+                    source_file_id,
+                ),
+            )
+            conn.commit()
+
+    def _insert_image_tags(self, rows: list[tuple[int, str, str, str, str, float, int]]) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.executemany(
+                """
+                INSERT INTO image_tags (
+                    file_id, tag, tag_norm, tag_type, source, confidence, is_manual
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+            conn.commit()
+
+    def _insert_image_embedding(self, file_id: int, values: list[float]) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                """
+                INSERT INTO image_embeddings (
+                    file_id, model, model_kind, embedding, embedding_dim, status, error,
+                    root_name, path, width, height, image_pixels, processed_at
+                )
+                SELECT file_id, 'fixture-global', 'full_image', ?, 4, 'ready', NULL,
+                       root_name, path, width, height, image_pixels, '2026-07-09T00:00:00Z'
+                FROM files
+                WHERE file_id = ?
+                """,
+                (_blob(values), file_id),
+            )
+            conn.commit()
+
+    def _seed_large_tag_pool(self, *, tag_specs: dict[int, tuple[str, ...]] | None = None) -> None:
+        self._seed_search_criteria_fixture()
+        self._create_file_variant(
+            101,
+            150,
+            root_name="ig",
+            relative_path="joialexandri\\img_150.jpg",
+            parent_folder="joialexandri",
+            top_folder="joialexandri",
+            filename="img_150.jpg",
+            stem="img_150",
+            path="G:\\photo_data\\working_sets\\ig\\joialexandri\\img_150.jpg",
+        )
+        self._create_file_variant(
+            103,
+            151,
+            root_name="ig",
+            relative_path="othermodel\\portrait_151.jpg",
+            parent_folder="othermodel",
+            top_folder="othermodel",
+            filename="portrait_151.jpg",
+            stem="portrait_151",
+            path="G:\\photo_data\\working_sets\\ig\\othermodel\\portrait_151.jpg",
+        )
+        self._create_file_variant(
+            101,
+            152,
+            root_name="ig",
+            relative_path="joialexandri\\img_152.jpg",
+            parent_folder="joialexandri",
+            top_folder="joialexandri",
+            filename="img_152.jpg",
+            stem="img_152",
+            path="G:\\photo_data\\working_sets\\ig\\joialexandri\\img_152.jpg",
+        )
+        self._create_pose_derived_regions(
+            [
+                (4, 150, "upper_body", 0.91, 11, 21, 91, 181, 80, 160, 100, 200, 0, 1),
+                (5, 151, "torso", 0.90, 12, 22, 92, 182, 80, 160, 100, 200, 0, 1),
+                (6, 152, "full_person", 0.89, 13, 23, 93, 183, 80, 160, 100, 200, 0, 1),
+            ]
+        )
+        if tag_specs:
+            self._insert_image_tags(
+                [
+                    (file_id, tag, tag, "content", "folder", 0.4, 0)
+                    for file_id, tags in sorted(tag_specs.items())
+                    for tag in tags
+                ]
+            )
+
+    def _seed_search_criteria_fixture(self) -> None:
+        self._create_file_variant(
+            103,
+            120,
+            root_name="decided",
+            relative_path="othermodel\\portrait2.jpg",
+            parent_folder="othermodel",
+            top_folder="othermodel",
+            filename="portrait2.jpg",
+            stem="portrait2",
+            path="G:\\photo_data\\working_sets\\decided\\othermodel\\portrait2.jpg",
+        )
+        self._create_pose_derived_regions(
+            [
+                (1, 101, "upper_body", 1.0, 10, 20, 90, 180, 80, 160, 100, 200, 0, 1),
+                (2, 103, "torso", 0.95, 12, 22, 72, 142, 60, 120, 100, 200, 0, 1),
+                (3, 120, "full_person", 0.92, 14, 24, 84, 184, 70, 160, 100, 200, 0, 1),
+            ]
+        )
+        self._insert_image_tags(
+            [
+                (103, "portrait", "portrait", "content", "folder", 0.4, 0),
+                (120, "black", "black", "content", "folder", 0.4, 0),
+            ]
+        )
 
     def _create_test_image(self, name: str, *, size: tuple[int, int]) -> Path:
         path = Path(self.tmp.name) / "source_images" / name

@@ -36,6 +36,7 @@ SIMILARITY_SEARCH_IDS = frozenset(
 )
 MAX_LIMIT = 100
 MAX_CANDIDATE_LIMIT = 10_000
+DEFAULT_LARGE_SEARCH_THRESHOLD = 50_000
 DEFAULT_LIMIT = 25
 BODY_CROP_REGION_TYPES = (
     "full_person",
@@ -73,6 +74,10 @@ class SearchExecutionOptions:
     root_ids: tuple[str, ...] = ()
     path_filter: str | None = None
     folder_filter: str | None = None
+    include_tags: tuple[str, ...] = ()
+    include_all_tags: tuple[str, ...] = ()
+    include_any_tags: tuple[str, ...] = ()
+    exclude_tags: tuple[str, ...] = ()
     limit: int = DEFAULT_LIMIT
     offset: int = 0
     candidate_limit: int | None = None
@@ -92,6 +97,9 @@ class SearchExecutionOptions:
     usable_for_embedding_only: bool = False
     min_crop_width: int | None = None
     min_crop_height: int | None = None
+    estimate_only: bool = False
+    large_search_threshold: int | None = None
+    allow_large_search: bool = False
 
     def normalized(self) -> "SearchExecutionOptions":
         region_types = tuple(
@@ -102,6 +110,10 @@ class SearchExecutionOptions:
                 if part.strip()
             )
         )
+        include_tags = _normalized_criteria_terms(self.include_tags)
+        include_all_tags = _normalized_criteria_terms(self.include_all_tags)
+        include_any_tags = _normalized_criteria_terms(self.include_any_tags)
+        exclude_tags = _normalized_criteria_terms(self.exclude_tags)
         return SearchExecutionOptions(
             search_id=self.search_id,
             anchor_file_id=self.anchor_file_id,
@@ -109,6 +121,10 @@ class SearchExecutionOptions:
             root_ids=tuple(root for root in self.root_ids if root),
             path_filter=self.path_filter,
             folder_filter=self.folder_filter,
+            include_tags=include_tags,
+            include_all_tags=include_all_tags,
+            include_any_tags=include_any_tags,
+            exclude_tags=exclude_tags,
             limit=max(1, min(int(self.limit or DEFAULT_LIMIT), MAX_LIMIT)),
             offset=max(0, int(self.offset or 0)),
             candidate_limit=None if self.candidate_limit is None else max(1, min(int(self.candidate_limit), MAX_CANDIDATE_LIMIT)),
@@ -128,7 +144,105 @@ class SearchExecutionOptions:
             usable_for_embedding_only=self.usable_for_embedding_only,
             min_crop_width=None if self.min_crop_width is None else max(0, int(self.min_crop_width)),
             min_crop_height=None if self.min_crop_height is None else max(0, int(self.min_crop_height)),
+            estimate_only=self.estimate_only,
+            large_search_threshold=None if self.large_search_threshold is None else max(0, int(self.large_search_threshold)),
+            allow_large_search=self.allow_large_search,
         )
+
+
+def _normalized_criteria_terms(values: tuple[str, ...] | list[str] | None) -> tuple[str, ...]:
+    if not values:
+        return ()
+    terms: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        for part in str(raw).split(","):
+            term = part.strip().lower()
+            if term and term not in seen:
+                seen.add(term)
+                terms.append(term)
+    return tuple(terms)
+
+
+def _search_criteria(opts: SearchExecutionOptions) -> dict[str, Any]:
+    return {
+        "root_ids": list(opts.root_ids),
+        "path_filter": opts.path_filter,
+        "folder_filter": opts.folder_filter,
+        "include_tags": list(opts.include_tags),
+        "include_all_tags": list(opts.include_all_tags),
+        "include_any_tags": list(opts.include_any_tags),
+        "exclude_tags": list(opts.exclude_tags),
+        "estimate_only": bool(opts.estimate_only),
+        "large_search_threshold": opts.large_search_threshold,
+        "allow_large_search": bool(opts.allow_large_search),
+    }
+
+
+def _tag_filter_terms(opts: SearchExecutionOptions) -> dict[str, tuple[str, ...]]:
+    include_all = _normalized_criteria_terms((*opts.include_tags, *opts.include_all_tags))
+    return {
+        "include_all": include_all,
+        "include_any": _normalized_criteria_terms(opts.include_any_tags),
+        "exclude": _normalized_criteria_terms(opts.exclude_tags),
+    }
+
+
+def _has_tag_filters(opts: SearchExecutionOptions) -> bool:
+    terms = _tag_filter_terms(opts)
+    return bool(terms["include_all"] or terms["include_any"] or terms["exclude"])
+
+
+def _preflight_enabled(opts: SearchExecutionOptions) -> bool:
+    return bool(
+        opts.estimate_only
+        or opts.large_search_threshold is not None
+        or _has_tag_filters(opts)
+        or opts.root_ids
+        or opts.path_filter
+        or opts.folder_filter
+    )
+
+
+def _effective_large_search_threshold(opts: SearchExecutionOptions) -> int:
+    threshold = DEFAULT_LARGE_SEARCH_THRESHOLD if opts.large_search_threshold is None else int(opts.large_search_threshold)
+    return max(0, threshold)
+
+
+def _candidate_count_threshold_exceeded(candidate_count: int, opts: SearchExecutionOptions) -> bool:
+    return candidate_count > _effective_large_search_threshold(opts)
+
+
+def _large_search_block(opts: SearchExecutionOptions, capability: dict[str, Any], candidate_count: int) -> dict[str, Any]:
+    threshold = _effective_large_search_threshold(opts)
+    return _blocked(
+        opts,
+        capability,
+        [
+            f"Estimated candidate count {candidate_count} exceeds large_search_threshold={threshold}.",
+            "Use root/path/folder/tag criteria to narrow the candidate pool or pass --allow-large-search.",
+        ],
+    )
+
+
+def _estimated(
+    opts: SearchExecutionOptions,
+    capability: dict[str, Any],
+    *,
+    candidate_count: int,
+    method: str,
+) -> dict[str, Any]:
+    payload = _complete(opts, capability, [], scanned=0, method=method)
+    payload["candidate_count"] = candidate_count
+    payload["candidate_count_estimate"] = candidate_count
+    payload["criteria"] = _search_criteria(opts)
+    threshold_exceeded = _candidate_count_threshold_exceeded(candidate_count, opts)
+    payload["would_run"] = not (_preflight_enabled(opts) and threshold_exceeded) or opts.allow_large_search
+    payload["would_exceed_threshold"] = threshold_exceeded if _preflight_enabled(opts) else False
+    payload["results"] = []
+    payload["scanned"] = 0
+    payload["returned"] = 0
+    return payload
 
 
 def execute_search(db: ReadOnlySQLite, options: SearchExecutionOptions) -> dict[str, Any]:
@@ -140,6 +254,8 @@ def execute_search(db: ReadOnlySQLite, options: SearchExecutionOptions) -> dict[
         return _blocked(opts, capability, [f"Search execution is not implemented for {opts.search_id} in Track A"])
     if capability["status"] == "blocked":
         return _blocked(opts, capability, capability.get("missing_requirements") or ["Capability is blocked in this profile"])
+    if _has_tag_filters(opts) and not _has_table(db, "image_tags"):
+        return _blocked(opts, capability, ["Tag filters require image_tags, which is unavailable in this profile"])
 
     if opts.search_id in {"global_image_similarity_search", "setting_similarity_search"}:
         return _global_similarity(db, opts, capability)
@@ -185,7 +301,7 @@ def search_result_to_html(result: dict[str, Any]) -> str:
 
 
 def _global_similarity(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dict[str, Any]) -> dict[str, Any]:
-    if opts.candidate_limit is None:
+    if opts.candidate_limit is None and not opts.estimate_only:
         return _blocked(opts, capability, ["candidate_limit is required for exact embedding similarity scans"])
     source = _global_embedding_source(db)
     if source is None:
@@ -194,7 +310,7 @@ def _global_similarity(db: ReadOnlySQLite, opts: SearchExecutionOptions, capabil
 
 
 def _region_similarity(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dict[str, Any], *, mode: str) -> dict[str, Any]:
-    if opts.candidate_limit is None:
+    if opts.candidate_limit is None and not opts.estimate_only:
         return _blocked(opts, capability, ["candidate_limit is required for exact embedding similarity scans"])
     if not _has_table(db, "region_embeddings") or not _has_table(db, "image_regions"):
         return _blocked(opts, capability, ["missing object: region_embeddings", "missing object: image_regions"])
@@ -245,6 +361,26 @@ def _body_framing(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: 
     if opts.max_score is not None:
         where.append("COALESCE(pm.visible_body_coverage, pm.overall_confidence, 0) <= ?")
         params.append(float(opts.max_score))
+    candidate_count = db.fetch_one(
+        f"""
+        SELECT COUNT(*) AS candidate_count
+        FROM pose_derived_person_metrics pm
+        JOIN files f ON f.file_id = pm.file_id
+        WHERE {" AND ".join(where)}
+        """,
+        params,
+    )
+    count = int(candidate_count["candidate_count"]) if candidate_count else 0
+    if opts.estimate_only:
+        return _estimated(opts, capability, candidate_count=count, method="read_only_body_framing_estimate")
+    if _preflight_enabled(opts) and _candidate_count_threshold_exceeded(count, opts) and not opts.allow_large_search:
+        return {
+            **_large_search_block(opts, capability, count),
+            "candidate_count": count,
+            "candidate_count_estimate": count,
+            "would_run": False,
+            "would_exceed_threshold": True,
+        }
     params.extend([opts.limit, opts.offset])
     rows = db.fetch_all(
         f"""
@@ -287,6 +423,26 @@ def _full_body(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dic
     if opts.min_score is not None:
         where.append("COALESCE(pm.overall_confidence, pm.confidence_coverage, 0) >= ?")
         params.append(float(opts.min_score))
+    candidate_count = db.fetch_one(
+        f"""
+        SELECT COUNT(*) AS candidate_count
+        FROM pose_derived_person_metrics pm
+        JOIN files f ON f.file_id = pm.file_id
+        WHERE {" AND ".join(where)}
+        """,
+        params,
+    )
+    count = int(candidate_count["candidate_count"]) if candidate_count else 0
+    if opts.estimate_only:
+        return _estimated(opts, capability, candidate_count=count, method="read_only_full_body_candidates_estimate")
+    if _preflight_enabled(opts) and _candidate_count_threshold_exceeded(count, opts) and not opts.allow_large_search:
+        return {
+            **_large_search_block(opts, capability, count),
+            "candidate_count": count,
+            "candidate_count_estimate": count,
+            "would_run": False,
+            "would_exceed_threshold": True,
+        }
     params.extend([opts.limit, opts.offset])
     rows = db.fetch_all(
         f"""
@@ -343,7 +499,18 @@ def _body_crop(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dic
         where.append("COALESCE(pr.crop_height, 0) >= ?")
         params.append(opts.min_crop_height)
     _append_file_filters(where, params, opts, "f")
-    if not _has_body_crop_candidate(db, where, params):
+    candidate_count = _count_body_crop_candidates(db, where, params)
+    if opts.estimate_only:
+        return _estimated(opts, capability, candidate_count=candidate_count, method="read_only_body_crop_candidates_estimate")
+    if _preflight_enabled(opts) and _candidate_count_threshold_exceeded(candidate_count, opts) and not opts.allow_large_search:
+        return {
+            **_large_search_block(opts, capability, candidate_count),
+            "candidate_count": candidate_count,
+            "candidate_count_estimate": candidate_count,
+            "would_run": False,
+            "would_exceed_threshold": True,
+        }
+    if candidate_count == 0:
         return {
             **_blocked(
                 opts,
@@ -407,18 +574,17 @@ def _body_crop(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dic
     return _complete(opts, capability, results, scanned=scanned, method="read_only_body_crop_candidates")
 
 
-def _has_body_crop_candidate(db: ReadOnlySQLite, where: Sequence[str], params: Sequence[Any]) -> bool:
+def _count_body_crop_candidates(db: ReadOnlySQLite, where: Sequence[str], params: Sequence[Any]) -> int:
     row = db.fetch_one(
         f"""
-        SELECT 1 AS present
+        SELECT COUNT(*) AS candidate_count
         FROM pose_derived_regions pr
         JOIN files f ON f.file_id = pr.file_id
         WHERE {" AND ".join(where)}
-        LIMIT 1
         """,
         params,
     )
-    return row is not None
+    return int(row["candidate_count"]) if row else 0
 
 
 def _body_crop_pool_limit(opts: SearchExecutionOptions) -> int:
@@ -460,6 +626,26 @@ def _watermark_filter(db: ReadOnlySQLite, opts: SearchExecutionOptions, capabili
     if opts.max_score is not None:
         where.append("COALESCE(w.confidence, 0) <= ?")
         params.append(float(opts.max_score))
+    candidate_count = db.fetch_one(
+        f"""
+        SELECT COUNT(*) AS candidate_count
+        FROM watermark_annotations w
+        JOIN files f ON f.file_id = w.file_id
+        WHERE {" AND ".join(where)}
+        """,
+        params,
+    )
+    count = int(candidate_count["candidate_count"]) if candidate_count else 0
+    if opts.estimate_only:
+        return _estimated(opts, capability, candidate_count=count, method="read_only_watermark_filter_estimate")
+    if _preflight_enabled(opts) and _candidate_count_threshold_exceeded(count, opts) and not opts.allow_large_search:
+        return {
+            **_large_search_block(opts, capability, count),
+            "candidate_count": count,
+            "candidate_count_estimate": count,
+            "would_run": False,
+            "would_exceed_threshold": True,
+        }
     params.extend([opts.limit, opts.offset])
     rows = db.fetch_all(
         f"""
@@ -501,12 +687,24 @@ def _label_propagation_queue(db: ReadOnlySQLite, opts: SearchExecutionOptions, c
     source = _global_embedding_source(db)
     if source is None or not _has_table(db, "image_tags"):
         return _blocked(opts, capability, ["image_tags and a populated global image embedding table are required"])
-    if opts.candidate_limit is None:
-        return _blocked(opts, capability, ["candidate_limit is required for read-only label propagation candidate scans"])
     anchors = _tag_seed_files(db, opts.seed_tag, source, limit=5)
     if not anchors:
         return _blocked(opts, capability, [f"No seed files found for seed_tag={opts.seed_tag!r}"])
-    rows = _embedding_candidate_rows(db, opts, source, anchor_ids={int(row["file_id"]) for row in anchors})
+    anchor_ids = {int(row["file_id"]) for row in anchors}
+    candidate_count = _embedding_candidate_count(db, opts, source, anchor_ids=anchor_ids)
+    if opts.estimate_only:
+        return _estimated(opts, capability, candidate_count=candidate_count, method="read_only_label_propagation_candidates_estimate")
+    if _preflight_enabled(opts) and _candidate_count_threshold_exceeded(candidate_count, opts) and not opts.allow_large_search:
+        return {
+            **_large_search_block(opts, capability, candidate_count),
+            "candidate_count": candidate_count,
+            "candidate_count_estimate": candidate_count,
+            "would_run": False,
+            "would_exceed_threshold": True,
+        }
+    if opts.candidate_limit is None:
+        return _blocked(opts, capability, ["candidate_limit is required for read-only label propagation candidate scans"])
+    rows = _embedding_candidate_rows(db, opts, source, anchor_ids=anchor_ids)
     anchor_vectors = []
     for row in anchors:
         try:
@@ -558,7 +756,26 @@ def _embedding_similarity(db: ReadOnlySQLite, opts: SearchExecutionOptions, capa
         anchor_vec = normalize(decode_float32_vector(anchor["embedding"], int(anchor["embedding_dim"] or 0)))
     except ValueError as exc:
         return _blocked(opts, capability, [f"Anchor embedding is malformed: {exc}"])
-    rows = _embedding_candidate_rows(db, opts, source, anchor_ids={int(anchor["file_id"])})
+    anchor_ids = {int(anchor["file_id"])}
+    candidate_count = _embedding_candidate_count(db, opts, source, anchor_ids=anchor_ids)
+    if opts.estimate_only:
+        return _estimated(
+            opts,
+            capability,
+            candidate_count=candidate_count,
+            method=f"read_only_exact_cosine_{source['kind']}_estimate",
+        )
+    if _preflight_enabled(opts) and _candidate_count_threshold_exceeded(candidate_count, opts) and not opts.allow_large_search:
+        return {
+            **_large_search_block(opts, capability, candidate_count),
+            "candidate_count": candidate_count,
+            "candidate_count_estimate": candidate_count,
+            "would_run": False,
+            "would_exceed_threshold": True,
+        }
+    if opts.candidate_limit is None:
+        return _blocked(opts, capability, ["candidate_limit is required for exact embedding similarity scans"])
+    rows = _embedding_candidate_rows(db, opts, source, anchor_ids=anchor_ids)
     scored = []
     warnings: list[str] = []
     for row in rows:
@@ -648,6 +865,38 @@ def _embedding_candidate_rows(
     *,
     anchor_ids: set[int],
 ) -> list[dict[str, Any]]:
+    where, params = _embedding_candidate_query(db, opts, source, anchor_ids=anchor_ids)
+    params.append(opts.candidate_limit or opts.limit)
+    return db.fetch_all(_embedding_sql(source, where, limit_sql="LIMIT ?"), params)
+
+
+def _embedding_candidate_count(
+    db: ReadOnlySQLite,
+    opts: SearchExecutionOptions,
+    source: dict[str, str],
+    *,
+    anchor_ids: set[int],
+) -> int:
+    where, params = _embedding_candidate_query(db, opts, source, anchor_ids=anchor_ids)
+    row = db.fetch_one(
+        f"""
+        SELECT COUNT(*) AS candidate_count
+        FROM {source["embedding_table"]} {source["alias"]}
+        {source["join_sql"]}
+        WHERE {" AND ".join(where)}
+        """,
+        params,
+    )
+    return int(row["candidate_count"]) if row else 0
+
+
+def _embedding_candidate_query(
+    db: ReadOnlySQLite,
+    opts: SearchExecutionOptions,
+    source: dict[str, str],
+    *,
+    anchor_ids: set[int],
+) -> tuple[list[str], list[Any]]:
     alias = source["alias"]
     where = [f"{alias}.embedding IS NOT NULL"]
     if source.get("where_sql"):
@@ -660,8 +909,7 @@ def _embedding_candidate_rows(
     _append_file_filters(where, params, opts, "f")
     if opts.unassigned_only and _has_table(db, "file_identity_links"):
         where.append("NOT EXISTS (SELECT 1 FROM file_identity_links fil WHERE fil.file_id = f.file_id)")
-    params.append(opts.candidate_limit or opts.limit)
-    return db.fetch_all(_embedding_sql(source, where, limit_sql="LIMIT ?"), params)
+    return where, params
 
 
 def _embedding_sql(source: dict[str, str], where: Sequence[str], *, limit_sql: str) -> str:
@@ -690,6 +938,26 @@ def _image_region_bbox(db: ReadOnlySQLite, opts: SearchExecutionOptions, capabil
     where = ["ir.region_type IN ('person', 'full_person', 'body', 'body_crop', 'upper_body', 'torso')"]
     params: list[Any] = []
     _append_file_filters(where, params, opts, "f")
+    candidate_count = db.fetch_one(
+        f"""
+        SELECT COUNT(*) AS candidate_count
+        FROM image_regions ir
+        JOIN files f ON f.file_id = ir.file_id
+        WHERE {" AND ".join(where)}
+        """,
+        params,
+    )
+    count = int(candidate_count["candidate_count"]) if candidate_count else 0
+    if opts.estimate_only:
+        return _estimated(opts, capability, candidate_count=count, method="read_only_person_bbox_estimate")
+    if _preflight_enabled(opts) and _candidate_count_threshold_exceeded(count, opts) and not opts.allow_large_search:
+        return {
+            **_large_search_block(opts, capability, count),
+            "candidate_count": count,
+            "candidate_count_estimate": count,
+            "would_run": False,
+            "would_exceed_threshold": True,
+        }
     params.extend([opts.limit, opts.offset])
     rows = db.fetch_all(
         f"""
@@ -719,6 +987,26 @@ def _pose_region_bbox(db: ReadOnlySQLite, opts: SearchExecutionOptions, capabili
     where = ["1=1"]
     params: list[Any] = []
     _append_file_filters(where, params, opts, "f")
+    candidate_count = db.fetch_one(
+        f"""
+        SELECT COUNT(*) AS candidate_count
+        FROM pose_derived_regions pr
+        JOIN files f ON f.file_id = pr.file_id
+        WHERE {" AND ".join(where)}
+        """,
+        params,
+    )
+    count = int(candidate_count["candidate_count"]) if candidate_count else 0
+    if opts.estimate_only:
+        return _estimated(opts, capability, candidate_count=count, method="read_only_pose_region_bbox_estimate")
+    if _preflight_enabled(opts) and _candidate_count_threshold_exceeded(count, opts) and not opts.allow_large_search:
+        return {
+            **_large_search_block(opts, capability, count),
+            "candidate_count": count,
+            "candidate_count_estimate": count,
+            "would_run": False,
+            "would_exceed_threshold": True,
+        }
     params.extend([opts.limit, opts.offset])
     rows = db.fetch_all(
         f"""
@@ -777,6 +1065,46 @@ def _append_file_filters(where: list[str], params: list[Any], opts: SearchExecut
         where.append(f"COALESCE({file_alias}.missing, 0) = 0")
     elif not opts.include_missing_files:
         where.append(f"COALESCE({file_alias}.missing, 0) = 0")
+    _append_tag_filters(where, params, opts, file_alias)
+
+
+def _append_tag_filters(where: list[str], params: list[Any], opts: SearchExecutionOptions, file_alias: str) -> None:
+    terms = _tag_filter_terms(opts)
+    include_all = terms["include_all"]
+    include_any = terms["include_any"]
+    exclude = terms["exclude"]
+    for tag in include_all:
+        where.append(
+            f"""EXISTS (
+                SELECT 1
+                FROM image_tags it
+                WHERE it.file_id = {file_alias}.file_id
+                  AND LOWER(COALESCE(it.tag_norm, it.tag)) = ?
+            )"""
+        )
+        params.append(tag)
+    if include_any:
+        placeholders = ",".join("?" for _ in include_any)
+        where.append(
+            f"""EXISTS (
+                SELECT 1
+                FROM image_tags it
+                WHERE it.file_id = {file_alias}.file_id
+                  AND LOWER(COALESCE(it.tag_norm, it.tag)) IN ({placeholders})
+            )"""
+        )
+        params.extend(include_any)
+    if exclude:
+        placeholders = ",".join("?" for _ in exclude)
+        where.append(
+            f"""NOT EXISTS (
+                SELECT 1
+                FROM image_tags it
+                WHERE it.file_id = {file_alias}.file_id
+                  AND LOWER(COALESCE(it.tag_norm, it.tag)) IN ({placeholders})
+            )"""
+        )
+        params.extend(exclude)
 
 
 def _diversify(
@@ -875,6 +1203,7 @@ def _complete(
         "scanned": scanned,
         "returned": len(results),
         "parameters": _public_options(opts),
+        "criteria": _search_criteria(opts),
         "results": results,
         "blocked_reasons": [],
     }
@@ -895,6 +1224,7 @@ def _blocked(opts: SearchExecutionOptions, capability: dict[str, Any] | None, re
         "scanned": 0,
         "returned": 0,
         "parameters": _public_options(opts),
+        "criteria": _search_criteria(opts),
         "results": [],
         "blocked_reasons": list(reasons),
         "capability": capability,

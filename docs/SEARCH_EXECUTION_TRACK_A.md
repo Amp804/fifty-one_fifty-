@@ -109,6 +109,20 @@ Folder/global identity annotation belongs on a future folder/feed/identity page 
 
 Annotation controls capture local operator proposals for later review/import. They do not write database truth, labels, sidecars, captions, EXIF/XMP, source images, or tag audit tables. Folder/global tags and aliases remain seed metadata until a future reviewed importer applies them through approved write contracts. Race/ethnicity fields are user-provided metadata proposals, not pixel-based inference.
 
+Track A search execution also accepts read-only candidate prefilters and preflight controls that use only existing SQLite evidence:
+
+```text
+include_tags
+include_all_tags
+include_any_tags
+exclude_tags
+estimate_only
+large_search_threshold
+allow_large_search
+```
+
+These filters narrow candidate pools using existing metadata, root, folder, path, and tag evidence only. They do not run FTS, ANN/cache, or pixel-based race/ethnicity inference, and they do not write labels or other database truth. `estimate_only` returns candidate-count sizing data before expensive scans. Preflight protection is engaged when root, path, folder, or tag criteria are supplied, when `estimate_only` is set, or when `large_search_threshold` is explicitly supplied; the effective default threshold remains 50000, but legacy searches with no new criteria and no explicit threshold continue to run without threshold gating. If the post-filter candidate count exceeds the active threshold, the CLI/API blocks the run unless `allow_large_search` is explicitly set. `candidate_limit` remains a separate hard cap for expensive scans and may still truncate scanning after filtering.
+
 ## Implemented Modes
 
 `global_image_similarity_search` uses exact cosine over existing global image embeddings. It prefers `file_visual_embeddings` when populated, otherwise `image_embeddings`.
@@ -127,7 +141,7 @@ Annotation controls capture local operator proposals for later review/import. Th
 
 `body_crop_candidate_search` reads stored usable body/person crop regions from `pose_derived_regions`. It is region-level by default, so one file may return multiple body crop rows. Use `distinct_files=true` to return only the best ranked body crop per file. It only returns explicit body/person region types observed in production: `full_person`, `upper_body`, `torso`, `chest`, `waist`, `pelvis_hips`, `pelvis_buttocks_candidate`, `legs`, `both_thighs`, `left_thigh`, and `right_thigh`. It intentionally excludes generic face/head crops such as `face` and `head`; if a profile only has face/head regions or the requested filters have no matching rows, the mode returns `partially_available` instead of presenting unrelated crops.
 
-`body_crop_candidate_search` supports additional read-only filters: `region_type` or repeated/comma-separated `region_types`, `exclude_truncated`, `usable_for_embedding_only`, `min_crop_width`, `min_crop_height`, `distinct_files`, and `diversify_by_folder`. Invalid region types return a blocked response with the allowed values. Ranking prefers rows marked `usable_for_embedding`, then non-truncated rows, then larger crop area, then more complete/body-useful region types. Summary CLI output includes body crop metadata such as `region_id`, `region_type`, crop dimensions, truncation, and embedding usability.
+`body_crop_candidate_search` supports additional read-only filters: `region_type` or repeated/comma-separated `region_types`, `exclude_truncated`, `usable_for_embedding_only`, `min_crop_width`, `min_crop_height`, `distinct_files`, and `diversify_by_folder`. Invalid region types return a blocked response with the allowed values. Ranking prefers rows marked `usable_for_embedding`, then non-truncated rows, then larger crop area, then more complete/body-useful region types. Summary CLI output includes body crop metadata such as `region_id`, `region_type`, crop dimensions, truncation, embedding usability, and candidate preflight counts when `estimate_only` is used.
 
 `watermark_filter` reads stored watermark annotations and thresholds.
 
