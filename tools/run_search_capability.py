@@ -33,6 +33,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--root-id", action="append", default=[])
     parser.add_argument("--path-filter")
     parser.add_argument("--folder-filter")
+    parser.add_argument("--include-tags", action="append", default=[], help="Comma-separated tag tokens that must all be present. May be repeated.")
+    parser.add_argument("--include-all-tags", action="append", default=[], help="Comma-separated tag tokens that must all be present. May be repeated.")
+    parser.add_argument("--include-any-tags", action="append", default=[], help="Comma-separated tag tokens where any match is allowed. May be repeated.")
+    parser.add_argument("--exclude-tags", action="append", default=[], help="Comma-separated tag tokens that must not be present. May be repeated.")
     parser.add_argument("--limit", type=int, default=10)
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--candidate-limit", type=int)
@@ -53,6 +57,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--usable-for-embedding-only", action="store_true")
     parser.add_argument("--min-crop-width", type=int)
     parser.add_argument("--min-crop-height", type=int)
+    parser.add_argument("--estimate-only", action="store_true", help="Return candidate count estimates without running expensive scans.")
+    parser.add_argument("--large-search-threshold", type=int, default=50_000, help="Block searches whose estimated candidate count exceeds this threshold unless explicitly allowed.")
+    parser.add_argument("--allow-large-search", action="store_true", help="Permit searches whose estimated candidate count exceeds the threshold.")
     parser.add_argument("--output", help="Write a read-only search export manifest/report to this explicit path.")
     parser.add_argument("--output-format", choices=("json", "csv", "html"), help="Export format. Defaults from --output extension, then json.")
     parser.add_argument("--open-report", action="store_true", help="Open the generated HTML report after writing. Defaults to false.")
@@ -101,6 +108,10 @@ def main(argv: list[str] | None = None) -> int:
         root_ids=tuple(args.root_id or ()),
         path_filter=args.path_filter,
         folder_filter=args.folder_filter,
+        include_tags=tuple(args.include_tags or ()),
+        include_all_tags=tuple(args.include_all_tags or ()),
+        include_any_tags=tuple(args.include_any_tags or ()),
+        exclude_tags=tuple(args.exclude_tags or ()),
         limit=args.limit,
         offset=args.offset,
         candidate_limit=args.candidate_limit,
@@ -120,6 +131,9 @@ def main(argv: list[str] | None = None) -> int:
         usable_for_embedding_only=args.usable_for_embedding_only,
         min_crop_width=args.min_crop_width,
         min_crop_height=args.min_crop_height,
+        estimate_only=args.estimate_only,
+        large_search_threshold=args.large_search_threshold,
+        allow_large_search=args.allow_large_search,
     )
     result = execute_search(ReadOnlySQLite(db_path, query_timeout_ms=120_000), options)
     if args.output:
@@ -154,6 +168,11 @@ def _summary(result: dict) -> dict:
         "database_written": result.get("database_written"),
         "scanned": result.get("scanned"),
         "returned": result.get("returned"),
+        "candidate_count": result.get("candidate_count"),
+        "candidate_count_estimate": result.get("candidate_count_estimate"),
+        "would_run": result.get("would_run"),
+        "would_exceed_threshold": result.get("would_exceed_threshold"),
+        "criteria": result.get("criteria"),
         "blocked_reasons": result.get("blocked_reasons", []),
         "top_results": [
             _summary_item(result, item)
