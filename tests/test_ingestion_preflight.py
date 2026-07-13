@@ -202,6 +202,10 @@ class IngestionPreflightTests(unittest.TestCase):
         self.assertEqual(result["retained_count"], 3)
         self.assertEqual(len(result["sample_rows"]), 3)
         self.assertEqual(seen["count"], 11)
+        self.assertEqual(result["database_path_lookup_queries"], 0)
+        self.assertEqual(result["database_name_size_lookup_queries"], 0)
+        self.assertEqual(result["database_hash_lookup_queries"], 0)
+        self.assertEqual(result["missing_file_queries"], 0)
         self.assertTrue(any("large_scan_threshold" in reason for reason in result["blocked_reasons"]))
 
     def test_threshold_zero_is_honored(self) -> None:
@@ -221,6 +225,10 @@ class IngestionPreflightTests(unittest.TestCase):
         self.assertIsNone(result["missing_count"])
         self.assertTrue(result["discovered_count_is_lower_bound"])
         self.assertEqual(result["discovered_count"], 1)
+        self.assertEqual(result["database_path_lookup_queries"], 0)
+        self.assertEqual(result["database_name_size_lookup_queries"], 0)
+        self.assertEqual(result["database_hash_lookup_queries"], 0)
+        self.assertEqual(result["missing_file_queries"], 0)
 
     def test_streaming_iterator_stops_at_threshold_plus_one_before_hashing(self) -> None:
         service = self._service()
@@ -265,17 +273,184 @@ class IngestionPreflightTests(unittest.TestCase):
         self.assertFalse(result["missing_assessment_complete"])
         self.assertIsNone(result["missing_count"])
         self.assertTrue(result["discovered_count_is_lower_bound"])
+        self.assertEqual(result["database_path_lookup_queries"], 0)
+        self.assertEqual(result["database_name_size_lookup_queries"], 0)
+        self.assertEqual(result["database_hash_lookup_queries"], 0)
+        self.assertEqual(result["missing_file_queries"], 0)
+
+    def test_batched_classification_matches_per_file_lookup_behavior(self) -> None:
+        service = self._service()
+        unicode_name = "unicode_" + chr(241) + ".jpg"
+        rows = [
+            self._discovered_entry("keep.jpg"),
+            self._discovered_entry("changed.jpg"),
+            self._discovered_entry("duplicate.jpg"),
+            self._discovered_entry("new_only.jpg"),
+            self._discovered_entry("conflict.jpg"),
+            self._discovered_entry("unsupported.txt"),
+            self._discovered_entry(unicode_name),
+            self._discovered_entry("nested/nested_keep.jpg"),
+        ]
+        slow_service = self._service()
+
+        def iterator(*args, **kwargs):
+            for row in rows:
+                yield dict(row)
+
+        def slow_path_lookup(root_name, incoming_rows):
+            matches: dict[int, list[dict]] = {}
+            count = 0
+            for row in incoming_rows:
+                count += 1
+                matches[int(row["scan_index"])] = slow_service._lookup_existing_rows(root_name, row["relative_path"])
+            return matches, count
+
+        def slow_name_size_lookup(root_name, incoming_rows):
+            matches: dict[int, list[dict]] = {}
+            count = 0
+            for row in incoming_rows:
+                count += 1
+                matches[int(row["scan_index"])] = slow_service._lookup_existing_name_size_matches(
+                    root_name,
+                    row["filename"],
+                    row["size_bytes"],
+                )
+            return matches, count
+
+        def slow_hash_lookup(root_name, hash_algorithm, content_hashes):
+            return slow_service._lookup_hash_matches(root_name, hash_algorithm, content_hashes), 1 if content_hashes else 0
+
+        with mock.patch.object(service, "_iter_discovered_files", side_effect=iterator), mock.patch.object(
+            slow_service, "_iter_discovered_files", side_effect=iterator
+        ), mock.patch.object(
+            slow_service, "_lookup_existing_rows_batch", side_effect=slow_path_lookup
+        ), mock.patch.object(slow_service, "_lookup_existing_name_size_matches_batch", side_effect=slow_name_size_lookup), mock.patch.object(
+            slow_service, "_lookup_hash_matches_batch", side_effect=slow_hash_lookup
+        ):
+            batch_result = service.preflight(
+                IngestionPreflightRequest(profile="fixture", root_id="ingest_root", compute_hashes=True, sample_limit=50)
+            )
+            slow_result = slow_service.preflight(
+                IngestionPreflightRequest(profile="fixture", root_id="ingest_root", compute_hashes=True, sample_limit=50)
+            )
+
+        self.assertEqual(batch_result["classification_counts"], slow_result["classification_counts"])
+        self.assertEqual(batch_result["proposed_new_count"], slow_result["proposed_new_count"])
+        self.assertEqual(batch_result["unchanged_count"], slow_result["unchanged_count"])
+        self.assertEqual(batch_result["changed_count"], slow_result["changed_count"])
+        self.assertEqual(batch_result["exact_duplicate_count"], slow_result["exact_duplicate_count"])
+        self.assertEqual(batch_result["missing_count"], slow_result["missing_count"])
+        self.assertEqual(
+            [
+                (row["relative_path"], row["classification"], row.get("existing_file_id"), row.get("matched_exact_file_ids", []))
+                for row in batch_result["sample_rows"]
+            ],
+            [
+                (row["relative_path"], row["classification"], row.get("existing_file_id"), row.get("matched_exact_file_ids", []))
+                for row in slow_result["sample_rows"]
+            ],
+        )
+
+    def test_query_counts_scale_by_chunk_count(self) -> None:
+        for size, expected_path_queries in [(32, 1), (1000, 4), (10000, 34)]:
+            with self.subTest(size=size):
+                service = self._service()
+
+                def iterator(*args, **kwargs):
+                    for index in range(size):
+                        yield self._discovered_entry(f"batch_{index}.jpg", mtime_ns=70_000 + index)
+
+                with mock.patch.object(service, "_iter_discovered_files", side_effect=iterator):
+                    batched = service.preflight(
+                        IngestionPreflightRequest(
+                            profile="fixture",
+                            root_id="ingest_root",
+                            compute_hashes=False,
+                            allow_large_scan=True,
+                            max_files=10_000,
+                            large_scan_threshold=size + 1000,
+                            sample_limit=1,
+                        )
+                    )
+                self.assertEqual(batched["database_path_lookup_queries"], expected_path_queries)
+                self.assertEqual(batched["database_name_size_lookup_queries"], expected_path_queries)
+                self.assertEqual(batched["database_hash_lookup_queries"], 0)
+                self.assertEqual(batched["hash_algorithm_lookup_queries"], 1)
+                self.assertEqual(batched["missing_file_queries"], 1)
+                self.assertEqual(batched["total_preflight_queries"], expected_path_queries * 2 + 2)
+                self.assertEqual(batched["discovered_count"], size)
+                self.assertTrue(batched["missing_assessment_complete"])
+                for key in [
+                    "filesystem_discovery",
+                    "database_path_lookup",
+                    "database_name_size_lookup",
+                    "file_hashing",
+                    "database_hash_lookup",
+                    "missing_file_assessment",
+                ]:
+                    self.assertIn(key, batched["timing_ms"])
+                self.assertEqual(batched["query_phase_breakdown"]["path_lookup"], expected_path_queries)
+                self.assertEqual(batched["query_phase_breakdown"]["name_size_lookup"], expected_path_queries)
+                self.assertEqual(batched["query_phase_breakdown"]["hash_algorithm_lookup"], 1)
+                self.assertEqual(batched["query_phase_breakdown"]["hash_lookup"], 0)
+                self.assertEqual(batched["query_phase_breakdown"]["missing_file"], 1)
+
+    def test_mixed_separator_scope_normalizes_scope_and_keeps_matches(self) -> None:
+        expected_scope = str(Path("nested"))
+        expected_relative_path = str(Path("nested") / "nested_keep.jpg")
+        result = self._service().preflight(
+            IngestionPreflightRequest(
+                profile="fixture",
+                root_id="ingest_root",
+                relative_path="nested",
+                compute_hashes=False,
+                sample_limit=5,
+            )
+        )
+        self.assertEqual(result["normalized_relative_scope"], expected_scope)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["proposed_new_count"], 1)
+        self.assertTrue(any(row["relative_path"] == expected_relative_path for row in result["sample_rows"]))
+
+    def test_timing_and_query_fields_exist_for_complete_scan(self) -> None:
+        result = self._service().preflight(
+            IngestionPreflightRequest(profile="fixture", root_id="ingest_root", compute_hashes=False, sample_limit=5)
+        )
+        for key in [
+            "filesystem_discovery",
+            "database_path_lookup",
+            "database_name_size_lookup",
+            "file_hashing",
+            "database_hash_lookup",
+            "missing_file_assessment",
+            "scan",
+            "hash",
+        ]:
+            self.assertIn(key, result["timing_ms"])
+        for key in [
+            "database_path_lookup_queries",
+            "database_name_size_lookup_queries",
+            "database_hash_lookup_queries",
+            "hash_algorithm_lookup_queries",
+            "missing_file_queries",
+            "total_preflight_queries",
+            "asset_hashes_available",
+            "query_phase_breakdown",
+        ]:
+            self.assertIn(key, result)
+        self.assertTrue(result["asset_hashes_available"])
+        self.assertEqual(result["query_phase_breakdown"]["path_lookup"], result["database_path_lookup_queries"])
 
     def test_hash_match_queries_are_bounded_in_batches(self) -> None:
         service = self._service()
-        content_hashes = [f"{index:064x}" for index in range(250)]
+        content_hashes = [f"{index:064x}" for index in range(900)]
         with mock.patch.object(service.db, "fetch_all", wraps=service.db.fetch_all) as fetch_all:
-            service._lookup_hash_matches("ingest_root", "sha256", content_hashes)
+            service._lookup_hash_matches_batch("ingest_root", "sha256", content_hashes)
         batch_queries = [call for call in fetch_all.call_args_list if "content_hash in (" in str(call.args[0]).lower()]
         self.assertEqual(len(batch_queries), 3)
         for call in batch_queries:
             sql = str(call.args[0]).lower()
-            self.assertLessEqual(sql.count("?"), 102)
+            self.assertLessEqual(sql.count("?"), 402)
 
     def test_directory_reparse_point_is_skipped_conservatively_where_testable(self) -> None:
         if os.name != "nt" or not hasattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT"):
@@ -1017,6 +1192,24 @@ class IngestionPreflightTests(unittest.TestCase):
             if row.get("filename") == filename:
                 return row
         raise AssertionError(f"Sample row not found for {filename}")
+
+    def _discovered_entry(self, relative_name: str, *, size_bytes: int = 10, mtime_ns: int = 80_000) -> dict:
+        path = self.root / relative_name
+        return {
+            "path": str(path),
+            "relative_path": None,
+            "filename": Path(relative_name).name,
+            "extension": path.suffix.lower(),
+            "size_bytes": size_bytes,
+            "mtime_ns": mtime_ns,
+            "supported": path.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"},
+            "readable": True,
+            "classification": None,
+            "reason": "",
+            "hash_needed": False,
+            "hash_algorithm": None,
+            "content_hash": None,
+        }
 
 
 if __name__ == "__main__":

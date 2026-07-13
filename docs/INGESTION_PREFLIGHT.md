@@ -69,6 +69,29 @@ The service separates:
 
 This means the default `large_scan_threshold=50000` remains meaningful even when `max_files` is lower. Large scopes can be detected without retaining every row in memory, and small scopes can still complete normally. Canonical SQLite root names are used for file and hash lookups after the configured root is resolved.
 
+The current implementation also reports separate phase timings and query counts so performance can be measured without relying on wall-clock totals alone:
+
+- `timing_ms.filesystem_discovery`
+- `timing_ms.database_path_lookup`
+- `timing_ms.database_name_size_lookup`
+- `timing_ms.file_hashing`
+- `timing_ms.database_hash_lookup`
+- `timing_ms.missing_file_assessment`
+- `database_path_lookup_queries`
+- `database_name_size_lookup_queries`
+- `database_hash_lookup_queries`
+- `hash_algorithm_lookup_queries`
+- `missing_file_queries`
+- `total_preflight_queries`
+
+Lookup work is currently executed in bounded batches:
+
+- path lookups: 300 discovered rows per query
+- filename/size fallback lookups: 300 discovered rows per query
+- hash lookups: 400 content hashes per query
+
+The batch queries are still read-only and do not imply database writes. In the current production schema, the exact-path `files.path` index and `asset_hashes(hash_algorithm, content_hash, status)` are the strongest existing lookup aids; relative-path lookups still depend on the available `files(root_name)` coverage and may benefit from a future composite `files(root_name, relative_path)` index migration.
+
 Missing-file assessment is only reported when the filesystem scope was fully discovered and the retained rows cover every discovered path needed for comparison. In incomplete scans, `missing_assessment_complete=false`, `missing_count` is null, `missing_rows` is empty, and `discovered_count_is_lower_bound=true` when traversal stopped early.
 
 When `allow_large_scan` is set but the scan still hits the retained-row cap before the tree is fully discovered, threshold status may be reported as unknown instead of falsely claiming the tree did not exceed the threshold.

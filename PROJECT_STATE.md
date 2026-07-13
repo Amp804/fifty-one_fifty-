@@ -18,6 +18,7 @@ Implemented:
 - explicit opt-in static browser-side row-level annotation proposal controls for HTML search reports, with local JSON/CSV downloads that are not database truth;
 - read-only metadata and lifecycle inventory tooling for production SQLite, IG folder index exports, measured relocation/hash summaries, and draft manifest/table options;
 - read-only ingestion preflight for approved roots and root-relative scopes, with filesystem classification proposals and no SQLite or source-file writes;
+- batched read-only ingestion preflight lookups with separate filesystem, path, filename/size, hash, and missing-file phase timings plus query counters;
 - deterministic exact-cosine face search over existing Buffalo-L embeddings;
 - read-only compatible-face search using configurable exact-cosine similarity bands;
 - batched exact face-search filter evidence retrieval without per-candidate duplicate-family lookups;
@@ -68,7 +69,7 @@ $env:PYTHONPATH = "G:\Programs\library_manager\src"
 python -m unittest discover -s tests
 ```
 
-Latest local result: 148 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-12 read-only ingestion preflight update, and a small read-only production preflight succeeded against `ig/120901_`.
+Latest local result: 152 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-13 ingestion preflight batching update. Small read-only production preflights succeeded against `ig/120901_` and `ig/1jaelaa`.
 
 ## Local Service
 
