@@ -23,6 +23,9 @@ DEFAULT_LARGE_SCAN_THRESHOLD = 50_000
 DEFAULT_SAMPLE_LIMIT = 25
 MAX_SAMPLE_LIMIT = 100
 MAX_DISCOVERY_COUNT = 100_000
+PATH_LOOKUP_BATCH_SIZE = 300
+NAME_SIZE_LOOKUP_BATCH_SIZE = 300
+HASH_LOOKUP_BATCH_SIZE = 400
 HASH_CHUNK_SIZE = 1024 * 1024
 SUPPORTED_STATUSES = frozenset({"ok", "ready", "verified"})
 
@@ -85,6 +88,7 @@ class IngestionPreflightService:
 
     def preflight(self, request: IngestionPreflightRequest) -> dict[str, Any]:
         started = perf_counter()
+        query_log_started = len(self.db.query_log)
         normalized = request.normalized()
         warnings: list[str] = []
         blocked_reasons: list[str] = []
@@ -97,6 +101,7 @@ class IngestionPreflightService:
                 blocked_reasons,
                 started,
                 reason=f"Root {normalized.root_id!r} is not configured.",
+                query_log_started=query_log_started,
             )
 
         root_path = Path(root.path)
@@ -108,13 +113,22 @@ class IngestionPreflightService:
                 started,
                 root=root,
                 reason=f"Configured root path does not exist: {root_path}",
+                query_log_started=query_log_started,
             )
 
         try:
             root_real = root_path.resolve(strict=True)
             scoped_root = self._resolve_scoped_root(root_real, normalized.relative_path)
         except ValueError as exc:
-            return self._blocked(normalized, warnings, blocked_reasons, started, root=root, reason=str(exc))
+            return self._blocked(
+                normalized,
+                warnings,
+                blocked_reasons,
+                started,
+                root=root,
+                reason=str(exc),
+                query_log_started=query_log_started,
+            )
         except OSError as exc:
             return self._blocked(
                 normalized,
@@ -123,6 +137,7 @@ class IngestionPreflightService:
                 started,
                 root=root,
                 reason=f"Unable to resolve scoped root: {exc}",
+                query_log_started=query_log_started,
             )
 
         if not scoped_root.exists():
@@ -133,16 +148,12 @@ class IngestionPreflightService:
                 started,
                 root=root,
                 reason=f"Requested scope does not exist: {scoped_root}",
+                query_log_started=query_log_started,
             )
 
         resolved_root_name = self._resolve_database_root_name(root)
-        hash_index_available = self.db.table_exists("asset_hashes")
-        preferred_hash_algorithm = self._preferred_hash_algorithm(resolved_root_name) if hash_index_available else "sha256"
-        if normalized.compute_hashes and not hash_index_available:
-            warnings.append("asset_hashes table is unavailable; exact duplicate and replacement comparisons are limited.")
         threshold = normalized.large_scan_threshold
         retained_rows: list[dict[str, Any]] = []
-        hash_candidates: list[dict[str, Any]] = []
         discovered_count = 0
         scan_started = perf_counter()
         processing_capped = False
@@ -172,7 +183,7 @@ class IngestionPreflightService:
                     status="blocked",
                     discovered_count=discovered_count,
                     retained_count=len(retained_rows),
-                    hash_eligible_count=len(hash_candidates),
+                    hash_eligible_count=0,
                     supported_count=sum(1 for row in retained_rows if row["supported"]),
                     classification_counts=classification_counts,
                     missing_rows=[],
@@ -184,14 +195,26 @@ class IngestionPreflightService:
                     would_run=False,
                     threshold_assessment_complete=True,
                     discovered_count_is_lower_bound=True,
-                    hash_index_available=hash_index_available,
-                    preferred_hash_algorithm=preferred_hash_algorithm,
+                    hash_index_available=False,
+                    preferred_hash_algorithm="sha256",
                     started=started,
+                    filesystem_discovery_ms=scan_ms,
+                    database_path_lookup_ms=0.0,
+                    database_name_size_lookup_ms=0.0,
+                    file_hashing_ms=0.0,
+                    database_hash_lookup_ms=0.0,
+                    missing_file_assessment_ms=0.0,
                     scan_ms=scan_ms,
                     hash_ms=0.0,
                     scan_capped=processing_capped or discovery_capped,
                     requested_root_id=normalized.root_id,
                     resolved_root_name=resolved_root_name,
+                    path_lookup_queries=0,
+                    name_size_lookup_queries=0,
+                    hash_algorithm_lookup_queries=0,
+                    hash_lookup_queries=0,
+                    missing_file_queries=0,
+                    total_preflight_queries=len(self.db.query_log) - query_log_started,
                 )
             if discovered_count > normalized.max_files:
                 processing_capped = True
@@ -200,21 +223,12 @@ class IngestionPreflightService:
                 discovered,
                 normalized,
                 root_real,
-                resolved_root_name,
             )
+            info["scan_index"] = len(retained_rows)
             retained_rows.append(info)
-            if info.get("hash_needed") and info.get("supported") and info.get("readable"):
-                hash_candidates.append(info)
         scan_ms = round((perf_counter() - scan_started) * 1000.0, 3)
 
         retained_count = len(retained_rows)
-        hash_started = perf_counter()
-        if normalized.compute_hashes:
-            self._apply_hashes(retained_rows, preferred_hash_algorithm, resolved_root_name)
-        hash_ms = round((perf_counter() - hash_started) * 1000.0, 3)
-
-        classification_counts = self._classification_counts(retained_rows)
-        supported_count = sum(1 for row in retained_rows if row["supported"])
         discovery_complete = not discovery_capped
         threshold_assessment_complete = bool(discovery_complete or discovered_count > threshold)
         would_exceed_threshold: bool | None
@@ -222,17 +236,94 @@ class IngestionPreflightService:
             would_exceed_threshold = discovered_count > threshold
         else:
             would_exceed_threshold = None
-        missing_assessment_complete = discovery_complete and not processing_capped
+        files_table_available = self.db.table_exists("files")
+        hash_index_available = self.db.table_exists("asset_hashes")
+        hash_metadata_ms = 0.0
+        hash_metadata_queries = 0
+        preferred_hash_algorithm = "sha256"
+        if hash_index_available:
+            hash_metadata_started = perf_counter()
+            preferred_hash_algorithm = self._preferred_hash_algorithm(resolved_root_name)
+            hash_metadata_ms = round((perf_counter() - hash_metadata_started) * 1000.0, 3)
+            hash_metadata_queries = 1
+        if normalized.compute_hashes and not hash_index_available:
+            warnings.append("asset_hashes table is unavailable; exact duplicate and replacement comparisons are limited.")
+
+        path_lookup_candidates = [row for row in retained_rows if row.get("classification") is None]
+        path_lookup_started = perf_counter()
+        path_matches: dict[int, list[dict[str, Any]]] = {}
+        path_lookup_queries = 0
+        if path_lookup_candidates and files_table_available:
+            path_matches, path_lookup_queries = self._lookup_existing_rows_batch(resolved_root_name, path_lookup_candidates)
+        path_lookup_ms = round((perf_counter() - path_lookup_started) * 1000.0, 3)
+        unresolved_rows: list[dict[str, Any]] = []
+        for row in path_lookup_candidates:
+            matches = path_matches.get(int(row["scan_index"]), [])
+            if len(matches) > 1:
+                row["classification"] = "path_conflict"
+                row["reason"] = "More than one existing file row shares this root-relative path."
+                continue
+            if matches:
+                self._apply_existing_row_match(row, matches[0])
+                continue
+            unresolved_rows.append(row)
+
+        name_size_lookup_started = perf_counter()
+        name_size_matches: dict[int, list[dict[str, Any]]] = {}
+        name_size_lookup_queries = 0
+        if unresolved_rows and files_table_available:
+            name_size_matches, name_size_lookup_queries = self._lookup_existing_name_size_matches_batch(
+                resolved_root_name,
+                unresolved_rows,
+            )
+        name_size_lookup_ms = round((perf_counter() - name_size_lookup_started) * 1000.0, 3)
+        for row in unresolved_rows:
+            matches = name_size_matches.get(int(row["scan_index"]), [])
+            if matches:
+                row["classification"] = "requires_hash_for_classification"
+                row["reason"] = "A same-root file with the same filename and size exists, so exact duplicate classification needs a hash."
+                row["hash_needed"] = True
+                row["candidate_existing_file_ids"] = [match.get("file_id") for match in matches if match.get("file_id") is not None][:10]
+            else:
+                row["classification"] = "new"
+                row["reason"] = "No matching existing file row was found for this root-relative path."
+                row["hash_needed"] = True
+
+        hash_candidates = [row for row in retained_rows if row.get("hash_needed") and row.get("supported") and row.get("readable")]
+        file_hashing_started = perf_counter()
+        hash_lookup_ms = 0.0
+        hash_lookup_queries = 0
+        if normalized.compute_hashes and hash_candidates:
+            self._hash_candidate_rows(hash_candidates, preferred_hash_algorithm)
+            hash_lookup_started = perf_counter()
+            hash_matches, hash_lookup_queries = self._lookup_hash_matches_batch(
+                resolved_root_name,
+                preferred_hash_algorithm,
+                [row["content_hash"] for row in hash_candidates if row.get("content_hash")],
+            )
+            hash_lookup_ms = round((perf_counter() - hash_lookup_started) * 1000.0, 3)
+            for row in hash_candidates:
+                self._finalize_hash_row(row, hash_matches.get(str(row.get("content_hash") or "").lower(), []))
+        file_hashing_ms = round((perf_counter() - file_hashing_started) * 1000.0, 3) if normalized.compute_hashes else 0.0
+
+        classification_counts = self._classification_counts(retained_rows)
+        supported_count = sum(1 for row in retained_rows if row["supported"])
+        missing_assessment_complete = discovery_complete and not processing_capped and files_table_available
         missing_rows: list[dict[str, Any]] = []
         missing_count: int | None = None
-        if missing_assessment_complete:
+        missing_file_queries = 0
+        missing_assessment_ms = 0.0
+        if missing_assessment_complete and files_table_available:
+            missing_assessment_started = perf_counter()
             missing_rows = self._missing_rows(
                 resolved_root_name,
                 normalized.relative_path,
                 normalized.recursive,
                 retained_rows,
             )
+            missing_assessment_ms = round((perf_counter() - missing_assessment_started) * 1000.0, 3)
             missing_count = len(missing_rows)
+            missing_file_queries = 1
         status = "ok"
         if processing_capped or discovery_capped or (normalized.compute_hashes and not hash_index_available):
             status = "partially_available"
@@ -286,11 +377,23 @@ class IngestionPreflightService:
             hash_index_available=hash_index_available,
             preferred_hash_algorithm=preferred_hash_algorithm,
             started=started,
-            scan_ms=scan_ms,
-            hash_ms=hash_ms,
+            filesystem_discovery_ms=scan_ms,
+            database_path_lookup_ms=path_lookup_ms,
+            database_name_size_lookup_ms=name_size_lookup_ms,
+            file_hashing_ms=file_hashing_ms,
+            database_hash_lookup_ms=hash_metadata_ms + hash_lookup_ms,
+            missing_file_assessment_ms=missing_assessment_ms,
+            scan_ms=round(scan_ms + path_lookup_ms + name_size_lookup_ms + missing_assessment_ms, 3),
+            hash_ms=round(file_hashing_ms + hash_metadata_ms + hash_lookup_ms, 3),
             scan_capped=processing_capped or discovery_capped,
             requested_root_id=normalized.root_id,
             resolved_root_name=resolved_root_name,
+            path_lookup_queries=path_lookup_queries,
+            name_size_lookup_queries=name_size_lookup_queries,
+            hash_algorithm_lookup_queries=hash_metadata_queries,
+            hash_lookup_queries=hash_lookup_queries,
+            missing_file_queries=missing_file_queries,
+            total_preflight_queries=len(self.db.query_log) - query_log_started,
         )
         return payload
 
@@ -333,6 +436,14 @@ class IngestionPreflightService:
             if row and row.get("root_name"):
                 return str(row["root_name"])
         return root.root_name
+
+    def _normalize_relative_path(self, relative_path: str) -> str:
+        return str(PureWindowsPath(relative_path.replace("/", "\\")))
+
+    def _relative_path_variants(self, relative_path: str) -> tuple[str, str]:
+        canonical = self._normalize_relative_path(relative_path)
+        alternate = canonical.replace("\\", "/")
+        return canonical, alternate
 
     def _existing_file_rows(self, root_id: str) -> list[dict[str, Any]]:
         if not self.db.table_exists("files"):
@@ -495,7 +606,6 @@ class IngestionPreflightService:
         row: dict[str, Any],
         request: IngestionPreflightRequest,
         root_path: Path,
-        resolved_root_name: str,
     ) -> dict[str, Any]:
         path = Path(row["path"])
         try:
@@ -508,7 +618,9 @@ class IngestionPreflightService:
             row["relative_path"] = None
             row["display_path"] = display_path(request.root_id, None, row["path"])
             return row
+        root_relative_path = self._normalize_relative_path(root_relative_path)
         row["relative_path"] = root_relative_path
+        row["relative_path_alt"] = self._relative_path_variants(root_relative_path)[1]
         row["display_path"] = display_path(request.root_id, root_relative_path, row["path"])
         if not row["readable"]:
             row["classification"] = row["classification"] or "unreadable"
@@ -517,47 +629,39 @@ class IngestionPreflightService:
             row["classification"] = "unsupported"
             row["reason"] = "File extension is not in the supported image list."
             return row
-        existing_rows = self._lookup_existing_rows(resolved_root_name, root_relative_path)
-        if len(existing_rows) > 1:
-            row["classification"] = "path_conflict"
-            row["reason"] = "More than one existing file row shares this root-relative path."
-            return row
-        if existing_rows:
-            existing = existing_rows[0]
-            same_size = _same_int(existing.get("size_bytes"), row.get("size_bytes"))
-            same_mtime = _same_int(existing.get("mtime_ns"), row.get("mtime_ns"))
-            if same_size and same_mtime and not _coerce_bool(existing.get("missing")):
-                row["classification"] = "unchanged"
-                row["reason"] = "Cheap evidence matches the existing file row."
-            else:
-                row["classification"] = "changed_at_existing_path"
-                row["reason"] = "Size or modification time differs from the existing file row."
-                row["hash_needed"] = True
-            row["existing_file_id"] = existing.get("file_id")
-            row["existing_missing"] = _coerce_bool(existing.get("missing"))
-            row["existing_size_bytes"] = existing.get("size_bytes")
-            row["existing_mtime_ns"] = existing.get("mtime_ns")
-            row["existing_relative_path"] = existing.get("relative_path")
-            row["existing_root_name"] = existing.get("root_name")
-            row["existing_display_path"] = display_path(existing.get("root_name"), existing.get("relative_path"), existing.get("absolute_path"))
-            return row
+        row["classification"] = None
+        row["reason"] = ""
+        row["hash_needed"] = False
+        return row
 
-        same_name_size_matches = self._lookup_existing_name_size_matches(
-            resolved_root_name,
-            str(row.get("filename") or ""),
-            row.get("size_bytes"),
-        )
-        if same_name_size_matches:
+    def _apply_existing_row_match(self, row: dict[str, Any], existing: dict[str, Any]) -> None:
+        same_size = _same_int(existing.get("size_bytes"), row.get("size_bytes"))
+        same_mtime = _same_int(existing.get("mtime_ns"), row.get("mtime_ns"))
+        if same_size and same_mtime and not _coerce_bool(existing.get("missing")):
+            row["classification"] = "unchanged"
+            row["reason"] = "Cheap evidence matches the existing file row."
+        else:
+            row["classification"] = "changed_at_existing_path"
+            row["reason"] = "Size or modification time differs from the existing file row."
+            row["hash_needed"] = True
+        row["existing_file_id"] = existing.get("file_id")
+        row["existing_missing"] = _coerce_bool(existing.get("missing"))
+        row["existing_size_bytes"] = existing.get("size_bytes")
+        row["existing_mtime_ns"] = existing.get("mtime_ns")
+        row["existing_relative_path"] = existing.get("relative_path")
+        row["existing_root_name"] = existing.get("root_name")
+        row["existing_display_path"] = display_path(existing.get("root_name"), existing.get("relative_path"), existing.get("absolute_path"))
+
+    def _apply_name_size_fallback(self, row: dict[str, Any], matches: list[dict[str, Any]]) -> None:
+        if matches:
             row["classification"] = "requires_hash_for_classification"
             row["reason"] = "A same-root file with the same filename and size exists, so exact duplicate classification needs a hash."
             row["hash_needed"] = True
-            row["candidate_existing_file_ids"] = [match.get("file_id") for match in same_name_size_matches if match.get("file_id") is not None][:10]
-            return row
-
+            row["candidate_existing_file_ids"] = [match.get("file_id") for match in matches if match.get("file_id") is not None][:10]
+            return
         row["classification"] = "new"
         row["reason"] = "No matching existing file row was found for this root-relative path."
         row["hash_needed"] = True
-        return row
 
     def _apply_hashes(self, rows: list[dict[str, Any]], preferred_hash_algorithm: str, resolved_root_name: str) -> None:
         if not rows:
@@ -628,6 +732,170 @@ class IngestionPreflightService:
         if not row:
             return "sha256"
         return str(row.get("hash_algorithm") or "sha256").lower()
+
+    def _lookup_existing_rows_batch(self, root_name: str, rows: list[dict[str, Any]]) -> tuple[dict[int, list[dict[str, Any]]], int]:
+        if not rows:
+            return {}, 0
+        matches: dict[int, list[dict[str, Any]]] = {int(row["scan_index"]): [] for row in rows}
+        query_count = 0
+        for start in range(0, len(rows), PATH_LOOKUP_BATCH_SIZE):
+            batch = rows[start : start + PATH_LOOKUP_BATCH_SIZE]
+            incoming_paths: dict[str, set[int]] = {}
+            params: list[Any] = []
+            for row in batch:
+                scan_index = int(row["scan_index"])
+                for variant in self._path_lookup_variants(row.get("relative_path")):
+                    if variant not in incoming_paths:
+                        incoming_paths[variant] = set()
+                        params.append(variant)
+                    incoming_paths[variant].add(scan_index)
+            if not params:
+                continue
+            placeholders = ",".join("?" for _ in params)
+            rows_out = self.db.fetch_all(
+                f"""
+                SELECT
+                    f.file_id,
+                    f.root_name,
+                    f.relative_path,
+                    f.parent_folder,
+                    f.filename,
+                    f.extension,
+                    f.size_bytes,
+                    f.mtime_ns,
+                    f.missing,
+                    f.read_error,
+                    f.path AS absolute_path
+                FROM files f
+                WHERE f.root_name = ?
+                  AND f.relative_path IN ({placeholders})
+                ORDER BY f.file_id
+                """,
+                [root_name, *params],
+            )
+            query_count += 1
+            for row in rows_out:
+                relative_path = str(row.get("relative_path") or "")
+                scan_indexes = incoming_paths.get(relative_path)
+                if not scan_indexes:
+                    continue
+                payload = dict(row)
+                for scan_index in scan_indexes:
+                    matches.setdefault(scan_index, []).append(dict(payload))
+        return matches, query_count
+
+    def _path_lookup_variants(self, relative_path: Any) -> list[str]:
+        canonical = _normalized_text(relative_path)
+        if canonical is None:
+            return []
+        canonical_path, alternate_path = self._relative_path_variants(canonical)
+        variants: list[str] = []
+        for variant in (canonical_path, alternate_path):
+            if variant not in variants:
+                variants.append(variant)
+        return variants
+
+    def _normalized_filename(self, filename: Any) -> str | None:
+        text = _normalized_text(filename)
+        return text.lower() if text is not None else None
+
+    def _lookup_existing_name_size_matches_batch(
+        self,
+        root_name: str,
+        rows: list[dict[str, Any]],
+    ) -> tuple[dict[int, list[dict[str, Any]]], int]:
+        if not rows:
+            return {}, 0
+        matches: dict[int, list[dict[str, Any]]] = {int(row["scan_index"]): [] for row in rows}
+        query_count = 0
+        for start in range(0, len(rows), NAME_SIZE_LOOKUP_BATCH_SIZE):
+            batch = rows[start : start + NAME_SIZE_LOOKUP_BATCH_SIZE]
+            incoming_pairs: dict[tuple[str, int | None], set[int]] = {}
+            params: list[Any] = []
+            for row in batch:
+                scan_index = int(row["scan_index"])
+                key = (self._normalized_filename(row.get("filename")) or "", row.get("size_bytes"))
+                if key not in incoming_pairs:
+                    incoming_pairs[key] = set()
+                    params.extend([key[0], key[1]])
+                incoming_pairs[key].add(scan_index)
+            if not params:
+                continue
+            values = ",".join("(?, ?)" for _ in range(len(params) // 2))
+            rows_out = self.db.fetch_all(
+                f"""
+                SELECT
+                    f.file_id,
+                    f.root_name,
+                    f.relative_path,
+                    f.parent_folder,
+                    f.filename,
+                    f.extension,
+                    f.size_bytes,
+                    f.mtime_ns,
+                    f.missing,
+                    f.read_error,
+                    f.path AS absolute_path,
+                    LOWER(f.filename) AS normalized_filename
+                FROM files f
+                WHERE f.root_name = ?
+                  AND (LOWER(f.filename), f.size_bytes) IN (VALUES {values})
+                ORDER BY f.file_id
+                """,
+                [root_name, *params],
+            )
+            query_count += 1
+            for row in rows_out:
+                key = (str(row.get("normalized_filename") or ""), row.get("size_bytes"))
+                scan_indexes = incoming_pairs.get(key)
+                if not scan_indexes:
+                    continue
+                payload = dict(row)
+                payload.pop("normalized_filename", None)
+                for scan_index in scan_indexes:
+                    matches.setdefault(scan_index, []).append(dict(payload))
+        return matches, query_count
+
+    def _lookup_hash_matches_batch(
+        self,
+        root_name: str,
+        hash_algorithm: str,
+        content_hashes: list[str],
+    ) -> tuple[dict[str, list[int]], int]:
+        if not content_hashes:
+            return {}, 0
+        matches: dict[str, list[int]] = {}
+        query_count = 0
+        for start in range(0, len(content_hashes), HASH_LOOKUP_BATCH_SIZE):
+            batch = [str(value).lower() for value in content_hashes[start : start + HASH_LOOKUP_BATCH_SIZE] if value]
+            if not batch:
+                continue
+            placeholders = ",".join("?" for _ in batch)
+            rows = self.db.fetch_all(
+                f"""
+                SELECT LOWER(ah.content_hash) AS content_hash, ah.file_id AS file_id
+                FROM asset_hashes ah
+                JOIN files f ON f.file_id = ah.file_id
+                WHERE f.root_name = ?
+                  AND ah.hash_algorithm = ?
+                  AND ah.content_hash IN ({placeholders})
+                  AND ah.content_hash IS NOT NULL
+                  AND TRIM(ah.content_hash) <> ''
+                  AND ah.status IN ('ok', 'ready', 'verified')
+                ORDER BY ah.file_id
+                """,
+                [root_name, hash_algorithm, *batch],
+            )
+            query_count += 1
+            for row in rows:
+                matches.setdefault(str(row.get("content_hash") or "").lower(), []).append(int(row["file_id"]))
+        return matches, query_count
+
+    def _hash_candidate_rows(self, rows: list[dict[str, Any]], preferred_hash_algorithm: str) -> None:
+        for row in rows:
+            algorithm = preferred_hash_algorithm
+            row["hash_algorithm"] = algorithm
+            row["content_hash"] = _hash_file(Path(row["path"]), algorithm=algorithm)
 
     def _lookup_existing_rows(self, root_name: str, relative_path: str) -> list[dict[str, Any]]:
         if not self.db.table_exists("files"):
@@ -824,9 +1092,21 @@ class IngestionPreflightService:
         requested_root_id: str,
         resolved_root_name: str,
         started: float,
+        filesystem_discovery_ms: float,
+        database_path_lookup_ms: float,
+        database_name_size_lookup_ms: float,
+        file_hashing_ms: float,
+        database_hash_lookup_ms: float,
+        missing_file_assessment_ms: float,
         scan_ms: float,
         hash_ms: float,
         scan_capped: bool,
+        hash_algorithm_lookup_queries: int,
+        path_lookup_queries: int,
+        name_size_lookup_queries: int,
+        hash_lookup_queries: int,
+        missing_file_queries: int,
+        total_preflight_queries: int,
     ) -> dict[str, Any]:
         counts = classification_counts
         result = {
@@ -896,11 +1176,36 @@ class IngestionPreflightService:
                 "missing_count": missing_count,
                 "discovered_count_is_lower_bound": discovered_count_is_lower_bound,
                 "threshold_assessment_complete": threshold_assessment_complete,
+                "path_lookup_queries": path_lookup_queries,
+                "name_size_lookup_queries": name_size_lookup_queries,
+                "hash_lookup_queries": hash_lookup_queries,
+                "missing_file_queries": missing_file_queries,
+                "total_preflight_queries": total_preflight_queries,
             },
             "timing_ms": {
                 "total": round((perf_counter() - started) * 1000.0, 3),
+                "filesystem_discovery": filesystem_discovery_ms,
+                "database_path_lookup": database_path_lookup_ms,
+                "database_name_size_lookup": database_name_size_lookup_ms,
+                "file_hashing": file_hashing_ms,
+                "database_hash_lookup": database_hash_lookup_ms,
+                "missing_file_assessment": missing_file_assessment_ms,
                 "scan": scan_ms,
                 "hash": hash_ms,
+            },
+            "database_path_lookup_queries": path_lookup_queries,
+            "database_name_size_lookup_queries": name_size_lookup_queries,
+            "database_hash_lookup_queries": hash_lookup_queries,
+            "hash_algorithm_lookup_queries": hash_algorithm_lookup_queries,
+            "missing_file_queries": missing_file_queries,
+            "total_preflight_queries": total_preflight_queries,
+            "asset_hashes_available": hash_index_available,
+            "query_phase_breakdown": {
+                "path_lookup": path_lookup_queries,
+                "name_size_lookup": name_size_lookup_queries,
+                "hash_algorithm_lookup": hash_algorithm_lookup_queries,
+                "hash_lookup": hash_lookup_queries,
+                "missing_file": missing_file_queries,
             },
             "scan_capped": scan_capped,
         }
@@ -915,6 +1220,7 @@ class IngestionPreflightService:
         *,
         root: LibraryRootConfig | None = None,
         reason: str,
+        query_log_started: int,
     ) -> dict[str, Any]:
         if reason:
             blocked_reasons.append(reason)
@@ -964,8 +1270,28 @@ class IngestionPreflightService:
             "proposed_ingestion_batch": None,
             "timing_ms": {
                 "total": round((perf_counter() - started) * 1000.0, 3),
+                "filesystem_discovery": 0.0,
+                "database_path_lookup": 0.0,
+                "database_name_size_lookup": 0.0,
+                "file_hashing": 0.0,
+                "database_hash_lookup": 0.0,
+                "missing_file_assessment": 0.0,
                 "scan": 0.0,
                 "hash": 0.0,
+            },
+            "database_path_lookup_queries": 0,
+            "database_name_size_lookup_queries": 0,
+            "database_hash_lookup_queries": 0,
+            "hash_algorithm_lookup_queries": 0,
+            "missing_file_queries": 0,
+            "total_preflight_queries": len(self.db.query_log) - query_log_started,
+            "asset_hashes_available": False,
+            "query_phase_breakdown": {
+                "path_lookup": 0,
+                "name_size_lookup": 0,
+                "hash_algorithm_lookup": 0,
+                "hash_lookup": 0,
+                "missing_file": 0,
             },
             "scan_capped": False,
         }
@@ -1033,6 +1359,32 @@ def render_markdown(result: dict[str, Any]) -> str:
     lines.extend(["", "## Sample Rows", ""])
     for row in result.get("sample_rows", [])[:5]:
         lines.append(f"- `{row.get('relative_path')}`: {row.get('classification')} ({row.get('reason')})")
+    lines.extend(["", "## Timing", ""])
+    timing = result.get("timing_ms") or {}
+    for key in [
+        "total",
+        "filesystem_discovery",
+        "database_path_lookup",
+        "database_name_size_lookup",
+        "file_hashing",
+        "database_hash_lookup",
+        "missing_file_assessment",
+        "scan",
+        "hash",
+    ]:
+        if key in timing:
+            lines.append(f"- {key}: `{timing.get(key)}`")
+    lines.extend(["", "## Query Counts", ""])
+    for key in [
+        "database_path_lookup_queries",
+        "database_name_size_lookup_queries",
+        "database_hash_lookup_queries",
+        "hash_algorithm_lookup_queries",
+        "missing_file_queries",
+        "total_preflight_queries",
+    ]:
+        if key in result:
+            lines.append(f"- {key}: `{result.get(key)}`")
     lines.extend(["", "## Proposed Processing States", ""])
     lines.extend(f"- `{state}`" for state in result.get("proposed_processing_states", []))
     return "\n".join(lines) + "\n"
