@@ -117,6 +117,7 @@ Non-idempotent POST requests must not be retried unless `operation_id` makes the
 - `GET /search/execute/{search_id}`
 - `GET /search/review/{search_id}.html`
 - `POST /ingestion/preflight`
+- `POST /ingestion/register`
 - `GET /models/inventory`
 
 `/search/capabilities` is a read-only Search Capability Inventory. It inspects the live SQLite schema and reports which search modes are currently available, partially available, or blocked by missing tables, columns, scores, embeddings, flags, or audit tables. It is a registry only; it does not implement SQL FTS/tag search, generate embeddings or scores, create ANN/vector caches, or write source media, metadata, identity, tag, caption, sidecar, or SQLite rows.
@@ -150,6 +151,8 @@ Phase 1 can map these to current `roots`, `files`, and `v_search_processing_gaps
 `GET /roots` now merges machine-local configured roots with roots observed in SQLite. Responses distinguish configured roots, SQLite-observed roots, unavailable configured paths, configured-only roots, and SQLite-only roots with no current configured location. Config changes are local JSON edits only and do not write SQLite or move files.
 
 `POST /ingestion/preflight` is a read-only filesystem inspection endpoint for approved logical roots. It accepts a configured `root_id` plus a root-relative `relative_path` or `folder`, rejects traversal and absolute-path input, classifies discovered files using cheap filesystem evidence first, and optionally computes exact hashes for bounded candidates without writing SQLite or source files. The request is intentionally root-scoped so the API does not expose unrestricted filesystem browsing. Results are proposals only: `new`, `unchanged`, `changed_at_existing_path`, `exact_duplicate_existing_file`, `possible_replacement`, `unsupported`, `unreadable`, `path_conflict`, `missing_from_filesystem`, and `requires_hash_for_classification`. Large scans are gated by a threshold and explicit confirmation, and the response reports `read_only=true` and `database_written=false`. Missing-file assessment is only marked complete when the filesystem scope was fully discovered and every discovered path needed for comparison was retained; otherwise `missing_assessment_complete=false`, `missing_count=null`, and `missing_rows=[]`. `discovered_count_is_lower_bound=true` means traversal stopped early. The response also exposes phase timings and query counts so the filesystem, path lookup, filename/size fallback, exact-hash lookup, and missing-file phases can be measured separately. Similarity searches continue to ignore newly arrived files until the normal registration and embedding steps happen later.
+
+`POST /ingestion/register` is the controlled write step that consumes the same approved logical-root and root-relative scope. Dry run is the default. Applying changes requires `apply=true` plus the exact confirmation token, and the endpoint only inserts new file rows. It does not update existing rows, move files, write EXIF/XMP, create embeddings, or infer tags/identity/NSFW state. The response distinguishes preview counts from inserted counts, reports a stable request or batch identifier, and returns `database_written=false` whenever no write was performed.
 
 ### Relocation
 

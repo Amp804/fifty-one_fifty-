@@ -14,6 +14,7 @@ Then choose only task-specific documents from this index.
 - `docs/SEARCH_CAPABILITY_INVENTORY.md`: read-only registry for available, partial, and blocked search modes based on live SQLite schema inspection.
 - `docs/SEARCH_EXECUTION_TRACK_A.md`: read-only execution layer for the focused Track A search modes, including API, CLI, limits, and safety boundaries.
 - `docs/INGESTION_PREFLIGHT.md`: read-only filesystem ingestion preflight for approved logical roots and root-relative scopes.
+- `docs/CONTROLLED_FILE_REGISTRATION.md`: controlled preview/apply registration for newly arrived files under approved logical roots.
 - `docs/TAG_GAP_AUDITOR.md`: metadata-only audit/proposal schema, runner, reports, and read-only API endpoints.
 - `docs/METADATA_LIFECYCLE_INVENTORY.md`: read-only inventory of metadata, tag storage, relocation readiness, lifecycle gaps, and redacted draft manifest/table options.
 - `docs/PHASE_2_IMPLEMENTATION_REPORT.md`: most recent implementation summary, validation, benchmark and safety results.

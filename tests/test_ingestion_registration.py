@@ -1,0 +1,486 @@
+from __future__ import annotations
+
+from contextlib import closing
+import json
+import os
+import shutil
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from fastapi.testclient import TestClient
+
+from library_manager.api.app import create_app
+from library_manager.db.readonly import ReadOnlySQLite
+from library_manager.ingestion_registration import (
+    REGISTRATION_CONFIRMATION_TOKEN,
+    ControlledFileRegistrationService,
+    IngestionRegistrationRequest,
+)
+
+
+FIXTURE = Path(__file__).resolve().parent / "fixtures" / "synthetic_library_fixture.sqlite"
+
+
+class IngestionRegistrationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo_root = Path(self.tmp.name)
+        self.root = self.repo_root / "ingest_root"
+        self.confirmation = REGISTRATION_CONFIRMATION_TOKEN
+        self.root.mkdir()
+        (self.root / "nested").mkdir()
+        self._write_bytes("keep.jpg", b"keep-image-bytes")
+        self._write_bytes("changed.jpg", b"changed-image-bytes")
+        self._write_bytes("new_only.jpg", b"brand-new-image-bytes")
+        self._write_bytes("nested/nested_keep.jpg", b"nested-image-bytes")
+        self._write_bytes("unicode_Ã±.jpg", b"unicode-image-bytes")
+        self._write_bytes("unsupported.txt", b"plain text")
+        self.db_path = self.repo_root / "fixture.sqlite"
+        shutil.copy2(FIXTURE, self.db_path)
+        self.config_path = self.repo_root / "config.json"
+        self.config_path.write_text(
+            json.dumps(
+                {
+                    "database": {"production_path": str(self.db_path), "fixture_path": str(self.db_path)},
+                    "paths": {"reports_dir": str(self.repo_root / "reports")},
+                    "library_roots": [
+                        {
+                            "root_id": "ingest_root",
+                            "name": "ingest_root",
+                            "path": str(self.root),
+                            "role": "library",
+                            "enabled": True,
+                            "order": 0,
+                        }
+                    ],
+                    "providers": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.previous_config = os.environ.get("LIBRARY_MANAGER_CONFIG")
+        os.environ["LIBRARY_MANAGER_CONFIG"] = str(self.config_path)
+        self._seed_db()
+        self.file_count_before = self._count("files")
+        self.face_embeddings_before = self._count("face_embeddings")
+
+    def tearDown(self) -> None:
+        if self.previous_config is None:
+            os.environ.pop("LIBRARY_MANAGER_CONFIG", None)
+        else:
+            os.environ["LIBRARY_MANAGER_CONFIG"] = self.previous_config
+        self.tmp.cleanup()
+
+    def test_dry_run_default_and_api_surface_are_no_write(self) -> None:
+        client = TestClient(create_app())
+        response = client.post(
+            "/ingestion/register?profile=fixture",
+            json={
+                "root_id": "ingest_root",
+                "relative_path": "",
+                "recursive": True,
+                "compute_hashes": False,
+                "sample_limit": 5,
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()["data"]
+        self.assertFalse(payload["apply_requested"])
+        self.assertTrue(payload["dry_run"])
+        self.assertFalse(payload["database_written"])
+        self.assertEqual(payload["proposed_insert_count"], 3)
+        self.assertEqual(payload["inserted_count"], 0)
+        self.assertEqual(self._count("files"), self.file_count_before)
+
+    def test_apply_requires_exact_confirmation(self) -> None:
+        result = self._service().register(
+            IngestionRegistrationRequest(
+                profile="fixture",
+                root_id="ingest_root",
+                apply=True,
+                confirmation_token="WRONG_TOKEN",
+            )
+        )
+        self.assertEqual(result["status"], "blocked")
+        self.assertFalse(result["confirmation_valid"])
+        self.assertFalse(result["database_written"])
+        self.assertTrue(any("Confirmation token" in reason for reason in result["blocked_reasons"]))
+        self.assertEqual(self._count("files"), self.file_count_before)
+
+    def test_confirmation_without_apply_performs_no_writes(self) -> None:
+        result = self._service().register(
+            IngestionRegistrationRequest(
+                profile="fixture",
+                root_id="ingest_root",
+                confirmation_token=self.confirmation,
+            )
+        )
+        self.assertTrue(result["confirmation_valid"])
+        self.assertFalse(result["apply_requested"])
+        self.assertTrue(result["dry_run"])
+        self.assertFalse(result["database_written"])
+        self.assertEqual(result["proposed_insert_count"], 3)
+        self.assertEqual(self._count("files"), self.file_count_before)
+
+    def test_registration_inserts_only_new_supported_rows_and_preserves_existing_rows(self) -> None:
+        before = self.file_count_before
+        before_embeddings = self.face_embeddings_before
+        result = self._service().register(
+            IngestionRegistrationRequest(
+                profile="fixture",
+                root_id="ingest_root",
+                apply=True,
+                confirmation_token=self.confirmation,
+                sample_limit=10,
+            )
+        )
+        self.assertEqual(result["status"], "ok")
+        self.assertTrue(result["confirmation_valid"])
+        self.assertTrue(result["database_written"])
+        self.assertEqual(result["proposed_insert_count"], 3)
+        self.assertEqual(result["inserted_count"], 3)
+        self.assertEqual(len(result["inserted_file_ids"]), 3)
+        self.assertEqual(self._count("files"), before + 3)
+        self.assertEqual(self._count("face_embeddings"), before_embeddings)
+        self.assertEqual(self._count_where("files", "filename = 'changed.jpg'"), 1)
+        self.assertEqual(self._count_where("files", "filename = 'keep.jpg'"), 1)
+        self.assertEqual(self._count_where("files", "filename = 'unsupported.txt'"), 0)
+
+    def test_rerunning_same_registration_inserts_zero_duplicates(self) -> None:
+        first = self._service().register(
+            IngestionRegistrationRequest(
+                profile="fixture",
+                root_id="ingest_root",
+                apply=True,
+                confirmation_token=self.confirmation,
+                sample_limit=10,
+            )
+        )
+        second = self._service().register(
+            IngestionRegistrationRequest(
+                profile="fixture",
+                root_id="ingest_root",
+                apply=True,
+                confirmation_token=self.confirmation,
+                sample_limit=10,
+            )
+        )
+        self.assertEqual(first["inserted_count"], 3)
+        self.assertEqual(second["proposed_insert_count"], 0)
+        self.assertEqual(second["inserted_count"], 0)
+        self.assertFalse(second["database_written"])
+
+    def test_toctou_recheck_skips_rows_that_appeared_since_preview(self) -> None:
+        service = self._service()
+        inspection = service._inspect_scope(
+            IngestionRegistrationRequest(
+                profile="fixture",
+                root_id="ingest_root",
+                relative_path="nested",
+                sample_limit=5,
+            ).to_preflight_request()
+        )
+        self.assertEqual(inspection["public_result"]["proposed_new_count"], 1)
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                """
+                INSERT INTO files (
+                    path, root_name, role, priority, phase, relative_path, parent_folder, top_folder,
+                    filename, stem, extension, size_bytes, mtime_ns, first_seen, last_seen, last_changed,
+                    missing, needs_metadata, needs_face_embedding, needs_image_embedding, needs_tag_normalization
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(self.root / "nested" / "nested_keep.jpg"),
+                    "ingest_root",
+                    "identity_registry",
+                    1,
+                    "unknown",
+                    "nested\\nested_keep.jpg",
+                    "nested",
+                    "nested",
+                    "nested_keep.jpg",
+                    "nested_keep",
+                    ".jpg",
+                    self._file_stat("nested/nested_keep.jpg").st_size,
+                    self._file_stat("nested/nested_keep.jpg").st_mtime_ns,
+                    "2026-07-13T00:00:00Z",
+                    "2026-07-13T00:00:00Z",
+                    "2026-07-13T00:00:00Z",
+                    0,
+                    1,
+                    0,
+                    0,
+                    1,
+                ),
+            )
+            conn.commit()
+        with unittest.mock.patch.object(service, "_inspect_scope", return_value=inspection):
+            result = service.register(
+                IngestionRegistrationRequest(
+                    profile="fixture",
+                    root_id="ingest_root",
+                    relative_path="nested",
+                    apply=True,
+                    confirmation_token=self.confirmation,
+                    sample_limit=5,
+                )
+            )
+        self.assertEqual(result["status"], "partially_available")
+        self.assertEqual(result["proposed_insert_count"], 1)
+        self.assertEqual(result["inserted_count"], 0)
+        self.assertEqual(result["skipped_existing_count"], 1)
+        self.assertFalse(result["database_written"])
+
+    def test_rolls_back_on_injected_failure(self) -> None:
+        service = self._service()
+        before = self.file_count_before
+        original = service._shape_registration_row
+
+        def flaky_shape(row, *, root, root_defaults, resolved_root_name):
+            shaped = original(row, root=root, root_defaults=root_defaults, resolved_root_name=resolved_root_name)
+            if shaped["filename"] == "new_only.jpg":
+                shaped["path"] = None
+            return shaped
+
+        with mock.patch.object(service, "_shape_registration_row", side_effect=flaky_shape):
+            with self.assertRaises(Exception):
+                service.register(
+                    IngestionRegistrationRequest(
+                        profile="fixture",
+                        root_id="ingest_root",
+                        apply=True,
+                        confirmation_token=self.confirmation,
+                    )
+                )
+        self.assertEqual(self._count("files"), before)
+
+    def test_alias_root_id_uses_canonical_root_name(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            db_path = Path(tmp.name) / "alias.sqlite"
+            shutil.copy2(self.db_path, db_path)
+            config_path = Path(tmp.name) / "config.json"
+            config_path.write_text(
+                json.dumps(
+                    {
+                        "database": {"production_path": str(db_path), "fixture_path": str(db_path)},
+                        "paths": {"reports_dir": str(Path(tmp.name) / "reports")},
+                        "library_roots": [
+                            {
+                                "root_id": "ingest_alias",
+                                "name": "ingest_root",
+                                "path": str(self.root),
+                                "role": "library",
+                                "enabled": True,
+                                "order": 0,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            previous = os.environ.get("LIBRARY_MANAGER_CONFIG")
+            os.environ["LIBRARY_MANAGER_CONFIG"] = str(config_path)
+            try:
+                service = ControlledFileRegistrationService(ReadOnlySQLite(db_path), config=None)
+                result = service.register(
+                    IngestionRegistrationRequest(profile="fixture", root_id="ingest_alias", apply=False)
+                )
+            finally:
+                if previous is None:
+                    os.environ.pop("LIBRARY_MANAGER_CONFIG", None)
+                else:
+                    os.environ["LIBRARY_MANAGER_CONFIG"] = previous
+            self.assertEqual(result["requested_root_id"], "ingest_alias")
+            self.assertEqual(result["resolved_root_name"], "ingest_root")
+            self.assertEqual(result["root_name"], "ingest_root")
+        finally:
+            tmp.cleanup()
+
+    def test_timing_and_query_diagnostics_are_returned(self) -> None:
+        result = self._service().register(
+            IngestionRegistrationRequest(profile="fixture", root_id="ingest_root", apply=False)
+        )
+        for key in ["total", "discovery", "database_lookup", "transaction"]:
+            self.assertIn(key, result["timing_ms"])
+        for key in [
+            "preflight_path_lookup",
+            "preflight_name_size_lookup",
+            "preflight_hash_lookup",
+            "preflight_missing_file",
+            "preflight_total",
+            "transaction_lookup",
+            "transaction_insert",
+            "transaction_total",
+            "total",
+        ]:
+            self.assertIn(key, result["query_counts"])
+
+    def test_absolute_paths_and_traversal_are_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            IngestionRegistrationRequest(profile="fixture", root_id="ingest_root", relative_path=r"C:\escape").normalized()
+        with self.assertRaises(ValueError):
+            IngestionRegistrationRequest(profile="fixture", root_id="ingest_root", relative_path="..\\escape").normalized()
+        with self.assertRaises(ValueError):
+            IngestionRegistrationRequest(profile="fixture", root_id="ingest_root", relative_path=r"\\server\share").normalized()
+
+    def test_unconfigured_root_is_blocked(self) -> None:
+        result = self._service().register(IngestionRegistrationRequest(profile="fixture", root_id="missing-root"))
+        self.assertEqual(result["status"], "blocked")
+        self.assertTrue(any("not configured" in reason for reason in result["blocked_reasons"]))
+
+    def _service(self) -> ControlledFileRegistrationService:
+        return ControlledFileRegistrationService(ReadOnlySQLite(self.db_path), config=self._config())
+
+    def _config(self):
+        payload = {
+            "database": {"production_path": str(self.db_path), "fixture_path": str(self.db_path)},
+            "paths": {"reports_dir": str(self.repo_root / "reports")},
+            "library_roots": [
+                {
+                    "root_id": "ingest_root",
+                    "name": "ingest_root",
+                    "path": str(self.root),
+                    "role": "library",
+                    "enabled": True,
+                    "order": 0,
+                }
+            ],
+            "providers": [],
+        }
+        from library_manager.config import AppConfig
+
+        return AppConfig.from_dict(payload)
+
+    def _seed_db(self) -> None:
+        keep_path = self.root / "keep.jpg"
+        changed_path = self.root / "changed.jpg"
+        unicode_path = self.root / "unicode_Ã±.jpg"
+        keep_stat = keep_path.stat()
+        changed_stat = changed_path.stat()
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO roots (
+                    root_name, path, role, priority, enabled, face_default,
+                    build_identity_centroids, read_exif_tags, last_config_seen
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                ("ingest_root", str(self.root), "identity_registry", 1, 1, 1, 1, 1, "2026-07-13T00:00:00Z"),
+            )
+            self._insert_file(
+                conn,
+                file_id=9001,
+                path=keep_path,
+                relative_path="keep.jpg",
+                size_bytes=keep_stat.st_size,
+                mtime_ns=keep_stat.st_mtime_ns,
+                image_pixels=1_000,
+                missing=False,
+                filename="keep.jpg",
+                role="identity_registry",
+                phase="unknown",
+            )
+            self._insert_file(
+                conn,
+                file_id=9002,
+                path=changed_path,
+                relative_path="changed.jpg",
+                size_bytes=max(1, changed_stat.st_size - 1),
+                mtime_ns=max(1, changed_stat.st_mtime_ns - 1_000),
+                image_pixels=1_000,
+                missing=False,
+                filename="changed.jpg",
+                role="identity_registry",
+                phase="unknown",
+            )
+            conn.commit()
+
+    def _insert_file(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        file_id: int,
+        path: Path,
+        relative_path: str,
+        size_bytes: int,
+        mtime_ns: int,
+        image_pixels: int,
+        missing: bool,
+        filename: str,
+        role: str,
+        phase: str,
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO files (
+                file_id, path, root_name, role, priority, phase, relative_path, parent_folder, top_folder,
+                filename, stem, extension, size_bytes, mtime_ns, width, height, image_pixels, ig_timestamp_ms,
+                first_seen, last_seen, last_changed, missing, needs_metadata, needs_face_embedding,
+                needs_image_embedding, needs_tag_normalization, read_error, face_status, face_count,
+                primary_face_score, primary_face_area_ratio, primary_face_center_score, extra_face_count,
+                face_processed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                file_id,
+                str(path),
+                "ingest_root",
+                role,
+                1,
+                phase,
+                relative_path,
+                relative_path.rsplit("\\", 1)[0] if "\\" in relative_path else "ingest_root",
+                relative_path.split("\\", 1)[0] if "\\" in relative_path else "_root",
+                filename,
+                Path(filename).stem,
+                Path(filename).suffix.lower(),
+                size_bytes,
+                mtime_ns,
+                None,
+                None,
+                image_pixels,
+                None,
+                "2026-07-13T00:00:00Z",
+                "2026-07-13T00:00:00Z",
+                "2026-07-13T00:00:00Z",
+                int(missing),
+                1,
+                0,
+                0,
+                1,
+                None,
+                "face_found" if not missing else None,
+                1 if not missing else None,
+                None,
+                None,
+                None,
+                0,
+                None,
+            ),
+        )
+
+    def _write_bytes(self, relative: str, payload: bytes) -> None:
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(payload)
+
+    def _count(self, table: str) -> int:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            return int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+
+    def _count_where(self, table: str, predicate: str) -> int:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            return int(conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {predicate}").fetchone()[0])
+
+    def _file_stat(self, relative: str):
+        return (self.root / relative).stat()
+
+
+if __name__ == "__main__":
+    unittest.main()
