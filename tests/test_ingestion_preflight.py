@@ -1,0 +1,1023 @@
+from __future__ import annotations
+
+from contextlib import closing, redirect_stderr, redirect_stdout
+import hashlib
+import io
+import json
+import os
+import stat
+import shutil
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from fastapi.testclient import TestClient
+
+from library_manager.api.app import create_app
+from library_manager.db.readonly import ReadOnlySQLite
+from library_manager.ingestion_preflight import (
+    IngestionPreflightRequest,
+    IngestionPreflightService,
+    infer_ingestion_preflight_format,
+    render_markdown,
+    write_ingestion_preflight_report,
+)
+from tools.preflight_ingestion import main as preflight_cli
+
+
+FIXTURE = Path(__file__).resolve().parent / "fixtures" / "synthetic_library_fixture.sqlite"
+
+
+class IngestionPreflightTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo_root = Path(self.tmp.name)
+        self.root = self.repo_root / "ingest_root"
+        self.root.mkdir()
+        (self.root / "nested").mkdir()
+        self._write_bytes("nested/nested_keep.jpg", b"nested-image-bytes")
+        self._write_bytes("keep.jpg", b"keep-image-bytes")
+        self._write_bytes("changed.jpg", b"changed-image-bytes")
+        self._write_bytes("duplicate.jpg", b"keep-image-bytes")
+        self._write_bytes("new_only.jpg", b"brand-new-image-bytes")
+        self._write_bytes("ambiguous.jpg", b"ambiguous-image-bytes")
+        self._write_bytes("unicode_ñ.jpg", b"unicode-image-bytes")
+        self._write_bytes("unsupported.txt", b"plain text")
+        self._write_bytes("conflict.jpg", b"conflict-image-bytes")
+        self.db_path = self.repo_root / "fixture.sqlite"
+        shutil.copy2(FIXTURE, self.db_path)
+        self.config_path = self.repo_root / "config.json"
+        self.previous_config = os.environ.get("LIBRARY_MANAGER_CONFIG")
+        os.environ["LIBRARY_MANAGER_CONFIG"] = str(self.config_path)
+        self._seed_db()
+
+    def tearDown(self) -> None:
+        if self.previous_config is None:
+            os.environ.pop("LIBRARY_MANAGER_CONFIG", None)
+        else:
+            os.environ["LIBRARY_MANAGER_CONFIG"] = self.previous_config
+        self.tmp.cleanup()
+
+    def test_api_and_cli_parse_preflight_options(self) -> None:
+        client = TestClient(create_app())
+        response = client.post(
+            "/ingestion/preflight?profile=fixture",
+            json={
+                "root_id": "ingest_root",
+                "relative_path": "",
+                "recursive": True,
+                "source_type": "instagram",
+                "source_reference": "fixture-batch-001",
+                "compute_hashes": False,
+                "max_files": 50,
+                "large_scan_threshold": 50000,
+                "allow_large_scan": False,
+                "sample_limit": 3,
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        data = response.json()["data"]
+        self.assertTrue(data["read_only"])
+        self.assertFalse(data["database_written"])
+        self.assertFalse(data["source_files_written"])
+        self.assertEqual(data["root_id"], "ingest_root")
+        self.assertEqual(data["source_type"], "instagram")
+        self.assertEqual(data["source_reference"], "fixture-batch-001")
+
+        output_path = self.repo_root / "reports" / "ingestion_preflight.json"
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            code = preflight_cli(
+                [
+                    "--profile",
+                    "fixture",
+                    "--root-id",
+                    "ingest_root",
+                    "--relative-path",
+                    "",
+                    "--source-type",
+                    "instagram",
+                    "--source-reference",
+                    "fixture-batch-001",
+                    "--sample-limit",
+                    "3",
+                    "--output",
+                    str(output_path),
+                    "--output-format",
+                    "json",
+                    "--summary",
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertTrue(output_path.exists())
+        summary = json.loads(stdout.getvalue())
+        self.assertTrue(summary["read_only"])
+        self.assertFalse(summary["database_written"])
+        self.assertEqual(summary["root_id"], "ingest_root")
+
+    def test_classifications_cover_unchanged_changed_new_and_requires_hash(self) -> None:
+        result = self._service().preflight(
+            IngestionPreflightRequest(profile="fixture", root_id="ingest_root", compute_hashes=False, sample_limit=10)
+        )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["unchanged_count"], 2)
+        self.assertEqual(result["changed_count"], 1)
+        self.assertEqual(result["proposed_new_count"], 3)
+        self.assertEqual(result["requires_hash_count"], 1)
+        self.assertFalse(result["would_exceed_threshold"])
+        self.assertFalse(result["blocked_reasons"])
+        classifications = result["classification_counts"]
+        self.assertEqual(classifications["unchanged"], 2)
+        self.assertEqual(classifications["changed_at_existing_path"], 1)
+        self.assertEqual(classifications["new"], 3)
+        self.assertEqual(classifications["requires_hash_for_classification"], 1)
+
+    def test_exact_duplicate_detection_requires_hashing(self) -> None:
+        result = self._service().preflight(
+            IngestionPreflightRequest(profile="fixture", root_id="ingest_root", compute_hashes=True, sample_limit=10)
+        )
+        self.assertEqual(result["status"], "ok")
+        self.assertGreaterEqual(result["exact_duplicate_count"], 1)
+        duplicate = self._sample_by_name(result, "duplicate.jpg")
+        self.assertEqual(duplicate["classification"], "exact_duplicate_existing_file")
+        self.assertTrue(duplicate["content_hash"])
+        self.assertTrue(duplicate["matched_exact_file_ids"])
+
+    def test_unsupported_extension_and_unicode_filenames_are_reported(self) -> None:
+        result = self._service().preflight(
+            IngestionPreflightRequest(profile="fixture", root_id="ingest_root", compute_hashes=False, sample_limit=10)
+        )
+        unsupported = self._sample_by_name(result, "unsupported.txt")
+        unicode_row = self._sample_by_name(result, "unicode_ñ.jpg")
+        self.assertEqual(unsupported["classification"], "unsupported")
+        self.assertEqual(unicode_row["classification"], "unchanged")
+        self.assertEqual(unicode_row["relative_path"], "unicode_ñ.jpg")
+
+    def test_large_scan_threshold_blocks_before_hashing(self) -> None:
+        service = self._service()
+        seen = {"count": 0}
+
+        def iterator(*args, **kwargs):
+            for index in range(20):
+                seen["count"] += 1
+                yield {
+                    "path": str(self.root / f"threshold_{index}.jpg"),
+                    "relative_path": None,
+                    "filename": f"threshold_{index}.jpg",
+                    "extension": ".jpg",
+                    "size_bytes": 10,
+                    "mtime_ns": 10_000 + index,
+                    "supported": True,
+                    "readable": True,
+                    "classification": None,
+                    "reason": "",
+                    "hash_needed": False,
+                    "hash_algorithm": None,
+                    "content_hash": None,
+                }
+
+        with mock.patch.object(service, "_iter_discovered_files", side_effect=iterator), mock.patch.object(
+            service, "_missing_rows", side_effect=AssertionError("missing rows should not be assessed")
+        ), mock.patch("library_manager.ingestion_preflight._hash_file", side_effect=AssertionError("hashing should not run")):
+            result = service.preflight(
+                IngestionPreflightRequest(
+                    profile="fixture",
+                    root_id="ingest_root",
+                    compute_hashes=True,
+                    max_files=3,
+                    large_scan_threshold=10,
+                    sample_limit=10,
+                )
+            )
+        self.assertEqual(result["status"], "blocked")
+        self.assertTrue(result["would_exceed_threshold"])
+        self.assertFalse(result["would_run"])
+        self.assertTrue(result["missing_assessment_complete"] is False)
+        self.assertIsNone(result["missing_count"])
+        self.assertEqual(result["missing_rows"], [])
+        self.assertTrue(result["discovered_count_is_lower_bound"])
+        self.assertEqual(result["discovered_count"], 11)
+        self.assertEqual(result["retained_count"], 3)
+        self.assertEqual(len(result["sample_rows"]), 3)
+        self.assertEqual(seen["count"], 11)
+        self.assertTrue(any("large_scan_threshold" in reason for reason in result["blocked_reasons"]))
+
+    def test_threshold_zero_is_honored(self) -> None:
+        result = self._service().preflight(
+            IngestionPreflightRequest(
+                profile="fixture",
+                root_id="ingest_root",
+                compute_hashes=False,
+                large_scan_threshold=0,
+                sample_limit=5,
+            )
+        )
+        self.assertEqual(result["threshold"], 0)
+        self.assertEqual(result["status"], "blocked")
+        self.assertTrue(result["would_exceed_threshold"])
+        self.assertFalse(result["missing_assessment_complete"])
+        self.assertIsNone(result["missing_count"])
+        self.assertTrue(result["discovered_count_is_lower_bound"])
+        self.assertEqual(result["discovered_count"], 1)
+
+    def test_streaming_iterator_stops_at_threshold_plus_one_before_hashing(self) -> None:
+        service = self._service()
+        seen = {"count": 0}
+
+        def iterator(*args, **kwargs):
+            for index in range(1000):
+                seen["count"] += 1
+                yield {
+                    "path": str(self.root / f"huge_{index}.jpg"),
+                    "relative_path": None,
+                    "filename": f"huge_{index}.jpg",
+                    "extension": ".jpg",
+                    "size_bytes": 10,
+                    "mtime_ns": 10_000 + index,
+                    "supported": True,
+                    "readable": True,
+                    "classification": None,
+                    "reason": "",
+                    "hash_needed": False,
+                    "hash_algorithm": None,
+                    "content_hash": None,
+                }
+
+        with mock.patch.object(service, "_iter_discovered_files", side_effect=iterator), mock.patch(
+            "library_manager.ingestion_preflight._hash_file", side_effect=AssertionError("hashing should not run")
+        ):
+            result = service.preflight(
+                IngestionPreflightRequest(
+                    profile="fixture",
+                    root_id="ingest_root",
+                    compute_hashes=True,
+                    large_scan_threshold=5,
+                    sample_limit=5,
+                )
+            )
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["discovered_count"], 6)
+        self.assertEqual(seen["count"], 6)
+        self.assertFalse(result["would_run"])
+        self.assertTrue(result["would_exceed_threshold"])
+        self.assertFalse(result["missing_assessment_complete"])
+        self.assertIsNone(result["missing_count"])
+        self.assertTrue(result["discovered_count_is_lower_bound"])
+
+    def test_hash_match_queries_are_bounded_in_batches(self) -> None:
+        service = self._service()
+        content_hashes = [f"{index:064x}" for index in range(250)]
+        with mock.patch.object(service.db, "fetch_all", wraps=service.db.fetch_all) as fetch_all:
+            service._lookup_hash_matches("ingest_root", "sha256", content_hashes)
+        batch_queries = [call for call in fetch_all.call_args_list if "content_hash in (" in str(call.args[0]).lower()]
+        self.assertEqual(len(batch_queries), 3)
+        for call in batch_queries:
+            sql = str(call.args[0]).lower()
+            self.assertLessEqual(sql.count("?"), 102)
+
+    def test_directory_reparse_point_is_skipped_conservatively_where_testable(self) -> None:
+        if os.name != "nt" or not hasattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT"):
+            self.skipTest("Windows reparse-point attributes are not available")
+
+        class FakeStat:
+            st_file_attributes = stat.FILE_ATTRIBUTE_REPARSE_POINT
+
+        class FakeEntry:
+            def __init__(self, name: str, path: Path):
+                self.name = name
+                self.path = str(path)
+
+            def is_dir(self, follow_symlinks: bool = False) -> bool:
+                return True
+
+            def is_file(self, follow_symlinks: bool = False) -> bool:
+                return False
+
+            def is_symlink(self) -> bool:
+                return False
+
+            def stat(self, follow_symlinks: bool = False):
+                return FakeStat()
+
+        class FakeScandir:
+            def __init__(self, entries: list[FakeEntry]):
+                self.entries = entries
+
+            def __iter__(self):
+                return iter(self.entries)
+
+            def __enter__(self):
+                return self.entries
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        escape_dir = self.root / "junction"
+
+        def fake_scandir(path):
+            if Path(path) == self.root:
+                return FakeScandir([FakeEntry("junction", escape_dir)])
+            return FakeScandir([])
+
+        with mock.patch("library_manager.ingestion_preflight.os.scandir", side_effect=fake_scandir):
+            result = self._service().preflight(
+                IngestionPreflightRequest(profile="fixture", root_id="ingest_root", compute_hashes=False)
+            )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["conflict_count"], 1)
+        self.assertTrue(any("reparse point" in row["reason"].lower() for row in result["sample_rows"]))
+
+    def test_max_files_and_threshold_have_distinct_behavior(self) -> None:
+        service = self._service()
+
+        def iterator(*args, **kwargs):
+            for index in range(20):
+                yield {
+                    "path": str(self.root / f"cap_{index}.jpg"),
+                    "relative_path": None,
+                    "filename": f"cap_{index}.jpg",
+                    "extension": ".jpg",
+                    "size_bytes": 10,
+                    "mtime_ns": 20_000 + index,
+                    "supported": True,
+                    "readable": True,
+                    "classification": None,
+                    "reason": "",
+                    "hash_needed": False,
+                    "hash_algorithm": None,
+                    "content_hash": None,
+                }
+
+        with mock.patch.object(service, "_iter_discovered_files", side_effect=iterator):
+            result = service.preflight(
+                IngestionPreflightRequest(
+                    profile="fixture",
+                    root_id="ingest_root",
+                    compute_hashes=False,
+                    max_files=3,
+                    large_scan_threshold=100,
+                    allow_large_scan=True,
+                    sample_limit=5,
+                )
+            )
+        self.assertEqual(result["status"], "partially_available")
+        self.assertTrue(result["scan_capped"])
+        self.assertFalse(result["would_exceed_threshold"])
+        self.assertEqual(result["retained_count"], 3)
+        self.assertEqual(result["discovered_count"], 20)
+        self.assertEqual(len(result["sample_rows"]), 3)
+        self.assertFalse(result["missing_assessment_complete"])
+        self.assertIsNone(result["missing_count"])
+        self.assertEqual(result["missing_rows"], [])
+        self.assertFalse(result["discovered_count_is_lower_bound"])
+
+    def test_capped_scan_reports_partial_counts(self) -> None:
+        service = self._service()
+
+        def iterator(*args, **kwargs):
+            for index in range(8):
+                yield {
+                    "path": str(self.root / f"partial_{index}.jpg"),
+                    "relative_path": None,
+                    "filename": f"partial_{index}.jpg",
+                    "extension": ".jpg",
+                    "size_bytes": 10,
+                    "mtime_ns": 30_000 + index,
+                    "supported": True,
+                    "readable": True,
+                    "classification": None,
+                    "reason": "",
+                    "hash_needed": False,
+                    "hash_algorithm": None,
+                    "content_hash": None,
+                }
+
+        with mock.patch.object(service, "_iter_discovered_files", side_effect=iterator):
+            result = service.preflight(
+                IngestionPreflightRequest(
+                    profile="fixture",
+                    root_id="ingest_root",
+                    compute_hashes=False,
+                    max_files=2,
+                    large_scan_threshold=100,
+                    allow_large_scan=True,
+                )
+            )
+        self.assertEqual(result["status"], "partially_available")
+        self.assertTrue(result["scan_capped"])
+        self.assertEqual(result["retained_count"], 2)
+        self.assertEqual(result["discovered_count"], 8)
+        self.assertTrue(any("processing cap" in warning for warning in result["warnings"]))
+        self.assertFalse(result["missing_assessment_complete"])
+        self.assertIsNone(result["missing_count"])
+        self.assertEqual(result["missing_rows"], [])
+        self.assertFalse(result["discovered_count_is_lower_bound"])
+
+    def test_complete_small_scans_report_genuinely_missing_files(self) -> None:
+        result = self._service().preflight(
+            IngestionPreflightRequest(profile="fixture", root_id="ingest_root", compute_hashes=False, sample_limit=10)
+        )
+        self.assertTrue(result["missing_assessment_complete"])
+        self.assertIsInstance(result["missing_count"], int)
+        self.assertGreaterEqual(result["missing_count"], 1)
+        self.assertTrue(any(row["relative_path"] == "missing.jpg" for row in result["missing_rows"]))
+        self.assertFalse(result["discovered_count_is_lower_bound"])
+
+    def test_threshold_blocked_scans_do_not_execute_missing_query(self) -> None:
+        service = self._service()
+
+        def iterator(*args, **kwargs):
+            for index in range(5):
+                yield {
+                    "path": str(self.root / f"blocked_{index}.jpg"),
+                    "relative_path": None,
+                    "filename": f"blocked_{index}.jpg",
+                    "extension": ".jpg",
+                    "size_bytes": 10,
+                    "mtime_ns": 40_000 + index,
+                    "supported": True,
+                    "readable": True,
+                    "classification": None,
+                    "reason": "",
+                    "hash_needed": False,
+                    "hash_algorithm": None,
+                    "content_hash": None,
+                }
+
+        with mock.patch.object(service, "_iter_discovered_files", side_effect=iterator), mock.patch.object(
+            service, "_missing_rows", side_effect=AssertionError("missing rows should not be queried")
+        ):
+            result = service.preflight(
+                IngestionPreflightRequest(
+                    profile="fixture",
+                    root_id="ingest_root",
+                    compute_hashes=False,
+                    large_scan_threshold=1,
+                    sample_limit=5,
+                )
+            )
+        self.assertEqual(result["status"], "blocked")
+        self.assertFalse(result["missing_assessment_complete"])
+        self.assertIsNone(result["missing_count"])
+        self.assertEqual(result["missing_rows"], [])
+
+    def test_discovery_cap_marks_missing_assessment_incomplete(self) -> None:
+        service = self._service()
+
+        def iterator(*args, **kwargs):
+            for index in range(10):
+                yield {
+                    "path": str(self.root / f"cap_{index}.jpg"),
+                    "relative_path": None,
+                    "filename": f"cap_{index}.jpg",
+                    "extension": ".jpg",
+                    "size_bytes": 10,
+                    "mtime_ns": 50_000 + index,
+                    "supported": True,
+                    "readable": True,
+                    "classification": None,
+                    "reason": "",
+                    "hash_needed": False,
+                    "hash_algorithm": None,
+                    "content_hash": None,
+                }
+
+        with mock.patch.object(service, "_iter_discovered_files", side_effect=iterator), mock.patch(
+            "library_manager.ingestion_preflight.MAX_DISCOVERY_COUNT", 3
+        ), mock.patch.object(service, "_missing_rows", side_effect=AssertionError("missing rows should not be queried")):
+            result = service.preflight(
+                IngestionPreflightRequest(
+                    profile="fixture",
+                    root_id="ingest_root",
+                    compute_hashes=False,
+                    allow_large_scan=True,
+                )
+            )
+        self.assertEqual(result["status"], "partially_available")
+        self.assertFalse(result["missing_assessment_complete"])
+        self.assertIsNone(result["missing_count"])
+        self.assertEqual(result["missing_rows"], [])
+        self.assertTrue(result["discovered_count_is_lower_bound"])
+        self.assertIsNone(result["would_exceed_threshold"])
+
+    def test_lower_bound_counts_and_threshold_unknown_state_are_serialized(self) -> None:
+        service = self._service()
+
+        def iterator(*args, **kwargs):
+            for index in range(10):
+                yield {
+                    "path": str(self.root / f"unknown_{index}.jpg"),
+                    "relative_path": None,
+                    "filename": f"unknown_{index}.jpg",
+                    "extension": ".jpg",
+                    "size_bytes": 10,
+                    "mtime_ns": 60_000 + index,
+                    "supported": True,
+                    "readable": True,
+                    "classification": None,
+                    "reason": "",
+                    "hash_needed": False,
+                    "hash_algorithm": None,
+                    "content_hash": None,
+                }
+
+        with mock.patch.object(service, "_iter_discovered_files", side_effect=iterator), mock.patch(
+            "library_manager.ingestion_preflight.MAX_DISCOVERY_COUNT", 3
+        ):
+            result = service.preflight(
+                IngestionPreflightRequest(
+                    profile="fixture",
+                    root_id="ingest_root",
+                    compute_hashes=False,
+                    allow_large_scan=True,
+                )
+            )
+        self.assertTrue(result["discovered_count_is_lower_bound"])
+        self.assertFalse(result["missing_assessment_complete"])
+        self.assertIsNone(result["missing_count"])
+        self.assertIsNone(result["would_exceed_threshold"])
+
+    def test_small_subfolder_uses_scope_limited_queries(self) -> None:
+        service = self._service()
+        result = service.preflight(
+            IngestionPreflightRequest(profile="fixture", root_id="ingest_root", relative_path="nested", compute_hashes=False)
+        )
+        self.assertEqual(result["resolved_root_name"], "ingest_root")
+        sql_log = [entry.sql.lower() for entry in service.db.query_log]
+        self.assertTrue(any("relative_path" in sql and "root_name = ?" in sql for sql in sql_log if "from files" in sql))
+        self.assertFalse(any("select ah.file_id, ah.hash_algorithm, ah.content_hash, ah.status" in sql for sql in sql_log))
+        self.assertFalse(any("order by ah.file_id, ah.hash_id" in sql for sql in sql_log))
+        self.assertFalse(
+            any(
+                "select file_id, root_name, relative_path, parent_folder, filename, extension" in sql
+                and "from files" in sql
+                and "where root_name = ?" in sql
+                and "and (" not in sql
+                and "order by file_id" in sql
+                for sql in sql_log
+            )
+        )
+
+    def test_requested_root_id_alias_uses_canonical_root_name(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            db_path = Path(tmp.name) / "alias.sqlite"
+            shutil.copy2(self.db_path, db_path)
+            config_path = Path(tmp.name) / "config.json"
+            config_path.write_text(
+                json.dumps(
+                    {
+                        "database": {"production_path": str(db_path), "fixture_path": str(db_path)},
+                        "paths": {"reports_dir": str(Path(tmp.name) / "reports")},
+                        "library_roots": [
+                            {
+                                "root_id": "ingest_alias",
+                                "name": "ingest_root",
+                                "path": str(self.root),
+                                "role": "library",
+                                "enabled": True,
+                                "order": 0,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            previous = os.environ.get("LIBRARY_MANAGER_CONFIG")
+            os.environ["LIBRARY_MANAGER_CONFIG"] = str(config_path)
+            try:
+                service = IngestionPreflightService(ReadOnlySQLite(db_path), config=self._config_with_root("ingest_alias", "ingest_root"))
+                result = service.preflight(
+                    IngestionPreflightRequest(profile="fixture", root_id="ingest_alias", compute_hashes=False)
+                )
+            finally:
+                if previous is None:
+                    os.environ.pop("LIBRARY_MANAGER_CONFIG", None)
+                else:
+                    os.environ["LIBRARY_MANAGER_CONFIG"] = previous
+            self.assertEqual(result["requested_root_id"], "ingest_alias")
+            self.assertEqual(result["resolved_root_name"], "ingest_root")
+            self.assertEqual(result["root_name"], "ingest_root")
+            self.assertGreater(result["discovered_count"], 0)
+        finally:
+            tmp.cleanup()
+
+    def test_allow_large_scan_permits_threshold_block(self) -> None:
+        result = self._service().preflight(
+            IngestionPreflightRequest(
+                profile="fixture",
+                root_id="ingest_root",
+                compute_hashes=True,
+                large_scan_threshold=1,
+                allow_large_scan=True,
+                sample_limit=10,
+            )
+        )
+        self.assertEqual(result["status"], "ok")
+        self.assertTrue(result["would_exceed_threshold"])
+        self.assertTrue(result["would_run"])
+        self.assertGreater(result["exact_duplicate_count"], 0)
+
+    def test_sample_and_output_limits_are_bounded(self) -> None:
+        result = self._service().preflight(
+            IngestionPreflightRequest(profile="fixture", root_id="ingest_root", compute_hashes=False, sample_limit=2)
+        )
+        self.assertLessEqual(len(result["sample_rows"]), 2)
+        markdown = render_markdown(result)
+        self.assertIn("Ingestion Preflight", markdown)
+        self.assertIn("proposed_processing_states", json.dumps(result, sort_keys=True))
+
+    def test_missing_asset_hashes_table_does_not_crash(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            db_path = Path(tmp.name) / "no_hashes.sqlite"
+            shutil.copy2(self.db_path, db_path)
+            with closing(sqlite3.connect(db_path)) as conn:
+                conn.execute("DROP TABLE asset_hashes")
+                conn.commit()
+            config_path = Path(tmp.name) / "config.json"
+            config_path.write_text(
+                json.dumps(
+                    {
+                        "database": {"production_path": str(db_path), "fixture_path": str(db_path)},
+                        "paths": {"reports_dir": str(Path(tmp.name) / "reports")},
+                        "library_roots": [{"root_id": "ingest_root", "name": "ingest_root", "path": str(self.root), "role": "library"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            previous = os.environ.get("LIBRARY_MANAGER_CONFIG")
+            os.environ["LIBRARY_MANAGER_CONFIG"] = str(config_path)
+            try:
+                result = IngestionPreflightService(ReadOnlySQLite(db_path), config=None).preflight(
+                    IngestionPreflightRequest(profile="fixture", root_id="ingest_root", compute_hashes=False)
+                )
+            finally:
+                if previous is None:
+                    os.environ.pop("LIBRARY_MANAGER_CONFIG", None)
+                else:
+                    os.environ["LIBRARY_MANAGER_CONFIG"] = previous
+            self.assertEqual(result["status"], "ok")
+            self.assertFalse(result["hash_index_available"])
+        finally:
+            tmp.cleanup()
+
+    def test_invalid_root_and_traversal_rejections(self) -> None:
+        service = self._service()
+        invalid = service.preflight(IngestionPreflightRequest(profile="fixture", root_id="missing-root"))
+        self.assertEqual(invalid["status"], "blocked")
+        self.assertTrue(any("not configured" in reason for reason in invalid["blocked_reasons"]))
+        with self.assertRaises(ValueError):
+            IngestionPreflightRequest(profile="fixture", root_id="ingest_root", relative_path="..\\escape").normalized()
+        with self.assertRaises(ValueError):
+            IngestionPreflightRequest(profile="fixture", root_id="ingest_root", relative_path=r"C:\escape").normalized()
+        with self.assertRaises(ValueError):
+            IngestionPreflightRequest(profile="fixture", root_id="ingest_root", relative_path=r"\\server\share").normalized()
+
+    def test_symlink_escape_is_skipped_conservatively_where_testable(self) -> None:
+        class FakeEntry:
+            def __init__(self, name: str, path: Path, *, is_dir: bool = False, is_symlink: bool = False):
+                self.name = name
+                self.path = str(path)
+                self._is_dir = is_dir
+                self._is_symlink = is_symlink
+
+            def is_dir(self, follow_symlinks: bool = False) -> bool:
+                return self._is_dir
+
+            def is_file(self, follow_symlinks: bool = False) -> bool:
+                return not self._is_dir
+
+            def is_symlink(self) -> bool:
+                return self._is_symlink
+
+            def stat(self, follow_symlinks: bool = False):  # pragma: no cover - never called in this test
+                raise OSError("should not stat")
+
+        class FakeScandir:
+            def __init__(self, entries: list[FakeEntry]):
+                self.entries = entries
+
+            def __iter__(self):
+                return iter(self.entries)
+
+            def __enter__(self):
+                return self.entries
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        escape_dir = self.root / "escape"
+
+        def fake_scandir(path):
+            if Path(path) == self.root:
+                return FakeScandir([FakeEntry("escape", escape_dir, is_dir=True, is_symlink=True)])
+            return FakeScandir([])
+
+        with mock.patch("library_manager.ingestion_preflight.os.scandir", side_effect=fake_scandir):
+            result = self._service().preflight(
+                IngestionPreflightRequest(profile="fixture", root_id="ingest_root", compute_hashes=False)
+            )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["conflict_count"], 1)
+        self.assertTrue(any("reparse point" in row["reason"].lower() for row in result["sample_rows"]))
+
+    def test_reports_are_writable_to_json_and_markdown(self) -> None:
+        result = self._service().preflight(
+            IngestionPreflightRequest(profile="fixture", root_id="ingest_root", compute_hashes=False)
+        )
+        json_path = self.repo_root / "reports" / "preflight.json"
+        md_path = self.repo_root / "reports" / "preflight.md"
+        write_ingestion_preflight_report(result, json_path, infer_ingestion_preflight_format(json_path, None))
+        write_ingestion_preflight_report(result, md_path, infer_ingestion_preflight_format(md_path, None))
+        self.assertTrue(json_path.exists())
+        self.assertTrue(md_path.exists())
+        payload = json.loads(json_path.read_text(encoding="utf-8"))
+        self.assertTrue(payload["read_only"])
+        self.assertIn("sample_rows", payload)
+
+    def test_no_database_writes_occur(self) -> None:
+        before = self._count("files")
+        result = self._service().preflight(
+            IngestionPreflightRequest(profile="fixture", root_id="ingest_root", compute_hashes=True)
+        )
+        after = self._count("files")
+        self.assertEqual(before, after)
+        self.assertTrue(result["read_only"])
+        self.assertFalse(result["database_written"])
+
+    def _service(self) -> IngestionPreflightService:
+        return IngestionPreflightService(ReadOnlySQLite(self.db_path), config=self._config())
+
+    def _config(self):
+        payload = {
+            "database": {
+                "production_path": str(self.db_path),
+                "fixture_path": str(self.db_path),
+            },
+            "paths": {
+                "reports_dir": str(self.repo_root / "reports"),
+            },
+            "library_roots": [
+                {
+                    "root_id": "ingest_root",
+                    "name": "ingest_root",
+                    "path": str(self.root),
+                    "role": "library",
+                    "enabled": True,
+                    "order": 0,
+                }
+            ],
+            "providers": [],
+        }
+        from library_manager.config import AppConfig
+
+        return AppConfig.from_dict(payload)
+
+    def _seed_db(self) -> None:
+        keep_path = self.root / "keep.jpg"
+        changed_path = self.root / "changed.jpg"
+        ambiguous_path = self.root / "ambiguous.jpg"
+        unicode_path = self.root / "unicode_ñ.jpg"
+        conflict_path = self.root / "conflict.jpg"
+        keep_stat = keep_path.stat()
+        changed_stat = changed_path.stat()
+        unicode_stat = unicode_path.stat()
+        conflict_stat = conflict_path.stat()
+        ambiguous_stat = ambiguous_path.stat()
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO roots (
+                    root_name, path, role, priority, enabled, face_default,
+                    build_identity_centroids, read_exif_tags, last_config_seen
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "ingest_root",
+                    str(self.root),
+                    "library",
+                    1,
+                    1,
+                    0,
+                    0,
+                    0,
+                    "2026-07-12T00:00:00Z",
+                ),
+            )
+            files = [
+                (9001, keep_path, "keep.jpg", keep_stat.st_size, keep_stat.st_mtime_ns, 1_000, False, "keep.jpg"),
+                (9003, unicode_path, "unicode_ñ.jpg", unicode_stat.st_size, unicode_stat.st_mtime_ns, 3_000, False, "unicode_ñ.jpg"),
+                (9004, conflict_path, "conflict.jpg", conflict_stat.st_size, conflict_stat.st_mtime_ns, 4_000, False, "conflict.jpg"),
+                (9005, conflict_path, "conflict.jpg", conflict_stat.st_size, conflict_stat.st_mtime_ns, 4_000, False, "conflict.jpg"),
+                (9006, self.root / "missing.jpg", "missing.jpg", 500, 5_000, 5_000, True, "missing.jpg"),
+                (9007, self.root / "old" / "ambiguous.jpg", "old/ambiguous.jpg", ambiguous_stat.st_size, ambiguous_stat.st_mtime_ns, 210, False, "ambiguous.jpg"),
+            ]
+            for file_id, path, relative_path, size_bytes, mtime_ns, pixels, missing, filename in files:
+                self._insert_file(
+                    conn,
+                    file_id=file_id,
+                    path=path,
+                    relative_path=relative_path,
+                    size_bytes=size_bytes,
+                    mtime_ns=mtime_ns,
+                    image_pixels=pixels,
+                    missing=missing,
+                    filename=filename,
+                )
+            self._insert_file(
+                conn,
+                file_id=9011,
+                path=self.root / "changed.jpg",
+                relative_path="changed.jpg",
+                size_bytes=max(1, changed_stat.st_size - 1),
+                mtime_ns=max(1, changed_stat.st_mtime_ns - 1_000),
+                image_pixels=0,
+                missing=False,
+                filename="changed.jpg",
+            )
+            self._insert_file(
+                conn,
+                file_id=9012,
+                path=self.root / "old" / "ambiguous.jpg",
+                relative_path="old/ambiguous.jpg",
+                size_bytes=ambiguous_stat.st_size,
+                mtime_ns=ambiguous_stat.st_mtime_ns,
+                image_pixels=ambiguous_stat.st_size,
+                missing=False,
+                filename="ambiguous.jpg",
+            )
+            self._insert_file(
+                conn,
+                file_id=9013,
+                path=self.root / "conflict.jpg",
+                relative_path="conflict.jpg",
+                size_bytes=conflict_stat.st_size,
+                mtime_ns=conflict_stat.st_mtime_ns,
+                image_pixels=conflict_stat.st_size,
+                missing=False,
+                filename="conflict.jpg",
+            )
+            self._insert_file(
+                conn,
+                file_id=9014,
+                path=self.root / "conflict.jpg",
+                relative_path="conflict.jpg",
+                size_bytes=conflict_stat.st_size,
+                mtime_ns=conflict_stat.st_mtime_ns,
+                image_pixels=conflict_stat.st_size,
+                missing=False,
+                filename="conflict.jpg",
+            )
+            hashes = [
+                (9001, "sha256", hashlib.sha256((self.root / "keep.jpg").read_bytes()).hexdigest(), "ok"),
+                (9003, "sha256", hashlib.sha256((self.root / "unicode_ñ.jpg").read_bytes()).hexdigest(), "ok"),
+                (9004, "sha256", hashlib.sha256((self.root / "conflict.jpg").read_bytes()).hexdigest(), "ok"),
+                (9005, "sha256", hashlib.sha256((self.root / "conflict.jpg").read_bytes()).hexdigest(), "ok"),
+                (9011, "sha256", "0" * 64, "ok"),
+                (9012, "sha256", "1" * 64, "ok"),
+            ]
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS asset_hashes (
+                    hash_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    file_id INTEGER NOT NULL,
+                    hash_algorithm TEXT,
+                    content_hash TEXT,
+                    size_bytes INTEGER,
+                    source_mtime_ns INTEGER,
+                    processed_at TEXT,
+                    status TEXT,
+                    error TEXT
+                )
+                """
+            )
+            for file_id, algorithm, content_hash, status in hashes:
+                conn.execute(
+                    """
+                    INSERT INTO asset_hashes (
+                        file_id, hash_algorithm, content_hash, size_bytes, source_mtime_ns, processed_at, status, error
+                    ) VALUES (?, ?, ?, NULL, NULL, ?, ?, NULL)
+                    """,
+                    (
+                        file_id,
+                        algorithm,
+                        content_hash,
+                        "2026-07-12T00:00:00Z",
+                        status,
+                    ),
+                )
+            conn.commit()
+
+    def _insert_file(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        file_id: int,
+        path: Path,
+        relative_path: str,
+        size_bytes: int,
+        mtime_ns: int,
+        image_pixels: int,
+        missing: bool,
+        filename: str,
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO files (
+                file_id, path, root_name, role, priority, phase, relative_path, parent_folder,
+                top_folder, filename, stem, extension, size_bytes, mtime_ns, width, height,
+                image_pixels, ig_timestamp_ms, first_seen, last_seen, last_changed, missing,
+                needs_metadata, needs_face_embedding, needs_image_embedding, needs_tag_normalization,
+                read_error, face_status, face_count, primary_face_score, primary_face_area_ratio,
+                primary_face_center_score, extra_face_count, face_processed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                file_id,
+                str(path),
+                "ingest_root",
+                "library",
+                1,
+                "current",
+                relative_path,
+                str(Path(relative_path).parent) if relative_path else "",
+                str(Path(relative_path).parts[0]) if relative_path and Path(relative_path).parts else "",
+                filename,
+                Path(filename).stem,
+                path.suffix.lower(),
+                size_bytes,
+                mtime_ns,
+                100,
+                100,
+                image_pixels,
+                "2026-07-12T00:00:00Z",
+                "2026-07-12T00:00:00Z",
+                "2026-07-12T00:00:00Z",
+                "2026-07-12T00:00:00Z",
+                1 if missing else 0,
+                0,
+                0,
+                0,
+                0,
+                None,
+                "ready",
+                0,
+                None,
+                None,
+                None,
+                0,
+                None,
+            ),
+        )
+
+    def _write_bytes(self, relative_name: str, content: bytes) -> None:
+        target = self.root / relative_name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+
+    def _service(self) -> IngestionPreflightService:
+        return IngestionPreflightService(ReadOnlySQLite(self.db_path), config=self._config())
+
+    def _config(self):
+        return self._config_with_root("ingest_root", "ingest_root")
+
+    def _config_with_root(self, root_id: str, root_name: str):
+        from library_manager.config import AppConfig
+
+        payload = {
+            "database": {
+                "production_path": str(self.db_path),
+                "fixture_path": str(self.db_path),
+            },
+            "paths": {"reports_dir": str(self.repo_root / "reports")},
+            "library_roots": [
+                {
+                    "root_id": root_id,
+                    "name": root_name,
+                    "path": str(self.root),
+                    "role": "library",
+                    "enabled": True,
+                    "order": 0,
+                }
+            ],
+            "providers": [],
+        }
+        return AppConfig.from_dict(payload)
+
+    def _count(self, table: str) -> int:
+        with sqlite3.connect(self.db_path) as conn:
+            return int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+
+    def _sample_by_name(self, result: dict, filename: str) -> dict:
+        for row in result.get("sample_rows", []):
+            if row.get("filename") == filename:
+                return row
+        raise AssertionError(f"Sample row not found for {filename}")
+
+
+if __name__ == "__main__":
+    unittest.main()

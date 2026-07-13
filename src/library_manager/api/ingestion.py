@@ -1,0 +1,65 @@
+from __future__ import annotations
+
+from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel, Field
+
+from library_manager.config import load_config
+from library_manager.ingestion_preflight import (
+    DEFAULT_LARGE_SCAN_THRESHOLD,
+    DEFAULT_MAX_FILES,
+    DEFAULT_SAMPLE_LIMIT,
+    MAX_FILES,
+    MAX_SAMPLE_LIMIT,
+    IngestionPreflightRequest,
+    IngestionPreflightService,
+)
+
+from .deps import get_db
+from .envelope import envelope
+
+
+router = APIRouter(prefix="/ingestion", tags=["ingestion"])
+
+
+class IngestionPreflightBody(BaseModel):
+    root_id: str
+    relative_path: str | None = None
+    folder: str | None = None
+    recursive: bool = True
+    source_type: str | None = None
+    source_reference: str | None = None
+    compute_hashes: bool = False
+    max_files: int = Field(default=DEFAULT_MAX_FILES, ge=1, le=MAX_FILES)
+    large_scan_threshold: int = Field(default=DEFAULT_LARGE_SCAN_THRESHOLD, ge=0)
+    allow_large_scan: bool = False
+    sample_limit: int = Field(default=DEFAULT_SAMPLE_LIMIT, ge=1, le=MAX_SAMPLE_LIMIT)
+
+    def to_domain(self, profile: str) -> IngestionPreflightRequest:
+        return IngestionPreflightRequest(
+            profile=profile,
+            root_id=self.root_id,
+            relative_path=self.relative_path,
+            folder=self.folder,
+            recursive=self.recursive,
+            source_type=self.source_type,
+            source_reference=self.source_reference,
+            compute_hashes=self.compute_hashes,
+            max_files=self.max_files,
+            large_scan_threshold=self.large_scan_threshold,
+            allow_large_scan=self.allow_large_scan,
+            sample_limit=self.sample_limit,
+        )
+
+
+@router.post("/preflight")
+def ingestion_preflight(
+    body: IngestionPreflightBody,
+    profile: str = Query("production", pattern="^(production|fixture)$"),
+):
+    service = IngestionPreflightService(get_db(profile), config=load_config())
+    try:
+        result = service.preflight(body.to_domain(profile))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return envelope(result)
+
