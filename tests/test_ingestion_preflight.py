@@ -178,9 +178,9 @@ class IngestionPreflightTests(unittest.TestCase):
                     "content_hash": None,
                 }
 
-        with mock.patch.object(service, "_iter_discovered_files", side_effect=iterator), mock.patch(
-            "library_manager.ingestion_preflight._hash_file", side_effect=AssertionError("hashing should not run")
-        ):
+        with mock.patch.object(service, "_iter_discovered_files", side_effect=iterator), mock.patch.object(
+            service, "_missing_rows", side_effect=AssertionError("missing rows should not be assessed")
+        ), mock.patch("library_manager.ingestion_preflight._hash_file", side_effect=AssertionError("hashing should not run")):
             result = service.preflight(
                 IngestionPreflightRequest(
                     profile="fixture",
@@ -194,6 +194,10 @@ class IngestionPreflightTests(unittest.TestCase):
         self.assertEqual(result["status"], "blocked")
         self.assertTrue(result["would_exceed_threshold"])
         self.assertFalse(result["would_run"])
+        self.assertTrue(result["missing_assessment_complete"] is False)
+        self.assertIsNone(result["missing_count"])
+        self.assertEqual(result["missing_rows"], [])
+        self.assertTrue(result["discovered_count_is_lower_bound"])
         self.assertEqual(result["discovered_count"], 11)
         self.assertEqual(result["retained_count"], 3)
         self.assertEqual(len(result["sample_rows"]), 3)
@@ -213,6 +217,9 @@ class IngestionPreflightTests(unittest.TestCase):
         self.assertEqual(result["threshold"], 0)
         self.assertEqual(result["status"], "blocked")
         self.assertTrue(result["would_exceed_threshold"])
+        self.assertFalse(result["missing_assessment_complete"])
+        self.assertIsNone(result["missing_count"])
+        self.assertTrue(result["discovered_count_is_lower_bound"])
         self.assertEqual(result["discovered_count"], 1)
 
     def test_streaming_iterator_stops_at_threshold_plus_one_before_hashing(self) -> None:
@@ -255,6 +262,9 @@ class IngestionPreflightTests(unittest.TestCase):
         self.assertEqual(seen["count"], 6)
         self.assertFalse(result["would_run"])
         self.assertTrue(result["would_exceed_threshold"])
+        self.assertFalse(result["missing_assessment_complete"])
+        self.assertIsNone(result["missing_count"])
+        self.assertTrue(result["discovered_count_is_lower_bound"])
 
     def test_hash_match_queries_are_bounded_in_batches(self) -> None:
         service = self._service()
@@ -356,8 +366,12 @@ class IngestionPreflightTests(unittest.TestCase):
         self.assertTrue(result["scan_capped"])
         self.assertFalse(result["would_exceed_threshold"])
         self.assertEqual(result["retained_count"], 3)
-        self.assertEqual(result["discovered_count"], 4)
+        self.assertEqual(result["discovered_count"], 20)
         self.assertEqual(len(result["sample_rows"]), 3)
+        self.assertFalse(result["missing_assessment_complete"])
+        self.assertIsNone(result["missing_count"])
+        self.assertEqual(result["missing_rows"], [])
+        self.assertFalse(result["discovered_count_is_lower_bound"])
 
     def test_capped_scan_reports_partial_counts(self) -> None:
         service = self._service()
@@ -394,8 +408,136 @@ class IngestionPreflightTests(unittest.TestCase):
         self.assertEqual(result["status"], "partially_available")
         self.assertTrue(result["scan_capped"])
         self.assertEqual(result["retained_count"], 2)
-        self.assertEqual(result["discovered_count"], 3)
+        self.assertEqual(result["discovered_count"], 8)
         self.assertTrue(any("processing cap" in warning for warning in result["warnings"]))
+        self.assertFalse(result["missing_assessment_complete"])
+        self.assertIsNone(result["missing_count"])
+        self.assertEqual(result["missing_rows"], [])
+        self.assertFalse(result["discovered_count_is_lower_bound"])
+
+    def test_complete_small_scans_report_genuinely_missing_files(self) -> None:
+        result = self._service().preflight(
+            IngestionPreflightRequest(profile="fixture", root_id="ingest_root", compute_hashes=False, sample_limit=10)
+        )
+        self.assertTrue(result["missing_assessment_complete"])
+        self.assertIsInstance(result["missing_count"], int)
+        self.assertGreaterEqual(result["missing_count"], 1)
+        self.assertTrue(any(row["relative_path"] == "missing.jpg" for row in result["missing_rows"]))
+        self.assertFalse(result["discovered_count_is_lower_bound"])
+
+    def test_threshold_blocked_scans_do_not_execute_missing_query(self) -> None:
+        service = self._service()
+
+        def iterator(*args, **kwargs):
+            for index in range(5):
+                yield {
+                    "path": str(self.root / f"blocked_{index}.jpg"),
+                    "relative_path": None,
+                    "filename": f"blocked_{index}.jpg",
+                    "extension": ".jpg",
+                    "size_bytes": 10,
+                    "mtime_ns": 40_000 + index,
+                    "supported": True,
+                    "readable": True,
+                    "classification": None,
+                    "reason": "",
+                    "hash_needed": False,
+                    "hash_algorithm": None,
+                    "content_hash": None,
+                }
+
+        with mock.patch.object(service, "_iter_discovered_files", side_effect=iterator), mock.patch.object(
+            service, "_missing_rows", side_effect=AssertionError("missing rows should not be queried")
+        ):
+            result = service.preflight(
+                IngestionPreflightRequest(
+                    profile="fixture",
+                    root_id="ingest_root",
+                    compute_hashes=False,
+                    large_scan_threshold=1,
+                    sample_limit=5,
+                )
+            )
+        self.assertEqual(result["status"], "blocked")
+        self.assertFalse(result["missing_assessment_complete"])
+        self.assertIsNone(result["missing_count"])
+        self.assertEqual(result["missing_rows"], [])
+
+    def test_discovery_cap_marks_missing_assessment_incomplete(self) -> None:
+        service = self._service()
+
+        def iterator(*args, **kwargs):
+            for index in range(10):
+                yield {
+                    "path": str(self.root / f"cap_{index}.jpg"),
+                    "relative_path": None,
+                    "filename": f"cap_{index}.jpg",
+                    "extension": ".jpg",
+                    "size_bytes": 10,
+                    "mtime_ns": 50_000 + index,
+                    "supported": True,
+                    "readable": True,
+                    "classification": None,
+                    "reason": "",
+                    "hash_needed": False,
+                    "hash_algorithm": None,
+                    "content_hash": None,
+                }
+
+        with mock.patch.object(service, "_iter_discovered_files", side_effect=iterator), mock.patch(
+            "library_manager.ingestion_preflight.MAX_DISCOVERY_COUNT", 3
+        ), mock.patch.object(service, "_missing_rows", side_effect=AssertionError("missing rows should not be queried")):
+            result = service.preflight(
+                IngestionPreflightRequest(
+                    profile="fixture",
+                    root_id="ingest_root",
+                    compute_hashes=False,
+                    allow_large_scan=True,
+                )
+            )
+        self.assertEqual(result["status"], "partially_available")
+        self.assertFalse(result["missing_assessment_complete"])
+        self.assertIsNone(result["missing_count"])
+        self.assertEqual(result["missing_rows"], [])
+        self.assertTrue(result["discovered_count_is_lower_bound"])
+        self.assertIsNone(result["would_exceed_threshold"])
+
+    def test_lower_bound_counts_and_threshold_unknown_state_are_serialized(self) -> None:
+        service = self._service()
+
+        def iterator(*args, **kwargs):
+            for index in range(10):
+                yield {
+                    "path": str(self.root / f"unknown_{index}.jpg"),
+                    "relative_path": None,
+                    "filename": f"unknown_{index}.jpg",
+                    "extension": ".jpg",
+                    "size_bytes": 10,
+                    "mtime_ns": 60_000 + index,
+                    "supported": True,
+                    "readable": True,
+                    "classification": None,
+                    "reason": "",
+                    "hash_needed": False,
+                    "hash_algorithm": None,
+                    "content_hash": None,
+                }
+
+        with mock.patch.object(service, "_iter_discovered_files", side_effect=iterator), mock.patch(
+            "library_manager.ingestion_preflight.MAX_DISCOVERY_COUNT", 3
+        ):
+            result = service.preflight(
+                IngestionPreflightRequest(
+                    profile="fixture",
+                    root_id="ingest_root",
+                    compute_hashes=False,
+                    allow_large_scan=True,
+                )
+            )
+        self.assertTrue(result["discovered_count_is_lower_bound"])
+        self.assertFalse(result["missing_assessment_complete"])
+        self.assertIsNone(result["missing_count"])
+        self.assertIsNone(result["would_exceed_threshold"])
 
     def test_small_subfolder_uses_scope_limited_queries(self) -> None:
         service = self._service()

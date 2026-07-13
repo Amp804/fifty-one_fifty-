@@ -164,12 +164,6 @@ class IngestionPreflightService:
                 )
                 scan_ms = round((perf_counter() - scan_started) * 1000.0, 3)
                 classification_counts = self._classification_counts(retained_rows)
-                missing_rows = self._missing_rows(
-                    resolved_root_name,
-                    normalized.relative_path,
-                    normalized.recursive,
-                    retained_rows,
-                )
                 return self._result_payload(
                     normalized,
                     root=root,
@@ -181,11 +175,15 @@ class IngestionPreflightService:
                     hash_eligible_count=len(hash_candidates),
                     supported_count=sum(1 for row in retained_rows if row["supported"]),
                     classification_counts=classification_counts,
-                    missing_rows=missing_rows,
+                    missing_rows=[],
+                    missing_count=None,
+                    missing_assessment_complete=False,
                     sample_rows=self._sample_rows(retained_rows, normalized.sample_limit),
                     threshold=threshold,
                     would_exceed_threshold=True,
                     would_run=False,
+                    threshold_assessment_complete=True,
+                    discovered_count_is_lower_bound=True,
                     hash_index_available=hash_index_available,
                     preferred_hash_algorithm=preferred_hash_algorithm,
                     started=started,
@@ -197,8 +195,6 @@ class IngestionPreflightService:
                 )
             if discovered_count > normalized.max_files:
                 processing_capped = True
-                if normalized.allow_large_scan:
-                    break
                 continue
             info = self._build_discovered_row(
                 discovered,
@@ -212,15 +208,31 @@ class IngestionPreflightService:
         scan_ms = round((perf_counter() - scan_started) * 1000.0, 3)
 
         retained_count = len(retained_rows)
-        would_exceed_threshold = discovered_count > threshold
         hash_started = perf_counter()
         if normalized.compute_hashes:
             self._apply_hashes(retained_rows, preferred_hash_algorithm, resolved_root_name)
         hash_ms = round((perf_counter() - hash_started) * 1000.0, 3)
 
         classification_counts = self._classification_counts(retained_rows)
-        missing_rows = self._missing_rows(resolved_root_name, normalized.relative_path, normalized.recursive, retained_rows)
         supported_count = sum(1 for row in retained_rows if row["supported"])
+        discovery_complete = not discovery_capped
+        threshold_assessment_complete = bool(discovery_complete or discovered_count > threshold)
+        would_exceed_threshold: bool | None
+        if threshold_assessment_complete:
+            would_exceed_threshold = discovered_count > threshold
+        else:
+            would_exceed_threshold = None
+        missing_assessment_complete = discovery_complete and not processing_capped
+        missing_rows: list[dict[str, Any]] = []
+        missing_count: int | None = None
+        if missing_assessment_complete:
+            missing_rows = self._missing_rows(
+                resolved_root_name,
+                normalized.relative_path,
+                normalized.recursive,
+                retained_rows,
+            )
+            missing_count = len(missing_rows)
         status = "ok"
         if processing_capped or discovery_capped or (normalized.compute_hashes and not hash_index_available):
             status = "partially_available"
@@ -228,13 +240,17 @@ class IngestionPreflightService:
             warnings.append(
                 f"max_files processing cap reached at {normalized.max_files}; only the retained subset was classified and eligible for hashing."
             )
+            warnings.append(
+                "Missing files were not assessed because discovery retained only a bounded subset of the scope."
+            )
         if discovery_capped:
             warnings.append(
                 f"Discovery hard cap reached at {MAX_DISCOVERY_COUNT}; counts may be incomplete for the full scope."
             )
+            warnings.append("Missing files were not assessed because filesystem discovery ended before the scope was complete.")
         if not hash_index_available and normalized.compute_hashes:
             warnings.append("Exact duplicate detection is partially available because asset_hashes is missing.")
-        if would_exceed_threshold and not normalized.allow_large_scan:
+        if would_exceed_threshold is True and not normalized.allow_large_scan:
             warnings.extend(
                 [
                     f"Discovered candidate count {discovered_count} exceeds large_scan_threshold={threshold}.",
@@ -242,6 +258,10 @@ class IngestionPreflightService:
                 ]
             )
             status = "blocked"
+        if would_exceed_threshold is None and normalized.allow_large_scan and processing_capped:
+            warnings.append(
+                "Threshold assessment is incomplete because the retained processing cap was reached before the tree could be fully counted."
+            )
 
         payload = self._result_payload(
             normalized,
@@ -255,10 +275,14 @@ class IngestionPreflightService:
             supported_count=supported_count,
             classification_counts=classification_counts,
             missing_rows=missing_rows,
+            missing_count=missing_count,
+            missing_assessment_complete=missing_assessment_complete,
             sample_rows=self._sample_rows(retained_rows, normalized.sample_limit),
             threshold=threshold,
             would_exceed_threshold=would_exceed_threshold,
             would_run=not would_exceed_threshold or normalized.allow_large_scan,
+            threshold_assessment_complete=threshold_assessment_complete,
+            discovered_count_is_lower_bound=not discovery_complete,
             hash_index_available=hash_index_available,
             preferred_hash_algorithm=preferred_hash_algorithm,
             started=started,
@@ -787,10 +811,14 @@ class IngestionPreflightService:
         supported_count: int,
         classification_counts: dict[str, int],
         missing_rows: list[dict[str, Any]],
+        missing_count: int | None,
+        missing_assessment_complete: bool,
         sample_rows: list[dict[str, Any]],
         threshold: int,
-        would_exceed_threshold: bool,
+        would_exceed_threshold: bool | None,
         would_run: bool,
+        threshold_assessment_complete: bool,
+        discovered_count_is_lower_bound: bool,
         hash_index_available: bool,
         preferred_hash_algorithm: str,
         requested_root_id: str,
@@ -830,14 +858,17 @@ class IngestionPreflightService:
             "unsupported_count": counts.get("unsupported", 0),
             "unreadable_count": counts.get("unreadable", 0),
             "conflict_count": counts.get("path_conflict", 0),
-            "missing_count": len(missing_rows),
+            "missing_count": missing_count,
+            "missing_assessment_complete": missing_assessment_complete,
             "requires_hash_count": counts.get("requires_hash_for_classification", 0),
             "threshold": threshold,
             "would_exceed_threshold": would_exceed_threshold,
+            "threshold_assessment_complete": threshold_assessment_complete,
+            "discovered_count_is_lower_bound": discovered_count_is_lower_bound,
             "would_run": would_run,
             "classification_counts": counts,
             "sample_rows": sample_rows,
-            "missing_rows": missing_rows[: request.sample_limit],
+            "missing_rows": missing_rows[: request.sample_limit] if missing_assessment_complete else [],
             "warnings": warnings,
             "blocked_reasons": blocked_reasons,
             "proposed_processing_states": list(PROPOSED_PROCESSING_STATES),
@@ -861,6 +892,10 @@ class IngestionPreflightService:
                 "new_count": counts.get("new", 0),
                 "changed_count": counts.get("changed_at_existing_path", 0) + counts.get("possible_replacement", 0),
                 "exact_duplicate_count": counts.get("exact_duplicate_existing_file", 0),
+                "missing_assessment_complete": missing_assessment_complete,
+                "missing_count": missing_count,
+                "discovered_count_is_lower_bound": discovered_count_is_lower_bound,
+                "threshold_assessment_complete": threshold_assessment_complete,
             },
             "timing_ms": {
                 "total": round((perf_counter() - started) * 1000.0, 3),
@@ -912,10 +947,13 @@ class IngestionPreflightService:
             "unsupported_count": 0,
             "unreadable_count": 0,
             "conflict_count": 0,
-            "missing_count": 0,
+            "missing_count": None,
+            "missing_assessment_complete": False,
             "requires_hash_count": 0,
             "threshold": _normalized_nonnegative_int(request.large_scan_threshold, DEFAULT_LARGE_SCAN_THRESHOLD),
             "would_exceed_threshold": False,
+            "threshold_assessment_complete": False,
+            "discovered_count_is_lower_bound": False,
             "would_run": False,
             "classification_counts": {},
             "sample_rows": [],
@@ -970,9 +1008,12 @@ def render_markdown(result: dict[str, Any]) -> str:
         f"- unreadable_count: `{result.get('unreadable_count')}`",
         f"- conflict_count: `{result.get('conflict_count')}`",
         f"- missing_count: `{result.get('missing_count')}`",
+        f"- missing_assessment_complete: `{result.get('missing_assessment_complete')}`",
         f"- requires_hash_count: `{result.get('requires_hash_count')}`",
         f"- threshold: `{result.get('threshold')}`",
         f"- would_exceed_threshold: `{result.get('would_exceed_threshold')}`",
+        f"- threshold_assessment_complete: `{result.get('threshold_assessment_complete')}`",
+        f"- discovered_count_is_lower_bound: `{result.get('discovered_count_is_lower_bound')}`",
         f"- would_run: `{result.get('would_run')}`",
         "",
         "## Warnings",

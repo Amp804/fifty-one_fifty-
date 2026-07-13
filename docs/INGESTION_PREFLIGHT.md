@@ -69,6 +69,10 @@ The service separates:
 
 This means the default `large_scan_threshold=50000` remains meaningful even when `max_files` is lower. Large scopes can be detected without retaining every row in memory, and small scopes can still complete normally. Canonical SQLite root names are used for file and hash lookups after the configured root is resolved.
 
+Missing-file assessment is only reported when the filesystem scope was fully discovered and the retained rows cover every discovered path needed for comparison. In incomplete scans, `missing_assessment_complete=false`, `missing_count` is null, `missing_rows` is empty, and `discovered_count_is_lower_bound=true` when traversal stopped early.
+
+When `allow_large_scan` is set but the scan still hits the retained-row cap before the tree is fully discovered, threshold status may be reported as unknown instead of falsely claiming the tree did not exceed the threshold.
+
 ## Output
 
 The response includes:
