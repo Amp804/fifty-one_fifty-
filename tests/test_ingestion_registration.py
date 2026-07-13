@@ -3,11 +3,13 @@ from __future__ import annotations
 from contextlib import closing
 import json
 import os
+import subprocess
 import shutil
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+import sys
 from unittest import mock
 
 from fastapi.testclient import TestClient
@@ -30,6 +32,7 @@ class IngestionRegistrationTests(unittest.TestCase):
         self.repo_root = Path(self.tmp.name)
         self.root = self.repo_root / "ingest_root"
         self.confirmation = REGISTRATION_CONFIRMATION_TOKEN
+        self.tok = self.confirmation
         self.root.mkdir()
         (self.root / "nested").mkdir()
         self._write_bytes("keep.jpg", b"keep-image-bytes")
@@ -91,15 +94,74 @@ class IngestionRegistrationTests(unittest.TestCase):
         self.assertFalse(payload["apply_requested"])
         self.assertTrue(payload["dry_run"])
         self.assertFalse(payload["database_written"])
+        self.assertFalse(payload["applied_noop"])
+        self.assertFalse(payload["write_transaction_executed"])
+        self.assertTrue(payload["schema_compatible"])
         self.assertEqual(payload["proposed_insert_count"], 3)
         self.assertEqual(payload["inserted_count"], 0)
         self.assertEqual(self._count("files"), self.file_count_before)
+
+    def test_service_apply_requires_nonempty_scope(self) -> None:
+        result = self._service().register(
+            IngestionRegistrationRequest(
+                profile="fixture",
+                root_id="ingest_root",
+                apply=True,
+                confirmation_token=self.tok,
+            )
+        )
+        self.assertEqual(result["status"], "blocked")
+        self.assertFalse(result["database_written"])
+        self.assertFalse(result["write_transaction_executed"])
+        self.assertTrue(any("nonempty relative_path" in reason for reason in result["blocked_reasons"]))
+        self.assertEqual(self._count("files"), self.file_count_before)
+
+    def test_api_apply_requires_nonempty_scope(self) -> None:
+        client = TestClient(create_app())
+        response = client.post(
+            "/ingestion/register?profile=fixture",
+            json={
+                "root_id": "ingest_root",
+                "apply": True,
+                "confirmation_token": self.confirmation,
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()["data"]
+        self.assertEqual(payload["status"], "blocked")
+        self.assertFalse(payload["database_written"])
+        self.assertTrue(any("nonempty relative_path" in reason for reason in payload["blocked_reasons"]))
+
+    def test_cli_apply_requires_nonempty_scope(self) -> None:
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).resolve().parents[1] / "tools" / "register_ingestion.py"),
+                "--profile",
+                "fixture",
+                "--root-id",
+                "ingest_root",
+                "--apply",
+                "--confirmation-token",
+                self.confirmation,
+                "--summary",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            env={**os.environ, "LIBRARY_MANAGER_CONFIG": str(self.config_path)},
+        )
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["status"], "blocked")
+        self.assertFalse(payload["database_written"])
+        self.assertTrue(any("nonempty relative_path" in reason for reason in payload["blocked_reasons"]))
 
     def test_apply_requires_exact_confirmation(self) -> None:
         result = self._service().register(
             IngestionRegistrationRequest(
                 profile="fixture",
                 root_id="ingest_root",
+                relative_path="nested",
                 apply=True,
                 confirmation_token="WRONG_TOKEN",
             )
@@ -115,7 +177,7 @@ class IngestionRegistrationTests(unittest.TestCase):
             IngestionRegistrationRequest(
                 profile="fixture",
                 root_id="ingest_root",
-                confirmation_token=self.confirmation,
+                confirmation_token=self.tok,
             )
         )
         self.assertTrue(result["confirmation_valid"])
@@ -132,30 +194,47 @@ class IngestionRegistrationTests(unittest.TestCase):
             IngestionRegistrationRequest(
                 profile="fixture",
                 root_id="ingest_root",
+                relative_path="nested",
                 apply=True,
-                confirmation_token=self.confirmation,
+                confirmation_token=self.tok,
+                requested_by="tester",
+                reason="fixture smoke",
+                source_type="manual",
+                source_reference="fixture-batch-1",
                 sample_limit=10,
             )
         )
         self.assertEqual(result["status"], "ok")
         self.assertTrue(result["confirmation_valid"])
         self.assertTrue(result["database_written"])
-        self.assertEqual(result["proposed_insert_count"], 3)
-        self.assertEqual(result["inserted_count"], 3)
-        self.assertEqual(len(result["inserted_file_ids"]), 3)
-        self.assertEqual(self._count("files"), before + 3)
+        self.assertFalse(result["applied_noop"])
+        self.assertTrue(result["write_transaction_executed"])
+        self.assertEqual(result["proposed_insert_count"], 1)
+        self.assertEqual(result["inserted_count"], 1)
+        self.assertEqual(len(result["inserted_file_ids"]), 1)
+        self.assertEqual(result["requested_by"], "tester")
+        self.assertEqual(result["reason"], "fixture smoke")
+        self.assertEqual(result["source_type"], "manual")
+        self.assertEqual(result["source_reference"], "fixture-batch-1")
+        self.assertEqual(self._count("files"), before + 1)
         self.assertEqual(self._count("face_embeddings"), before_embeddings)
         self.assertEqual(self._count_where("files", "filename = 'changed.jpg'"), 1)
         self.assertEqual(self._count_where("files", "filename = 'keep.jpg'"), 1)
         self.assertEqual(self._count_where("files", "filename = 'unsupported.txt'"), 0)
+        self.assertTrue(any(row["filename"] == "nested_keep.jpg" for row in result["inserted_rows"]))
+        self.assertTrue(result["processing_gap_rows"])
+        self.assertTrue(all("search_processing_status" in row for row in result["processing_gap_rows"]))
+        self.assertTrue(all(row.get("needs_metadata") == 1 for row in result["processing_gap_rows"]))
+        self.assertTrue(all("needs_face_embedding" in row and "needs_image_embedding" in row for row in result["processing_gap_rows"]))
 
     def test_rerunning_same_registration_inserts_zero_duplicates(self) -> None:
         first = self._service().register(
             IngestionRegistrationRequest(
                 profile="fixture",
                 root_id="ingest_root",
+                relative_path="nested",
                 apply=True,
-                confirmation_token=self.confirmation,
+                confirmation_token=self.tok,
                 sample_limit=10,
             )
         )
@@ -163,15 +242,20 @@ class IngestionRegistrationTests(unittest.TestCase):
             IngestionRegistrationRequest(
                 profile="fixture",
                 root_id="ingest_root",
+                relative_path="nested",
                 apply=True,
-                confirmation_token=self.confirmation,
+                confirmation_token=self.tok,
                 sample_limit=10,
             )
         )
-        self.assertEqual(first["inserted_count"], 3)
+        self.assertEqual(first["inserted_count"], 1)
         self.assertEqual(second["proposed_insert_count"], 0)
         self.assertEqual(second["inserted_count"], 0)
         self.assertFalse(second["database_written"])
+        self.assertFalse(second["dry_run"])
+        self.assertTrue(second["applied_noop"])
+        self.assertFalse(second["write_transaction_executed"])
+        self.assertTrue(second["read_only"])
 
     def test_toctou_recheck_skips_rows_that_appeared_since_preview(self) -> None:
         service = self._service()
@@ -221,11 +305,11 @@ class IngestionRegistrationTests(unittest.TestCase):
         with unittest.mock.patch.object(service, "_inspect_scope", return_value=inspection):
             result = service.register(
                 IngestionRegistrationRequest(
-                    profile="fixture",
-                    root_id="ingest_root",
-                    relative_path="nested",
-                    apply=True,
-                    confirmation_token=self.confirmation,
+                profile="fixture",
+                root_id="ingest_root",
+                relative_path="nested",
+                apply=True,
+                confirmation_token=self.tok,
                     sample_limit=5,
                 )
             )
@@ -234,6 +318,155 @@ class IngestionRegistrationTests(unittest.TestCase):
         self.assertEqual(result["inserted_count"], 0)
         self.assertEqual(result["skipped_existing_count"], 1)
         self.assertFalse(result["database_written"])
+        self.assertFalse(result["dry_run"])
+        self.assertTrue(result["applied_noop"])
+        self.assertTrue(result["write_transaction_executed"])
+
+    def test_changed_file_is_skipped_before_write(self) -> None:
+        service = self._service()
+        inspection = service._inspect_scope(
+            IngestionRegistrationRequest(
+                profile="fixture",
+                root_id="ingest_root",
+                relative_path="nested",
+                sample_limit=5,
+            ).to_preflight_request()
+        )
+        target = self.root / "nested" / "nested_keep.jpg"
+        target.write_bytes(b"changed-after-preflight")
+        with unittest.mock.patch.object(service, "_inspect_scope", return_value=inspection):
+            result = service.register(
+                IngestionRegistrationRequest(
+                profile="fixture",
+                root_id="ingest_root",
+                relative_path="nested",
+                apply=True,
+                confirmation_token=self.tok,
+                sample_limit=5,
+            )
+        )
+        self.assertEqual(result["status"], "partially_available")
+        self.assertEqual(result["skipped_changed_count"], 1)
+        self.assertEqual(result["skipped_missing_count"], 0)
+        self.assertEqual(result["inserted_count"], 0)
+        self.assertFalse(result["write_transaction_executed"])
+        self.assertFalse(result["database_written"])
+        self.assertFalse(result["dry_run"])
+        self.assertTrue(result["applied_noop"])
+
+    def test_missing_file_is_skipped_before_write(self) -> None:
+        service = self._service()
+        inspection = service._inspect_scope(
+            IngestionRegistrationRequest(
+                profile="fixture",
+                root_id="ingest_root",
+                relative_path="nested",
+                sample_limit=5,
+            ).to_preflight_request()
+        )
+        target = self.root / "nested" / "nested_keep.jpg"
+        target.unlink()
+        with unittest.mock.patch.object(service, "_inspect_scope", return_value=inspection):
+            result = service.register(
+                IngestionRegistrationRequest(
+                    profile="fixture",
+                    root_id="ingest_root",
+                    relative_path="nested",
+                    apply=True,
+                    confirmation_token=self.tok,
+                    sample_limit=5,
+                )
+            )
+        self.assertEqual(result["status"], "partially_available")
+        self.assertEqual(result["skipped_missing_count"], 1)
+        self.assertEqual(result["skipped_changed_count"], 0)
+        self.assertEqual(result["inserted_count"], 0)
+        self.assertFalse(result["write_transaction_executed"])
+        self.assertFalse(result["database_written"])
+        self.assertFalse(result["dry_run"])
+        self.assertTrue(result["applied_noop"])
+
+    def test_schema_guard_blocks_missing_required_column(self) -> None:
+        tmp, db_path, _root, config_path = self._create_guard_fixture(missing_tag_normalization=True)
+        previous_config = os.environ.get("LIBRARY_MANAGER_CONFIG")
+        os.environ["LIBRARY_MANAGER_CONFIG"] = str(config_path)
+        try:
+            service = ControlledFileRegistrationService(ReadOnlySQLite(db_path), config=None)
+            result = service.register(
+                IngestionRegistrationRequest(
+                    profile="fixture",
+                    root_id="ingest_root",
+                    relative_path="nested",
+                    apply=True,
+                    confirmation_token=self.tok,
+                )
+            )
+            self.assertEqual(result["status"], "blocked")
+            self.assertFalse(result["database_written"])
+            self.assertFalse(result["write_transaction_executed"])
+            self.assertFalse(result["schema_compatible"])
+            self.assertIn("needs_tag_normalization", result["missing_required_columns"])
+        finally:
+            if previous_config is None:
+                os.environ.pop("LIBRARY_MANAGER_CONFIG", None)
+            else:
+                os.environ["LIBRARY_MANAGER_CONFIG"] = previous_config
+            tmp.cleanup()
+
+    def test_schema_guard_blocks_incompatible_file_id_generation(self) -> None:
+        tmp, db_path, _root, config_path = self._create_guard_fixture(bad_file_id=True)
+        previous_config = os.environ.get("LIBRARY_MANAGER_CONFIG")
+        os.environ["LIBRARY_MANAGER_CONFIG"] = str(config_path)
+        try:
+            service = ControlledFileRegistrationService(ReadOnlySQLite(db_path), config=None)
+            result = service.register(
+                IngestionRegistrationRequest(
+                    profile="fixture",
+                    root_id="ingest_root",
+                    relative_path="nested",
+                    apply=True,
+                    confirmation_token=self.tok,
+                )
+            )
+            self.assertEqual(result["status"], "blocked")
+            self.assertFalse(result["database_written"])
+            self.assertFalse(result["write_transaction_executed"])
+            self.assertFalse(result["schema_compatible"])
+            self.assertFalse(result["file_id_generation_supported"])
+            self.assertTrue(any(item.get("column") == "file_id" for item in result["incompatible_columns"]))
+        finally:
+            if previous_config is None:
+                os.environ.pop("LIBRARY_MANAGER_CONFIG", None)
+            else:
+                os.environ["LIBRARY_MANAGER_CONFIG"] = previous_config
+            tmp.cleanup()
+
+    def test_schema_guard_blocks_incompatible_default_behavior(self) -> None:
+        tmp, db_path, _root, config_path = self._create_guard_fixture(bad_default_value=2)
+        previous_config = os.environ.get("LIBRARY_MANAGER_CONFIG")
+        os.environ["LIBRARY_MANAGER_CONFIG"] = str(config_path)
+        try:
+            service = ControlledFileRegistrationService(ReadOnlySQLite(db_path), config=None)
+            result = service.register(
+                IngestionRegistrationRequest(
+                    profile="fixture",
+                    root_id="ingest_root",
+                    relative_path="nested",
+                    apply=True,
+                    confirmation_token=self.tok,
+                )
+            )
+            self.assertEqual(result["status"], "blocked")
+            self.assertFalse(result["database_written"])
+            self.assertFalse(result["write_transaction_executed"])
+            self.assertFalse(result["schema_compatible"])
+            self.assertTrue(result["incompatible_columns"])
+        finally:
+            if previous_config is None:
+                os.environ.pop("LIBRARY_MANAGER_CONFIG", None)
+            else:
+                os.environ["LIBRARY_MANAGER_CONFIG"] = previous_config
+            tmp.cleanup()
 
     def test_rolls_back_on_injected_failure(self) -> None:
         service = self._service()
@@ -242,7 +475,7 @@ class IngestionRegistrationTests(unittest.TestCase):
 
         def flaky_shape(row, *, root, root_defaults, resolved_root_name):
             shaped = original(row, root=root, root_defaults=root_defaults, resolved_root_name=resolved_root_name)
-            if shaped["filename"] == "new_only.jpg":
+            if shaped["filename"] == "nested_keep.jpg":
                 shaped["path"] = None
             return shaped
 
@@ -252,8 +485,9 @@ class IngestionRegistrationTests(unittest.TestCase):
                     IngestionRegistrationRequest(
                         profile="fixture",
                         root_id="ingest_root",
+                        relative_path="nested",
                         apply=True,
-                        confirmation_token=self.confirmation,
+                        confirmation_token=self.tok,
                     )
                 )
         self.assertEqual(self._count("files"), before)
@@ -480,6 +714,101 @@ class IngestionRegistrationTests(unittest.TestCase):
 
     def _file_stat(self, relative: str):
         return (self.root / relative).stat()
+
+    def _create_guard_fixture(
+        self,
+        *,
+        missing_tag_normalization: bool = False,
+        bad_file_id: bool = False,
+        bad_default_value: int | None = None,
+    ):
+        tmp = tempfile.TemporaryDirectory()
+        repo_root = Path(tmp.name)
+        root = repo_root / "ingest_root"
+        (root / "nested").mkdir(parents=True)
+        (root / "nested" / "new_only.jpg").write_bytes(b"guard-image-bytes")
+        db_path = repo_root / "guard.sqlite"
+        file_id_decl = "TEXT PRIMARY KEY" if bad_file_id else "INTEGER PRIMARY KEY"
+        needs_metadata_default = bad_default_value if bad_default_value is not None else 0
+        needs_tag_default = bad_default_value if bad_default_value is not None else 0
+        needs_tag_column = "" if missing_tag_normalization else f", needs_tag_normalization INTEGER DEFAULT {needs_tag_default}"
+        with closing(sqlite3.connect(db_path)) as conn:
+            conn.executescript(
+                f"""
+                CREATE TABLE roots (
+                    root_name TEXT PRIMARY KEY,
+                    path TEXT,
+                    role TEXT,
+                    priority INTEGER,
+                    enabled INTEGER,
+                    face_default INTEGER,
+                    build_identity_centroids INTEGER,
+                    read_exif_tags INTEGER,
+                    last_config_seen TEXT
+                );
+                CREATE TABLE files (
+                    file_id {file_id_decl},
+                    path TEXT NOT NULL,
+                    root_name TEXT,
+                    role TEXT,
+                    priority INTEGER,
+                    phase TEXT,
+                    relative_path TEXT,
+                    parent_folder TEXT,
+                    top_folder TEXT,
+                    filename TEXT,
+                    stem TEXT,
+                    extension TEXT,
+                    size_bytes INTEGER,
+                    mtime_ns INTEGER,
+                    missing INTEGER DEFAULT 0,
+                    needs_metadata INTEGER DEFAULT {needs_metadata_default},
+                    needs_face_embedding INTEGER DEFAULT 0,
+                    needs_image_embedding INTEGER DEFAULT 0
+                    {needs_tag_column},
+                    read_error TEXT,
+                    face_status TEXT,
+                    face_count INTEGER,
+                    primary_face_score REAL,
+                    primary_face_area_ratio REAL,
+                    primary_face_center_score REAL,
+                    extra_face_count INTEGER,
+                    face_processed_at TEXT
+                );
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO roots (
+                    root_name, path, role, priority, enabled, face_default,
+                    build_identity_centroids, read_exif_tags, last_config_seen
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                ("ingest_root", str(root), "library", 0, 1, 1, 1, 1, "2026-07-13T00:00:00Z"),
+            )
+            conn.commit()
+        config_path = repo_root / "config.json"
+        config_path.write_text(
+            json.dumps(
+                {
+                    "database": {"production_path": str(db_path), "fixture_path": str(db_path)},
+                    "paths": {"reports_dir": str(repo_root / "reports")},
+                    "library_roots": [
+                        {
+                            "root_id": "ingest_root",
+                            "name": "ingest_root",
+                            "path": str(root),
+                            "role": "library",
+                            "enabled": True,
+                            "order": 0,
+                        }
+                    ],
+                    "providers": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return tmp, db_path, root, config_path
 
 
 if __name__ == "__main__":

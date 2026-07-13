@@ -20,11 +20,15 @@ Dry run is the default. Applying changes requires:
 4. a root-relative scope
 5. a complete preflight that was not capped or threshold-blocked
 
+An apply request with an empty scope is blocked even if the preflight layer would have allowed a whole-root inspection. Apply results distinguish true preview requests from apply no-ops: `dry_run=true` only when `apply=false`, `dry_run=false` when apply was requested, and `applied_noop=true` when the apply path committed nothing. The response also reports whether a write transaction was actually executed.
+
 ## Data Contract
 
 The service only inserts rows that are classified as `new` by the preflight layer. It preserves canonical logical-root naming, normalized root-relative paths, and source filesystem evidence already available from the inspected scope. It does not invent identity, NSFW, race/ethnicity, age, or watermark metadata.
 
 If hashes are requested later, they remain optional and bounded. Registration does not require exact hashes to be available.
+
+The registration response keeps request provenance fields (`operation_id`, `requested_by`, `reason`, `source_type`, `source_reference`) and reports the live schema guard outcome before any write transaction starts. If the `files` table is missing required columns or the `file_id` generation contract is not supported, the request is blocked explicitly rather than failing inside SQLite.
 
 ## Safety And Idempotency
 
@@ -35,6 +39,8 @@ The service reports a request or batch identifier, preview counts, insert counts
 ## Processing Gaps
 
 Registration makes new files visible to later gap analysis, but it does not decide the final processing pipeline. Later work should derive pending model stages from the absence of existing artifacts and their status/version fields, preserving completed work and avoiding unnecessary recomputation.
+
+New rows appear in the existing processing-gap view/query because the gap logic is derived from current file flags plus validated artifact presence. For this PR, the registration response returns a bounded `processing_gap_rows` sample so callers can see how the newly inserted rows surface in the current view. The service does not blanket-mark every model stage as pending, and it does not infer pose or person completion from unsuccessful pose artifacts.
 
 ## Smoke Testing
 

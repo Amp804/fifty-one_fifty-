@@ -9,9 +9,14 @@ from time import perf_counter
 from typing import Any
 
 from library_manager.config import AppConfig, LibraryRootConfig, load_config
-from library_manager.db.controlled_writer import ControlledSQLiteWriter
+from library_manager.db.controlled_writer import (
+    FILE_INSERT_COLUMNS,
+    FILE_REQUIRED_DEFAULTS,
+    ControlledSQLiteWriter,
+)
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.db.repositories import display_path
+from library_manager.image_io.formats import is_image_extension
 from library_manager.ingestion_preflight import (
     ALLOWED_SOURCE_TYPES,
     DEFAULT_LARGE_SCAN_THRESHOLD,
@@ -36,6 +41,8 @@ from library_manager.ingestion_preflight import (
 
 
 REGISTRATION_CONFIRMATION_TOKEN = "REGISTER_NEW_OK"
+REGISTRATION_SCHEMA_REQUIRED_COLUMNS = tuple(FILE_INSERT_COLUMNS)
+REGISTRATION_SCHEMA_REQUIRED_DEFAULTS = dict(FILE_REQUIRED_DEFAULTS)
 
 
 @dataclass(frozen=True)
@@ -116,18 +123,91 @@ class ControlledFileRegistrationService:
     def register(self, request: IngestionRegistrationRequest) -> dict[str, Any]:
         started = perf_counter()
         normalized = request.normalized()
+        apply_requested = bool(normalized.apply)
+        operation_id = normalized.operation_id or "reg_" + uuid.uuid4().hex
+        if apply_requested and not normalized.relative_path:
+            return self._result_payload(
+                request=normalized,
+                operation_id=operation_id,
+                status="blocked",
+                preview={
+                    "status": "blocked",
+                    "warnings": [],
+                    "blocked_reasons": [
+                        "Apply requires an explicit nonempty relative_path or folder scope.",
+                    ],
+                    "timing_ms": {},
+                    "database_path_lookup_ms": 0.0,
+                    "database_name_size_lookup_ms": 0.0,
+                    "database_hash_lookup_ms": 0.0,
+                    "missing_file_assessment_ms": 0.0,
+                    "filesystem_discovery_ms": 0.0,
+                    "scan_capped": False,
+                    "discovered_count_is_lower_bound": False,
+                    "would_exceed_threshold": None,
+                    "missing_assessment_complete": False,
+                    "discovered_count": 0,
+                    "retained_count": 0,
+                    "supported_count": 0,
+                    "classification_counts": {},
+                    "missing_rows": [],
+                    "missing_count": None,
+                    "hash_index_available": False,
+                    "preferred_hash_algorithm": "sha256",
+                    "sample_rows": [],
+                    "threshold": normalized.large_scan_threshold,
+                    "would_run": False,
+                    "threshold_assessment_complete": False,
+                    "hash_eligible_count": 0,
+                    "hash_algorithm_lookup_queries": 0,
+                    "path_lookup_queries": 0,
+                    "name_size_lookup_queries": 0,
+                    "hash_lookup_queries": 0,
+                    "missing_file_queries": 0,
+                    "total_preflight_queries": len(self.db.query_log),
+                    "resolved_root_name": None,
+                    "requested_root_id": normalized.root_id,
+                },
+                warnings=[],
+                blocked_reasons=[
+                    "Apply requires an explicit nonempty relative_path or folder scope.",
+                ],
+                apply_requested=True,
+                confirmation_valid=False,
+                proposed_rows=[],
+                inserted_rows=[],
+                skipped_rows=[],
+                inserted_file_ids=[],
+                proposed_insert_count=0,
+                inserted_count=0,
+                skipped_existing_count=0,
+                database_written=False,
+                processing_capped=False,
+                discovery_complete=False,
+                transaction_ms=0.0,
+                transaction_queries=0,
+                transaction_lookup_queries=0,
+                transaction_insert_queries=0,
+                requested_root_id=normalized.root_id,
+                resolved_root_name=None,
+                root=None,
+                root_defaults={"role": None, "phase": "unknown", "priority": 0},
+                started=started,
+                query_log_started=len(self.db.query_log),
+                database_written_reason="apply requires a nonempty relative_path or folder scope",
+                schema_guard={"schema_compatible": None, "missing_required_columns": [], "incompatible_columns": [], "file_id_generation_supported": None},
+            )
         inspection = self._inspect_scope(normalized.to_preflight_request())
         preview = inspection["public_result"]
         retained_rows = inspection["retained_rows"]
         root = inspection["root"]
         resolved_root_name = inspection["resolved_root_name"]
         root_defaults = inspection["root_defaults"]
-        operation_id = normalized.operation_id or "reg_" + uuid.uuid4().hex
+        schema_guard = self._schema_guard()
         confirmation_valid = normalized.confirmation_token == REGISTRATION_CONFIRMATION_TOKEN
         proposed_rows = [row for row in retained_rows if row.get("classification") == "new"]
         proposed_insert_count = len(proposed_rows)
         proposed_sample = self._sample_rows(proposed_rows, normalized.sample_limit)
-        apply_requested = bool(normalized.apply)
         preflight_complete = self._preflight_complete(preview)
         warnings = list(preview.get("warnings") or [])
         blocked_reasons = list(preview.get("blocked_reasons") or [])
@@ -163,6 +243,7 @@ class ControlledFileRegistrationService:
                 started=started,
                 query_log_started=inspection["query_log_started"],
                 database_written_reason="dry run preview only",
+                schema_guard=schema_guard,
             )
 
         if not confirmation_valid:
@@ -197,6 +278,51 @@ class ControlledFileRegistrationService:
                 started=started,
                 query_log_started=inspection["query_log_started"],
                 database_written_reason="confirmation token missing or invalid",
+                schema_guard=schema_guard,
+            )
+
+        if not schema_guard["schema_compatible"]:
+            blocked_reasons.append("Registration requires a schema-compatible files table before any writes can be applied.")
+            if schema_guard.get("missing_required_columns"):
+                blocked_reasons.append(
+                    "Missing required columns: "
+                    + ", ".join(str(item) for item in schema_guard.get("missing_required_columns") or [])
+                )
+            if schema_guard.get("incompatible_columns"):
+                blocked_reasons.extend(
+                    f"{item.get('column')}: {item.get('reason')}" for item in schema_guard.get("incompatible_columns") or []
+                )
+            return self._result_payload(
+                request=normalized,
+                operation_id=operation_id,
+                status="blocked",
+                preview=preview,
+                warnings=warnings,
+                blocked_reasons=blocked_reasons,
+                apply_requested=True,
+                confirmation_valid=True,
+                proposed_rows=proposed_sample,
+                inserted_rows=[],
+                skipped_rows=[],
+                inserted_file_ids=[],
+                proposed_insert_count=proposed_insert_count,
+                inserted_count=0,
+                skipped_existing_count=0,
+                database_written=False,
+                processing_capped=bool(preview.get("scan_capped")),
+                discovery_complete=not bool(preview.get("scan_capped")) and not bool(preview.get("discovered_count_is_lower_bound")),
+                transaction_ms=0.0,
+                transaction_queries=0,
+                transaction_lookup_queries=0,
+                transaction_insert_queries=0,
+                requested_root_id=normalized.root_id,
+                resolved_root_name=resolved_root_name,
+                root=root,
+                root_defaults=root_defaults,
+                started=started,
+                query_log_started=inspection["query_log_started"],
+                database_written_reason="schema guard blocked registration writes",
+                schema_guard=schema_guard,
             )
 
         if not preflight_complete:
@@ -245,6 +371,7 @@ class ControlledFileRegistrationService:
                 started=started,
                 query_log_started=inspection["query_log_started"],
                 database_written_reason="preflight did not satisfy apply requirements",
+                schema_guard=schema_guard,
             )
 
         if proposed_insert_count == 0:
@@ -278,16 +405,81 @@ class ControlledFileRegistrationService:
                 started=started,
                 query_log_started=inspection["query_log_started"],
                 database_written_reason="no new rows to register",
+                schema_guard=schema_guard,
+                applied_noop=True,
+            )
+
+        root_real = Path(root.path).resolve(strict=True)
+        filesystem_validation = self._revalidate_filesystem_rows(proposed_rows, root_real=root_real)
+        filesystem_skipped_changed_rows = filesystem_validation["skipped_changed_rows"]
+        filesystem_skipped_missing_rows = filesystem_validation["skipped_missing_rows"]
+        filesystem_conflict_rows = filesystem_validation["conflict_rows"]
+        active_rows = filesystem_validation["verified_rows"]
+        warnings.extend(filesystem_validation["warnings"])
+
+        if not active_rows:
+            status = "blocked" if filesystem_conflict_rows else "partially_available"
+            if filesystem_conflict_rows:
+                blocked_reasons.append("Filesystem revalidation failed for every proposed row before the write transaction could start.")
+            elif filesystem_skipped_changed_rows or filesystem_skipped_missing_rows:
+                warnings.append("All proposed rows were skipped after filesystem revalidation; no write transaction was started.")
+            return self._result_payload(
+                request=normalized,
+                operation_id=operation_id,
+                status=status,
+                preview=preview,
+                warnings=warnings,
+                blocked_reasons=blocked_reasons,
+                apply_requested=True,
+                confirmation_valid=True,
+                proposed_rows=proposed_sample,
+                inserted_rows=[],
+                skipped_rows=self._sample_rows(filesystem_skipped_changed_rows + filesystem_skipped_missing_rows + filesystem_conflict_rows, normalized.sample_limit),
+                inserted_file_ids=[],
+                proposed_insert_count=proposed_insert_count,
+                inserted_count=0,
+                skipped_existing_count=0,
+                database_written=False,
+                processing_capped=bool(preview.get("scan_capped")),
+                discovery_complete=not bool(preview.get("scan_capped")) and not bool(preview.get("discovered_count_is_lower_bound")),
+                transaction_ms=0.0,
+                transaction_queries=0,
+                transaction_lookup_queries=0,
+                transaction_insert_queries=0,
+                requested_root_id=normalized.root_id,
+                resolved_root_name=resolved_root_name,
+                root=root,
+                root_defaults=root_defaults,
+                started=started,
+                query_log_started=inspection["query_log_started"],
+                database_written_reason="filesystem revalidation removed every candidate",
+                schema_guard=schema_guard,
+                applied_noop=status != "blocked",
+                filesystem_skipped_changed_count=len(filesystem_skipped_changed_rows),
+                filesystem_skipped_missing_count=len(filesystem_skipped_missing_rows),
+                filesystem_conflict_count=len(filesystem_conflict_rows),
+                filesystem_skipped_changed_rows=filesystem_skipped_changed_rows,
+                filesystem_skipped_missing_rows=filesystem_skipped_missing_rows,
+                filesystem_conflict_rows=filesystem_conflict_rows,
             )
 
         writer = ControlledSQLiteWriter(self._registration_db_path())
-        row_payloads = [self._shape_registration_row(row, root=root, root_defaults=root_defaults, resolved_root_name=resolved_root_name) for row in proposed_rows]
+        row_payloads = [
+            self._shape_registration_row(row, root=root, root_defaults=root_defaults, resolved_root_name=resolved_root_name)
+            for row in active_rows
+        ]
         write_result = writer.apply_new_files(resolved_root_name, row_payloads)
+        processing_gap_rows = self._processing_gap_rows(write_result.inserted_file_ids)
         inserted_row_samples = self._sample_inserted_rows(write_result.inserted_rows, write_result.inserted_file_ids, normalized.sample_limit)
         skipped_row_samples = self._sample_skipped_rows(write_result.skipped_existing_rows, normalized.sample_limit)
-        status = "partially_available" if write_result.skipped_existing_count else "ok"
+        registration_conflict_rows = write_result.conflict_rows
+        if registration_conflict_rows:
+            warnings.append(
+                f"{len(registration_conflict_rows)} proposed rows conflicted with existing canonical file identity evidence and the transaction was rolled back."
+            )
         if write_result.skipped_existing_count:
             warnings.append("One or more proposed rows already existed when the transaction was rechecked, so they were skipped.")
+        status = "blocked" if registration_conflict_rows and not write_result.inserted_count else ("partially_available" if (write_result.skipped_existing_count or filesystem_skipped_changed_rows or filesystem_skipped_missing_rows) else "ok")
         return self._result_payload(
             request=normalized,
             operation_id=operation_id,
@@ -318,6 +510,18 @@ class ControlledFileRegistrationService:
             started=started,
             query_log_started=inspection["query_log_started"],
             database_written_reason="registered new rows" if write_result.inserted_count else "no new rows inserted",
+            applied_noop=bool(apply_requested and not write_result.inserted_count and not registration_conflict_rows),
+            write_transaction_executed=True,
+            schema_guard=schema_guard,
+            filesystem_skipped_changed_count=len(filesystem_skipped_changed_rows),
+            filesystem_skipped_missing_count=len(filesystem_skipped_missing_rows),
+            filesystem_conflict_count=len(filesystem_conflict_rows),
+            filesystem_skipped_changed_rows=filesystem_skipped_changed_rows,
+            filesystem_skipped_missing_rows=filesystem_skipped_missing_rows,
+            filesystem_conflict_rows=filesystem_conflict_rows,
+            registration_conflict_count=len(registration_conflict_rows),
+            registration_conflict_rows=registration_conflict_rows,
+            processing_gap_rows=processing_gap_rows,
         )
 
     def _inspect_scope(self, request: IngestionPreflightRequest) -> dict[str, Any]:
@@ -680,6 +884,193 @@ class ControlledFileRegistrationService:
     def _registration_db_path(self) -> Path:
         return self.db.db_path
 
+    def _schema_guard(self) -> dict[str, Any]:
+        if not self.db.table_exists("files"):
+            return {
+                "schema_compatible": False,
+                "missing_required_columns": list(REGISTRATION_SCHEMA_REQUIRED_COLUMNS),
+                "incompatible_columns": [{"column": "files", "reason": "files table is missing"}],
+                "file_id_generation_supported": False,
+            }
+        table_row = self.db.fetch_one("SELECT sql FROM sqlite_schema WHERE type='table' AND name='files'")
+        columns = self.db.fetch_all("PRAGMA table_info(files)")
+        column_map = {str(row.get("name")): row for row in columns}
+        missing_required_columns = [name for name in REGISTRATION_SCHEMA_REQUIRED_COLUMNS if name not in column_map]
+        incompatible_columns: list[dict[str, Any]] = []
+        for column, expected_default in REGISTRATION_SCHEMA_REQUIRED_DEFAULTS.items():
+            row = column_map.get(column)
+            actual_default = None if row is None else row.get("dflt_value")
+            if row is None:
+                continue
+            if str(actual_default) not in {"0", "1"}:
+                incompatible_columns.append(
+                    {
+                        "column": column,
+                        "expected_default": expected_default,
+                        "actual_default": actual_default,
+                        "reason": "required default is not a supported boolean-style value",
+                    }
+                )
+        file_id_row = column_map.get("file_id")
+        file_id_generation_supported = bool(
+            file_id_row
+            and str(file_id_row.get("type") or "").upper() == "INTEGER"
+            and int(file_id_row.get("pk") or 0) == 1
+            and "WITHOUT ROWID" not in str(table_row.get("sql") or "").upper()
+        )
+        if not file_id_generation_supported:
+            incompatible_columns.append(
+                {
+                    "column": "file_id",
+                    "reason": "file_id must remain an INTEGER PRIMARY KEY rowid column with implicit generation support",
+                }
+            )
+        schema_compatible = not missing_required_columns and not incompatible_columns
+        return {
+            "schema_compatible": schema_compatible,
+            "missing_required_columns": missing_required_columns,
+            "incompatible_columns": incompatible_columns,
+            "file_id_generation_supported": file_id_generation_supported,
+        }
+
+    def _revalidate_filesystem_rows(
+        self,
+        rows: list[dict[str, Any]],
+        *,
+        root_real: Path,
+    ) -> dict[str, Any]:
+        verified_rows: list[dict[str, Any]] = []
+        skipped_changed_rows: list[dict[str, Any]] = []
+        skipped_missing_rows: list[dict[str, Any]] = []
+        conflict_rows: list[dict[str, Any]] = []
+        warnings: list[str] = []
+        for row in rows:
+            candidate_path = Path(str(row.get("path") or ""))
+            relative_path = str(row.get("relative_path") or "")
+            expected_size = row.get("size_bytes")
+            expected_mtime = row.get("mtime_ns")
+            sample = {
+                "path": str(candidate_path),
+                "display_path": display_path(row.get("root_name"), relative_path, str(candidate_path)),
+                "relative_path": relative_path,
+                "filename": row.get("filename"),
+                "size_bytes": expected_size,
+                "mtime_ns": expected_mtime,
+            }
+            try:
+                if not candidate_path.exists():
+                    sample["reason"] = "File disappeared before registration."
+                    skipped_missing_rows.append(sample)
+                    continue
+                if self._is_reparse_escape(candidate_path):
+                    sample["reason"] = "File became a symlink or reparse point."
+                    conflict_rows.append(sample)
+                    continue
+                resolved = candidate_path.resolve(strict=True)
+                if not self._path_within_root(resolved, root_real):
+                    sample["reason"] = "Resolved path escapes the approved root."
+                    conflict_rows.append(sample)
+                    continue
+                if not candidate_path.is_file():
+                    sample["reason"] = "Path is no longer a regular file."
+                    skipped_changed_rows.append(sample)
+                    continue
+                current_stat = candidate_path.stat()
+                if current_stat.st_size != expected_size or current_stat.st_mtime_ns != expected_mtime:
+                    sample["current_size_bytes"] = current_stat.st_size
+                    sample["current_mtime_ns"] = current_stat.st_mtime_ns
+                    sample["reason"] = "File size or modification time changed after inspection."
+                    skipped_changed_rows.append(sample)
+                    continue
+                if not is_image_extension(str(row.get("extension") or candidate_path.suffix)):
+                    sample["reason"] = "File extension is no longer supported."
+                    skipped_changed_rows.append(sample)
+                    continue
+                verified_rows.append(row)
+            except FileNotFoundError:
+                sample["reason"] = "File disappeared before registration."
+                skipped_missing_rows.append(sample)
+            except OSError as exc:
+                sample["reason"] = f"Filesystem revalidation failed: {exc}"
+                conflict_rows.append(sample)
+        if skipped_changed_rows:
+            warnings.append(f"{len(skipped_changed_rows)} proposed files changed after preflight and were skipped.")
+        if skipped_missing_rows:
+            warnings.append(f"{len(skipped_missing_rows)} proposed files disappeared after preflight and were skipped.")
+        if conflict_rows:
+            warnings.append(f"{len(conflict_rows)} proposed files failed filesystem containment or reparse checks.")
+        return {
+            "verified_rows": verified_rows,
+            "skipped_changed_rows": skipped_changed_rows,
+            "skipped_missing_rows": skipped_missing_rows,
+            "conflict_rows": conflict_rows,
+            "warnings": warnings,
+        }
+
+    def _processing_gap_rows(self, file_ids: list[int]) -> list[dict[str, Any]]:
+        if not file_ids:
+            return []
+        if not self.db.view_exists("v_search_processing_gaps") or not self.db.table_exists("files"):
+            return []
+        view_columns = {str(row.get("name")) for row in self.db.fetch_all("PRAGMA table_info(v_search_processing_gaps)")}
+        gap_selects = []
+        for column in [
+            "search_processing_status",
+            "has_face_embedding",
+            "has_siglip_embedding",
+            "has_dino_embedding",
+            "has_identity_link",
+            "identity_link_count",
+        ]:
+            if column in view_columns:
+                gap_selects.append(f"gap.{column} AS {column}")
+            else:
+                gap_selects.append(f"NULL AS {column}")
+        rows: list[dict[str, Any]] = []
+        for start in range(0, len(file_ids), 200):
+            batch = file_ids[start : start + 200]
+            placeholders = ",".join("?" for _ in batch)
+            rows.extend(
+                self.db.fetch_all(
+                    f"""
+                    SELECT
+                        f.file_id,
+                        f.root_name,
+                        f.relative_path,
+                        f.needs_metadata,
+                        f.needs_face_embedding,
+                        f.needs_image_embedding,
+                        f.needs_tag_normalization,
+                        f.face_status,
+                        {", ".join(gap_selects)}
+                    FROM files AS f
+                    LEFT JOIN v_search_processing_gaps AS gap ON gap.file_id = f.file_id
+                    WHERE f.file_id IN ({placeholders})
+                    ORDER BY f.file_id
+                    """,
+                    batch,
+                )
+            )
+        return rows
+
+    def _path_within_root(self, candidate: Path, root_real: Path) -> bool:
+        try:
+            candidate.relative_to(root_real)
+            return True
+        except ValueError:
+            return False
+
+    def _is_reparse_escape(self, path: Path) -> bool:
+        if path.is_symlink():
+            return True
+        is_junction = getattr(path, "is_junction", None)
+        if callable(is_junction):
+            try:
+                return bool(is_junction())
+            except OSError:
+                return True
+        return False
+
     def _default_root_file_state(self, root: LibraryRootConfig | None, root_name: str | None) -> dict[str, Any]:
         if root_name is None:
             return {"role": None, "phase": "unknown", "priority": 0}
@@ -842,6 +1233,18 @@ class ControlledFileRegistrationService:
         started: float,
         query_log_started: int,
         database_written_reason: str,
+        applied_noop: bool = False,
+        write_transaction_executed: bool = False,
+        schema_guard: dict[str, Any] | None = None,
+        filesystem_skipped_changed_count: int = 0,
+        filesystem_skipped_missing_count: int = 0,
+        filesystem_conflict_count: int = 0,
+        filesystem_skipped_changed_rows: list[dict[str, Any]] | None = None,
+        filesystem_skipped_missing_rows: list[dict[str, Any]] | None = None,
+        filesystem_conflict_rows: list[dict[str, Any]] | None = None,
+        registration_conflict_count: int = 0,
+        registration_conflict_rows: list[dict[str, Any]] | None = None,
+        processing_gap_rows: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         result = dict(preview)
         result.update(
@@ -863,6 +1266,10 @@ class ControlledFileRegistrationService:
                 "configured_root_name": root.root_name if root else resolved_root_name,
                 "resolved_root_name": resolved_root_name,
                 "root_path": str(root.path) if root else None,
+                "requested_by": request.requested_by,
+                "reason": request.reason,
+                "source_type": request.source_type,
+                "source_reference": request.source_reference,
                 "proposed_insert_count": proposed_insert_count,
                 "inserted_count": inserted_count,
                 "skipped_existing_count": skipped_existing_count,
@@ -872,6 +1279,10 @@ class ControlledFileRegistrationService:
                 "skipped_rows": skipped_rows,
                 "processing_capped": processing_capped,
                 "discovery_complete": discovery_complete,
+                "applied_noop": applied_noop,
+                "write_transaction_executed": write_transaction_executed,
+                "read_only": not write_transaction_executed,
+                "dry_run": not apply_requested,
                 "transaction_ms": transaction_ms,
                 "timing_ms": {
                     "total": round((perf_counter() - started) * 1000.0, 3),
@@ -901,6 +1312,25 @@ class ControlledFileRegistrationService:
                 "database_written_reason": database_written_reason,
                 "audit_record_id": None,
                 "audit_status": "unavailable",
+                "schema_compatible": None if schema_guard is None else schema_guard.get("schema_compatible"),
+                "missing_required_columns": [] if schema_guard is None else schema_guard.get("missing_required_columns", []),
+                "incompatible_columns": [] if schema_guard is None else schema_guard.get("incompatible_columns", []),
+                "file_id_generation_supported": None if schema_guard is None else schema_guard.get("file_id_generation_supported"),
+                "filesystem_skipped_changed_count": filesystem_skipped_changed_count,
+                "filesystem_skipped_missing_count": filesystem_skipped_missing_count,
+                "filesystem_conflict_count": filesystem_conflict_count,
+                "skipped_changed_count": filesystem_skipped_changed_count,
+                "skipped_missing_count": filesystem_skipped_missing_count,
+                "skipped_conflict_count": filesystem_conflict_count,
+                "filesystem_skipped_changed_rows": filesystem_skipped_changed_rows or [],
+                "filesystem_skipped_missing_rows": filesystem_skipped_missing_rows or [],
+                "filesystem_conflict_rows": filesystem_conflict_rows or [],
+                "registration_conflict_count": registration_conflict_count,
+                "registration_conflict_rows": registration_conflict_rows or [],
+                "processing_gap_rows": processing_gap_rows or [],
+                "processing_gap_note": (
+                    "New registrations remain visible through the existing processing-gap view, which is derived from current file flags and artifact presence rather than a separate registration queue."
+                ),
                 "preview": preview,
             }
         )
@@ -928,17 +1358,28 @@ def render_markdown(result: dict[str, Any]) -> str:
         f"- registration_batch_id: `{result.get('registration_batch_id')}`",
         f"- apply_requested: `{result.get('apply_requested')}`",
         f"- dry_run: `{result.get('dry_run')}`",
+        f"- applied_noop: `{result.get('applied_noop')}`",
+        f"- write_transaction_executed: `{result.get('write_transaction_executed')}`",
         f"- confirmation_valid: `{result.get('confirmation_valid')}`",
         f"- database_written: `{result.get('database_written')}`",
         f"- requested_root_id: `{result.get('requested_root_id')}`",
         f"- root_id: `{result.get('root_id')}`",
         f"- resolved_root_name: `{result.get('resolved_root_name')}`",
         f"- normalized_relative_scope: `{result.get('normalized_relative_scope')}`",
+        f"- requested_by: `{result.get('requested_by')}`",
+        f"- reason: `{result.get('reason')}`",
+        f"- source_type: `{result.get('source_type')}`",
+        f"- source_reference: `{result.get('source_reference')}`",
+        f"- schema_compatible: `{result.get('schema_compatible')}`",
+        f"- file_id_generation_supported: `{result.get('file_id_generation_supported')}`",
         f"- discovered_count: `{result.get('discovered_count')}`",
         f"- proposed_insert_count: `{result.get('proposed_insert_count')}`",
         f"- inserted_count: `{result.get('inserted_count')}`",
         f"- skipped_existing_count: `{result.get('skipped_existing_count')}`",
         f"- conflict_count: `{result.get('conflict_count')}`",
+        f"- skipped_changed_count: `{result.get('skipped_changed_count')}`",
+        f"- skipped_missing_count: `{result.get('skipped_missing_count')}`",
+        f"- registration_conflict_count: `{result.get('registration_conflict_count')}`",
         f"- unsupported_count: `{result.get('unsupported_count')}`",
         f"- unreadable_count: `{result.get('unreadable_count')}`",
         "",
@@ -959,6 +1400,16 @@ def render_markdown(result: dict[str, Any]) -> str:
     lines.extend(["", "## Skipped Rows", ""])
     for row in result.get("skipped_rows", [])[:5]:
         lines.append(f"- `{row.get('relative_path')}` -> `file_id={row.get('file_id')}`")
+    lines.extend(["", "## Processing Gaps", ""])
+    gap_rows = result.get("processing_gap_rows") or []
+    if gap_rows:
+        for row in gap_rows[:5]:
+            lines.append(
+                f"- `{row.get('file_id')}`: {row.get('search_processing_status')} "
+                f"(metadata={row.get('needs_metadata')}, face={row.get('needs_face_embedding')}, image={row.get('needs_image_embedding')}, tag_norm={row.get('needs_tag_normalization')})"
+            )
+    else:
+        lines.append("- none")
     lines.extend(["", "## Timing", ""])
     timing = result.get("timing_ms") or {}
     for key in ["total", "discovery", "database_lookup", "transaction"]:
@@ -968,6 +1419,16 @@ def render_markdown(result: dict[str, Any]) -> str:
     query_counts = result.get("query_counts") or {}
     for key in sorted(query_counts):
         lines.append(f"- {key}: `{query_counts.get(key)}`")
+    lines.extend(["", "## Schema Guard", ""])
+    lines.append(f"- schema_compatible: `{result.get('schema_compatible')}`")
+    lines.append(f"- file_id_generation_supported: `{result.get('file_id_generation_supported')}`")
+    lines.append(f"- missing_required_columns: `{', '.join(result.get('missing_required_columns') or []) or 'none'}`")
+    incompatible = result.get("incompatible_columns") or []
+    if incompatible:
+        for item in incompatible:
+            lines.append(f"- {item.get('column')}: {item.get('reason')}")
+    else:
+        lines.append("- incompatible_columns: none")
     return "\n".join(lines) + "\n"
 
 

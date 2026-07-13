@@ -1,0 +1,210 @@
+from __future__ import annotations
+
+from contextlib import closing
+import shutil
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+from library_manager.db.controlled_writer import ControlledSQLiteWriter
+
+
+FIXTURE = Path(__file__).resolve().parent / "fixtures" / "synthetic_library_fixture.sqlite"
+
+
+class ControlledSQLiteWriterTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo_root = Path(self.tmp.name)
+        self.root = self.repo_root / "writer_root"
+        self.root.mkdir()
+        self.db_path = self.repo_root / "fixture.sqlite"
+        shutil.copy2(FIXTURE, self.db_path)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_skips_existing_row_with_relative_and_separator_variants(self) -> None:
+        file_path = self.root / "variant.jpg"
+        file_path.write_bytes(b"variant-image-bytes")
+        self._insert_file(
+            root_name="writer_root",
+            path=str(file_path).replace("\\", "/"),
+            relative_path="variant.jpg",
+            filename="variant.jpg",
+            size_bytes=file_path.stat().st_size,
+            mtime_ns=file_path.stat().st_mtime_ns,
+        )
+        writer = ControlledSQLiteWriter(self.db_path)
+        result = writer.apply_new_files(
+            "writer_root",
+            [self._registration_row(file_path, relative_path="variant.jpg")],
+        )
+        self.assertEqual(result.inserted_count, 0)
+        self.assertEqual(result.skipped_existing_count, 1)
+        self.assertEqual(result.conflict_count, 0)
+
+    def test_conflicts_when_same_absolute_path_exists_under_other_root(self) -> None:
+        file_path = self.root / "shared.jpg"
+        file_path.write_bytes(b"shared-image-bytes")
+        self._insert_file(
+            root_name="other_root",
+            path=str(file_path),
+            relative_path="elsewhere/shared.jpg",
+            filename="shared.jpg",
+            size_bytes=file_path.stat().st_size,
+            mtime_ns=file_path.stat().st_mtime_ns,
+        )
+        writer = ControlledSQLiteWriter(self.db_path)
+        result = writer.apply_new_files(
+            "writer_root",
+            [self._registration_row(file_path, relative_path="shared.jpg")],
+        )
+        self.assertEqual(result.inserted_count, 0)
+        self.assertEqual(result.skipped_existing_count, 0)
+        self.assertEqual(result.conflict_count, 1)
+
+    def test_conflicts_when_duplicate_relative_rows_already_exist(self) -> None:
+        file_path = self.root / "duplicate.jpg"
+        file_path.write_bytes(b"duplicate-image-bytes")
+        stat = file_path.stat()
+        self._insert_file(
+            root_name="writer_root",
+            path=str(file_path),
+            relative_path="duplicate.jpg",
+            filename="duplicate.jpg",
+            size_bytes=stat.st_size,
+            mtime_ns=stat.st_mtime_ns,
+        )
+        self._insert_file(
+            root_name="writer_root",
+            path=str(file_path).replace("duplicate.jpg", "duplicate-alt.jpg"),
+            relative_path="duplicate.jpg",
+            filename="duplicate.jpg",
+            size_bytes=stat.st_size,
+            mtime_ns=stat.st_mtime_ns,
+        )
+        writer = ControlledSQLiteWriter(self.db_path)
+        result = writer.apply_new_files(
+            "writer_root",
+            [self._registration_row(file_path, relative_path="duplicate.jpg")],
+        )
+        self.assertEqual(result.inserted_count, 0)
+        self.assertEqual(result.skipped_existing_count, 0)
+        self.assertEqual(result.conflict_count, 1)
+
+    def test_rerunning_same_registration_skips_existing(self) -> None:
+        file_path = self.root / "toctou.jpg"
+        file_path.write_bytes(b"toctou-image-bytes")
+        writer = ControlledSQLiteWriter(self.db_path)
+        first = writer.apply_new_files("writer_root", [self._registration_row(file_path, relative_path="toctou.jpg")])
+        second = writer.apply_new_files("writer_root", [self._registration_row(file_path, relative_path="toctou.jpg")])
+        self.assertEqual(first.inserted_count, 1)
+        self.assertEqual(second.inserted_count, 0)
+        self.assertEqual(second.skipped_existing_count, 1)
+        self.assertEqual(second.conflict_count, 0)
+
+    def test_unicode_filename_round_trip_and_rerun_is_idempotent(self) -> None:
+        file_path = self.root / "unicode_ñ.jpg"
+        file_path.write_bytes("unicode-image".encode("utf-8"))
+        writer = ControlledSQLiteWriter(self.db_path)
+        first = writer.apply_new_files(
+            "writer_root",
+            [self._registration_row(file_path, relative_path="unicode_ñ.jpg")],
+        )
+        second = writer.apply_new_files(
+            "writer_root",
+            [self._registration_row(file_path, relative_path="unicode_ñ.jpg")],
+        )
+        self.assertEqual(first.inserted_count, 1)
+        self.assertEqual(second.inserted_count, 0)
+        self.assertEqual(second.skipped_existing_count, 1)
+        self.assertEqual(second.conflict_count, 0)
+
+    def _registration_row(self, path: Path, *, relative_path: str) -> dict[str, object]:
+        stat = path.stat()
+        return {
+            "path": str(path),
+            "root_name": "writer_root",
+            "role": "library",
+            "priority": 0,
+            "phase": "unknown",
+            "relative_path": relative_path,
+            "parent_folder": "writer_root",
+            "top_folder": "_root",
+            "filename": path.name,
+            "stem": path.stem,
+            "extension": path.suffix.lower(),
+            "size_bytes": stat.st_size,
+            "mtime_ns": stat.st_mtime_ns,
+            "width": None,
+            "height": None,
+            "image_pixels": None,
+            "ig_timestamp_ms": None,
+            "first_seen": "2026-07-13T00:00:00Z",
+            "last_seen": "2026-07-13T00:00:00Z",
+            "last_changed": "2026-07-13T00:00:00Z",
+            "missing": 0,
+            "needs_metadata": 1,
+            "needs_face_embedding": 0,
+            "needs_image_embedding": 0,
+            "needs_tag_normalization": 1,
+            "read_error": None,
+            "face_status": None,
+            "face_count": None,
+            "primary_face_score": None,
+            "primary_face_area_ratio": None,
+            "primary_face_center_score": None,
+            "extra_face_count": None,
+            "face_processed_at": None,
+        }
+
+    def _insert_file(
+        self,
+        *,
+        root_name: str,
+        path: str,
+        relative_path: str,
+        filename: str,
+        size_bytes: int,
+        mtime_ns: int,
+    ) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                """
+                INSERT INTO files (
+                    path, root_name, role, priority, phase, relative_path, parent_folder, top_folder,
+                    filename, stem, extension, size_bytes, mtime_ns, first_seen, last_seen, last_changed,
+                    missing, needs_metadata, needs_face_embedding, needs_image_embedding, needs_tag_normalization
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    path,
+                    root_name,
+                    "library",
+                    0,
+                    "unknown",
+                    relative_path,
+                    relative_path.rsplit("\\", 1)[0] if "\\" in relative_path else root_name,
+                    "_root",
+                    filename,
+                    Path(filename).stem,
+                    Path(filename).suffix.lower(),
+                    size_bytes,
+                    mtime_ns,
+                    "2026-07-13T00:00:00Z",
+                    "2026-07-13T00:00:00Z",
+                    "2026-07-13T00:00:00Z",
+                    0,
+                    1,
+                    0,
+                    0,
+                    1,
+                ),
+            )
+            conn.commit()
+
+
+if __name__ == "__main__":
+    unittest.main()

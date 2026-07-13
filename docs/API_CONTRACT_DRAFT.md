@@ -154,6 +154,8 @@ Phase 1 can map these to current `roots`, `files`, and `v_search_processing_gaps
 
 `POST /ingestion/register` is the controlled write step that consumes the same approved logical-root and root-relative scope. Dry run is the default. Applying changes requires `apply=true` plus the exact confirmation token, and the endpoint only inserts new file rows. It does not update existing rows, move files, write EXIF/XMP, create embeddings, or infer tags/identity/NSFW state. The response distinguishes preview counts from inserted counts, reports a stable request or batch identifier, and returns `database_written=false` whenever no write was performed.
 
+The registration response also preserves request provenance fields (`operation_id`, `requested_by`, `reason`, `source_type`, `source_reference`), reports the schema-compatibility guard before any transaction starts, and distinguishes preview-only requests from apply no-ops. `dry_run=true` means preview only; `dry_run=false` means apply was requested, even if the result was a safe no-op. `applied_noop=true` means apply was confirmed but no rows were ultimately inserted. `read_only` reflects whether a write transaction was actually executed.
+
 ### Relocation
 
 - `GET /roots/{root_id}/locations`
