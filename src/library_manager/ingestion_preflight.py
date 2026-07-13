@@ -88,6 +88,7 @@ class IngestionPreflightService:
 
     def preflight(self, request: IngestionPreflightRequest) -> dict[str, Any]:
         started = perf_counter()
+        query_log_started = len(self.db.query_log)
         normalized = request.normalized()
         warnings: list[str] = []
         blocked_reasons: list[str] = []
@@ -100,6 +101,7 @@ class IngestionPreflightService:
                 blocked_reasons,
                 started,
                 reason=f"Root {normalized.root_id!r} is not configured.",
+                query_log_started=query_log_started,
             )
 
         root_path = Path(root.path)
@@ -111,13 +113,22 @@ class IngestionPreflightService:
                 started,
                 root=root,
                 reason=f"Configured root path does not exist: {root_path}",
+                query_log_started=query_log_started,
             )
 
         try:
             root_real = root_path.resolve(strict=True)
             scoped_root = self._resolve_scoped_root(root_real, normalized.relative_path)
         except ValueError as exc:
-            return self._blocked(normalized, warnings, blocked_reasons, started, root=root, reason=str(exc))
+            return self._blocked(
+                normalized,
+                warnings,
+                blocked_reasons,
+                started,
+                root=root,
+                reason=str(exc),
+                query_log_started=query_log_started,
+            )
         except OSError as exc:
             return self._blocked(
                 normalized,
@@ -126,6 +137,7 @@ class IngestionPreflightService:
                 started,
                 root=root,
                 reason=f"Unable to resolve scoped root: {exc}",
+                query_log_started=query_log_started,
             )
 
         if not scoped_root.exists():
@@ -136,6 +148,7 @@ class IngestionPreflightService:
                 started,
                 root=root,
                 reason=f"Requested scope does not exist: {scoped_root}",
+                query_log_started=query_log_started,
             )
 
         resolved_root_name = self._resolve_database_root_name(root)
@@ -201,7 +214,7 @@ class IngestionPreflightService:
                     hash_algorithm_lookup_queries=0,
                     hash_lookup_queries=0,
                     missing_file_queries=0,
-                    total_preflight_queries=0,
+                    total_preflight_queries=len(self.db.query_log) - query_log_started,
                 )
             if discovered_count > normalized.max_files:
                 processing_capped = True
@@ -380,7 +393,7 @@ class IngestionPreflightService:
             hash_algorithm_lookup_queries=hash_metadata_queries,
             hash_lookup_queries=hash_lookup_queries,
             missing_file_queries=missing_file_queries,
-            total_preflight_queries=path_lookup_queries + name_size_lookup_queries + hash_metadata_queries + hash_lookup_queries + missing_file_queries,
+            total_preflight_queries=len(self.db.query_log) - query_log_started,
         )
         return payload
 
@@ -727,20 +740,21 @@ class IngestionPreflightService:
         query_count = 0
         for start in range(0, len(rows), PATH_LOOKUP_BATCH_SIZE):
             batch = rows[start : start + PATH_LOOKUP_BATCH_SIZE]
-            values = ",".join("(?, ?, ?)" for _ in batch)
+            incoming_paths: dict[str, set[int]] = {}
             params: list[Any] = []
             for row in batch:
-                canonical = str(row.get("relative_path") or "")
-                alternate = str(row.get("relative_path_alt") or "")
-                params.extend([int(row["scan_index"]), canonical, alternate])
+                scan_index = int(row["scan_index"])
+                for variant in self._path_lookup_variants(row.get("relative_path")):
+                    if variant not in incoming_paths:
+                        incoming_paths[variant] = set()
+                        params.append(variant)
+                    incoming_paths[variant].add(scan_index)
+            if not params:
+                continue
+            placeholders = ",".join("?" for _ in params)
             rows_out = self.db.fetch_all(
                 f"""
-                WITH incoming(row_index, canonical_relative_path, alternate_relative_path) AS (
-                    VALUES {values}
-                )
                 SELECT
-                    incoming.row_index,
-                    incoming.canonical_relative_path AS requested_relative_path,
                     f.file_id,
                     f.root_name,
                     f.relative_path,
@@ -752,24 +766,38 @@ class IngestionPreflightService:
                     f.missing,
                     f.read_error,
                     f.path AS absolute_path
-                FROM incoming
-                LEFT JOIN files f
-                  ON f.root_name = ?
-                 AND (
-                        f.relative_path = incoming.canonical_relative_path
-                        OR f.relative_path = incoming.alternate_relative_path
-                     )
-                ORDER BY incoming.row_index, f.file_id
+                FROM files f
+                WHERE f.root_name = ?
+                  AND f.relative_path IN ({placeholders})
+                ORDER BY f.file_id
                 """,
-                [*params, root_name],
+                [root_name, *params],
             )
             query_count += 1
             for row in rows_out:
-                file_id = row.get("file_id")
-                if file_id is None:
+                relative_path = str(row.get("relative_path") or "")
+                scan_indexes = incoming_paths.get(relative_path)
+                if not scan_indexes:
                     continue
-                matches.setdefault(int(row["row_index"]), []).append(dict(row))
+                payload = dict(row)
+                for scan_index in scan_indexes:
+                    matches.setdefault(scan_index, []).append(dict(payload))
         return matches, query_count
+
+    def _path_lookup_variants(self, relative_path: Any) -> list[str]:
+        canonical = _normalized_text(relative_path)
+        if canonical is None:
+            return []
+        canonical_path, alternate_path = self._relative_path_variants(canonical)
+        variants: list[str] = []
+        for variant in (canonical_path, alternate_path):
+            if variant not in variants:
+                variants.append(variant)
+        return variants
+
+    def _normalized_filename(self, filename: Any) -> str | None:
+        text = _normalized_text(filename)
+        return text.lower() if text is not None else None
 
     def _lookup_existing_name_size_matches_batch(
         self,
@@ -782,21 +810,21 @@ class IngestionPreflightService:
         query_count = 0
         for start in range(0, len(rows), NAME_SIZE_LOOKUP_BATCH_SIZE):
             batch = rows[start : start + NAME_SIZE_LOOKUP_BATCH_SIZE]
-            values = ",".join("(?, ?, ?)" for _ in batch)
+            incoming_pairs: dict[tuple[str, int | None], set[int]] = {}
             params: list[Any] = []
             for row in batch:
-                params.extend([
-                    int(row["scan_index"]),
-                    str(row.get("filename") or ""),
-                    row.get("size_bytes"),
-                ])
+                scan_index = int(row["scan_index"])
+                key = (self._normalized_filename(row.get("filename")) or "", row.get("size_bytes"))
+                if key not in incoming_pairs:
+                    incoming_pairs[key] = set()
+                    params.extend([key[0], key[1]])
+                incoming_pairs[key].add(scan_index)
+            if not params:
+                continue
+            values = ",".join("(?, ?)" for _ in range(len(params) // 2))
             rows_out = self.db.fetch_all(
                 f"""
-                WITH incoming(row_index, filename, size_bytes) AS (
-                    VALUES {values}
-                )
                 SELECT
-                    incoming.row_index,
                     f.file_id,
                     f.root_name,
                     f.relative_path,
@@ -807,19 +835,25 @@ class IngestionPreflightService:
                     f.mtime_ns,
                     f.missing,
                     f.read_error,
-                    f.path AS absolute_path
-                FROM incoming
-                JOIN files f
-                  ON f.root_name = ?
-                 AND f.size_bytes = incoming.size_bytes
-                 AND f.filename = incoming.filename COLLATE NOCASE
-                ORDER BY incoming.row_index, f.file_id
+                    f.path AS absolute_path,
+                    LOWER(f.filename) AS normalized_filename
+                FROM files f
+                WHERE f.root_name = ?
+                  AND (LOWER(f.filename), f.size_bytes) IN (VALUES {values})
+                ORDER BY f.file_id
                 """,
-                [*params, root_name],
+                [root_name, *params],
             )
             query_count += 1
             for row in rows_out:
-                matches.setdefault(int(row["row_index"]), []).append(dict(row))
+                key = (str(row.get("normalized_filename") or ""), row.get("size_bytes"))
+                scan_indexes = incoming_pairs.get(key)
+                if not scan_indexes:
+                    continue
+                payload = dict(row)
+                payload.pop("normalized_filename", None)
+                for scan_index in scan_indexes:
+                    matches.setdefault(scan_index, []).append(dict(payload))
         return matches, query_count
 
     def _lookup_hash_matches_batch(
@@ -1186,6 +1220,7 @@ class IngestionPreflightService:
         *,
         root: LibraryRootConfig | None = None,
         reason: str,
+        query_log_started: int,
     ) -> dict[str, Any]:
         if reason:
             blocked_reasons.append(reason)
@@ -1249,7 +1284,7 @@ class IngestionPreflightService:
             "database_hash_lookup_queries": 0,
             "hash_algorithm_lookup_queries": 0,
             "missing_file_queries": 0,
-            "total_preflight_queries": 0,
+            "total_preflight_queries": len(self.db.query_log) - query_log_started,
             "asset_hashes_available": False,
             "query_phase_breakdown": {
                 "path_lookup": 0,

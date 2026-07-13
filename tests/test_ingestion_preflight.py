@@ -360,7 +360,10 @@ class IngestionPreflightTests(unittest.TestCase):
                     for index in range(size):
                         yield self._discovered_entry(f"batch_{index}.jpg", mtime_ns=70_000 + index)
 
-                with mock.patch.object(service, "_iter_discovered_files", side_effect=iterator):
+                query_log_start = len(service.db.query_log)
+                with mock.patch.object(service, "_iter_discovered_files", side_effect=iterator), mock.patch.object(
+                    service.db, "fetch_all", wraps=service.db.fetch_all
+                ) as fetch_all:
                     batched = service.preflight(
                         IngestionPreflightRequest(
                             profile="fixture",
@@ -372,12 +375,25 @@ class IngestionPreflightTests(unittest.TestCase):
                             sample_limit=1,
                         )
                     )
+                sql_log = [str(call.args[0]).lower() for call in fetch_all.call_args_list]
+                path_queries = [
+                    sql
+                    for sql in sql_log
+                    if "from files" in sql and "relative_path in (" in sql and "join incoming" not in sql and "with incoming" not in sql
+                ]
+                name_size_queries = [
+                    sql
+                    for sql in sql_log
+                    if "from files" in sql and "(lower(f.filename), f.size_bytes) in (values" in sql
+                ]
                 self.assertEqual(batched["database_path_lookup_queries"], expected_path_queries)
                 self.assertEqual(batched["database_name_size_lookup_queries"], expected_path_queries)
                 self.assertEqual(batched["database_hash_lookup_queries"], 0)
                 self.assertEqual(batched["hash_algorithm_lookup_queries"], 1)
                 self.assertEqual(batched["missing_file_queries"], 1)
-                self.assertEqual(batched["total_preflight_queries"], expected_path_queries * 2 + 2)
+                self.assertEqual(len(path_queries), expected_path_queries)
+                self.assertEqual(len(name_size_queries), expected_path_queries)
+                self.assertEqual(batched["total_preflight_queries"], len(service.db.query_log) - query_log_start)
                 self.assertEqual(batched["discovered_count"], size)
                 self.assertTrue(batched["missing_assessment_complete"])
                 for key in [
@@ -394,6 +410,10 @@ class IngestionPreflightTests(unittest.TestCase):
                 self.assertEqual(batched["query_phase_breakdown"]["hash_algorithm_lookup"], 1)
                 self.assertEqual(batched["query_phase_breakdown"]["hash_lookup"], 0)
                 self.assertEqual(batched["query_phase_breakdown"]["missing_file"], 1)
+                self.assertFalse(any("join incoming" in sql for sql in path_queries))
+                self.assertFalse(any("with incoming" in sql for sql in path_queries))
+                self.assertTrue(any("relative_path in (" in sql for sql in path_queries))
+                self.assertTrue(any("(lower(f.filename), f.size_bytes) in (values" in sql for sql in name_size_queries))
 
     def test_mixed_separator_scope_normalizes_scope_and_keeps_matches(self) -> None:
         expected_scope = str(Path("nested"))

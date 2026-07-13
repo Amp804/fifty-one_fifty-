@@ -90,6 +90,8 @@ Lookup work is currently executed in bounded batches:
 - filename/size fallback lookups: 300 discovered rows per query
 - hash lookups: 400 content hashes per query
 
+`total_preflight_queries` reports the actual read-only query-log delta for the request, including root resolution, table checks, phase queries, and missing-file assessment.
+
 The batch queries are still read-only and do not imply database writes. In the current production schema, the exact-path `files.path` index and `asset_hashes(hash_algorithm, content_hash, status)` are the strongest existing lookup aids; relative-path lookups still depend on the available `files(root_name)` coverage and may benefit from a future composite `files(root_name, relative_path)` index migration.
 
 Missing-file assessment is only reported when the filesystem scope was fully discovered and the retained rows cover every discovered path needed for comparison. In incomplete scans, `missing_assessment_complete=false`, `missing_count` is null, `missing_rows` is empty, and `discovered_count_is_lower_bound=true` when traversal stopped early.
