@@ -17,6 +17,7 @@ Then choose only task-specific documents from this index.
 - `docs/CONTROLLED_FILE_REGISTRATION.md`: controlled preview/apply registration for newly arrived files under approved logical roots.
 - `docs/TAG_GAP_AUDITOR.md`: metadata-only audit/proposal schema, runner, reports, and read-only API endpoints.
 - `docs/METADATA_LIFECYCLE_INVENTORY.md`: read-only inventory of metadata, tag storage, relocation readiness, lifecycle gaps, and redacted draft manifest/table options.
+- `docs/MODEL_PIPELINE_INVENTORY.md`: read-only inventory of processing scripts, model artifacts, SQLite artifact contracts, production coverage, and incremental workflow planning.
 - `docs/PHASE_2_IMPLEMENTATION_REPORT.md`: most recent implementation summary, validation, benchmark and safety results.
 - `docs/PROVIDER_ARCHITECTURE.md`: provider-neutral local/cloud model adapter rules.
 - `docs/RELOCATION_ARCHITECTURE.md`: relocation-safe contracts and fixture behavior.

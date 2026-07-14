@@ -1,0 +1,492 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+from library_manager.db.readonly import ReadOnlySQLite
+from library_manager.model_pipeline_inventory import (
+    collect_inventory,
+    discover_model_artifacts,
+    discover_script_inventory,
+    render_markdown,
+)
+from tools.inventory_model_pipeline import main as inventory_main
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _build_scripts_fixture(root: Path) -> Path:
+    _write_text(root / "scan_library_incremental.py", "def main():\n    return 'scan'\n")
+    _write_text(root / "library_index" / "build_asset_hashes.py", "HASH = 'sha256'\n")
+    _write_text(root / "IG_tag_scan" / "ig_tag_scan.py", "EXIFTOOL = True\n")
+    _write_text(root / "tools" / "run_face_queue.py", "MODEL_NAME = 'buffalo_l'\n")
+    _write_text(root / "tools" / "build_dinov3_visual_embeddings.py", "MODEL_REPOSITORY = 'facebook/dinov3-vitl16-pretrain-lvd1689m'\n")
+    _write_text(root / "tools" / "run_image_embed_queue.py", "MODEL_NAME = 'google/siglip2-so400m-patch14-384'\n")
+    _write_text(root / "tools" / "build_identity_foundation.py", "identity = True\n")
+    _write_text(root / "tools" / "run_person_pose_production_chunk.py", "POSE = 'rtmw_pose384_yolo26n_det'\n")
+    _write_text(root / "tools" / "validate_person_pose_chunk_run.ps1", "Write-Host 'pose'\n")
+    _write_text(root / "tools" / "Run-IG-SigLIP2-embeddings.bat", "@echo off\r\npython run_image_embed_queue.py\r\n")
+    _write_text(root / "tools" / "export_perceptual_review.py", "review = True\n")
+    return root
+
+
+def _build_model_fixture(root: Path) -> tuple[Path, Path, Path]:
+    scripts_root = root / "scripts"
+    pose_root = root / "pose_pipeline"
+    hf_root = root / "hf_cache"
+    _write_text(scripts_root / "library_index" / "yolo26n-pose.pt", "pose checkpoint")
+    _write_text(pose_root / "hub" / "checkpoints" / "rtmw-dw-x-l_simcc-cocktail14_270e-384x288_20231122.onnx", "rtmw")
+    _write_text(pose_root / "hub" / "checkpoints" / "yolox_m_8xb8-300e_humanart-c2c7a14a.onnx", "yolox")
+    _write_text(pose_root / "hub" / "checkpoints" / "yolo26n-pose.pt", "yolo")
+    siglip = hf_root / "hub" / "models--google--siglip2-so400m-patch14-384" / "snapshots" / "e8e487298228002f3d8a82e0cd5c8ea9c567f57f"
+    _write_text(siglip / "config.json", "{}")
+    _write_text(siglip / "model.safetensors", "siglip")
+    _write_text(siglip / "preprocessor_config.json", "{}")
+    dino = hf_root / "models--facebook--dinov3-vitl16-pretrain-lvd1689m" / "snapshots" / "ea8dc2863c51be0a264bab82070e3e8836b02d51"
+    _write_text(dino / "config.json", "{}")
+    _write_text(dino / "model.safetensors", "dino")
+    _write_text(dino / "preprocessor_config.json", "{}")
+    return scripts_root, pose_root, hf_root
+
+
+def _build_inventory_db(path: Path, *, include_asset_hashes: bool = True, include_gap_views: bool = True) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        conn.executescript(
+            """
+            PRAGMA foreign_keys=OFF;
+            CREATE TABLE files (
+                file_id INTEGER PRIMARY KEY,
+                path TEXT,
+                root_name TEXT,
+                relative_path TEXT,
+                parent_folder TEXT,
+                size_bytes INTEGER,
+                mtime_ns INTEGER,
+                missing INTEGER DEFAULT 0,
+                needs_metadata INTEGER DEFAULT 0,
+                needs_face_embedding INTEGER DEFAULT 0,
+                needs_image_embedding INTEGER DEFAULT 0,
+                needs_tag_normalization INTEGER DEFAULT 0,
+                read_error TEXT,
+                face_status TEXT
+            );
+            CREATE TABLE roots (
+                root_name TEXT,
+                path TEXT,
+                role TEXT,
+                enabled INTEGER DEFAULT 1
+            );
+            CREATE TABLE face_embeddings (
+                file_id INTEGER,
+                model TEXT,
+                status TEXT,
+                embedding BLOB
+            );
+            CREATE TABLE image_embeddings (
+                file_id INTEGER,
+                model TEXT,
+                model_kind TEXT,
+                status TEXT,
+                embedding BLOB
+            );
+            CREATE TABLE file_visual_embeddings (
+                file_id INTEGER,
+                target_type TEXT,
+                model_name TEXT,
+                model_version TEXT,
+                status TEXT,
+                embedding BLOB
+            );
+            CREATE TABLE perceptual_hashes (
+                file_id INTEGER,
+                algorithm TEXT,
+                model_version TEXT,
+                status TEXT,
+                hash_hex TEXT
+            );
+            CREATE TABLE person_pose_file_runs (
+                file_id INTEGER,
+                status TEXT
+            );
+            CREATE TABLE person_pose_results (
+                file_id INTEGER,
+                status TEXT
+            );
+            CREATE TABLE pose_derived_file_summaries (
+                file_id INTEGER,
+                status TEXT,
+                derivation_policy_version TEXT
+            );
+            CREATE TABLE pose_derived_person_metrics (
+                file_id INTEGER,
+                status TEXT
+            );
+            CREATE TABLE pose_derived_regions (
+                file_id INTEGER,
+                region_type TEXT,
+                region_usable INTEGER,
+                usable_for_embedding INTEGER
+            );
+            CREATE TABLE pose_derived_labels (
+                file_id INTEGER,
+                status TEXT
+            );
+            CREATE TABLE watermark_annotations (
+                file_id INTEGER,
+                tag TEXT,
+                source TEXT,
+                status TEXT
+            );
+            CREATE TABLE image_tags (
+                file_id INTEGER,
+                source TEXT,
+                tag_type TEXT,
+                is_manual INTEGER
+            );
+            CREATE TABLE file_identity_links (
+                file_id INTEGER,
+                source TEXT,
+                link_type TEXT
+            );
+            CREATE TABLE identity_aliases (
+                source_root TEXT,
+                alias_type TEXT
+            );
+            CREATE TABLE candidate_identity_evidence (
+                evidence_status TEXT
+            );
+            CREATE TABLE face_identity_matches (
+                review_status TEXT,
+                match_tier TEXT
+            );
+            CREATE TABLE ig_pose_region_coverage_summaries (
+                folder_identifier TEXT,
+                candidate_id TEXT,
+                derivation_policy_version TEXT
+            );
+            """
+        )
+        if include_asset_hashes:
+            conn.executescript(
+                """
+                CREATE TABLE asset_hashes (
+                    hash_id INTEGER PRIMARY KEY,
+                    file_id INTEGER,
+                    hash_algorithm TEXT,
+                    content_hash TEXT,
+                    status TEXT
+                );
+                """
+            )
+        conn.executemany(
+            "INSERT INTO roots (root_name, path, role, enabled) VALUES (?, ?, ?, ?)",
+            [("ig", r"G:\\photo_data\\working_sets\\ig", "library", 1)],
+        )
+        conn.executemany(
+            """
+            INSERT INTO files (
+                file_id, path, root_name, relative_path, parent_folder, size_bytes, mtime_ns, missing,
+                needs_metadata, needs_face_embedding, needs_image_embedding, needs_tag_normalization, read_error, face_status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (1, r"G:\photo_data\working_sets\ig\a\one.jpg", "ig", r"a\one.jpg", r"a", 100, 10, 0, 1, 0, 1, 1, None, "ready"),
+                (2, r"G:\photo_data\working_sets\ig\a\two.jpg", "ig", r"a\two.jpg", r"a", 100, 20, 0, 1, 0, 1, 1, None, "ready"),
+                (3, r"G:\photo_data\working_sets\ig\b\three.jpg", "ig", r"b\three.jpg", r"b", 100, 30, 0, 1, 0, 1, 1, None, "ready"),
+                (4, r"G:\photo_data\working_sets\ig\c\four.jpg", "ig", r"c\four.jpg", r"c", 100, 40, 0, 1, 0, 1, 1, None, "ready"),
+            ],
+        )
+        if include_asset_hashes:
+            conn.executemany(
+                "INSERT INTO asset_hashes (hash_id, file_id, hash_algorithm, content_hash, status) VALUES (?, ?, ?, ?, ?)",
+                [
+                    (1, 1, "sha256", "a" * 64, "ok"),
+                    (2, 1, "sha256", "b" * 64, "failed"),
+                    (3, 2, "sha256", "", "ok"),
+                    (4, 3, "sha256", "1234", "ok"),
+                    (5, 999, "sha256", "c" * 64, "ok"),
+                ],
+            )
+        conn.executemany(
+            "INSERT INTO face_embeddings (file_id, model, status, embedding) VALUES (?, ?, ?, ?)",
+            [
+                (2, "buffalo_l", "face_found", b"face"),
+                (3, "buffalo_l", "no_face", None),
+                (4, "buffalo_l", "read_error", None),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO image_embeddings (file_id, model, model_kind, status, embedding) VALUES (?, ?, ?, ?, ?)",
+            [
+                (2, "google/siglip2-so400m-patch14-384", "siglip", "embedded", b"siglip"),
+                (4, "google/siglip2-so400m-patch14-384", "siglip", "read_error", None),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO file_visual_embeddings (file_id, target_type, model_name, model_version, status, embedding) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (2, "full_image", "facebook/dinov3-vitl16-pretrain-lvd1689m", "dinov3_vitl16_lvd1689m_pooler_l2_bf16_ea8dc286_v1", "embedded", b"dino"),
+                (4, "full_image", "facebook/dinov3-vitl16-pretrain-lvd1689m", "dinov3_vitl16_lvd1689m_pooler_l2_bf16_ea8dc286_v1", "read_error", None),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO perceptual_hashes (file_id, algorithm, model_version, status, hash_hex) VALUES (?, ?, ?, ?, ?)",
+            [
+                (1, "phash64", "pil_numpy_exif_v1", "ok", "11" * 32),
+                (2, "dhash64", "pil_numpy_exif_v1", "decode_error", None),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO person_pose_file_runs (file_id, status) VALUES (?, ?)",
+            [(2, "posed"), (3, "no_person"), (4, "read_error")],
+        )
+        conn.executemany(
+            "INSERT INTO person_pose_results (file_id, status) VALUES (?, ?)",
+            [(2, "posed"), (4, "posed")],
+        )
+        conn.executemany(
+            "INSERT INTO pose_derived_file_summaries (file_id, status, derivation_policy_version) VALUES (?, ?, ?)",
+            [(2, "derived", "pose_regions_rtmw133_upright_v1")],
+        )
+        conn.executemany(
+            "INSERT INTO pose_derived_person_metrics (file_id, status) VALUES (?, ?)",
+            [(2, "derived")],
+        )
+        conn.executemany(
+            "INSERT INTO pose_derived_regions (file_id, region_type, region_usable, usable_for_embedding) VALUES (?, ?, ?, ?)",
+            [(2, "face", 1, 1), (2, "pelvis_buttocks_candidate", 0, 0)],
+        )
+        conn.executemany(
+            "INSERT INTO pose_derived_labels (file_id, status) VALUES (?, ?)",
+            [(2, "derived")],
+        )
+        conn.executemany(
+            "INSERT INTO watermark_annotations (file_id, tag, source, status) VALUES (?, ?, ?, ?)",
+            [(1, "wm", "folder_path", "bbox_needed"), (2, "nc", "folder_path", "bbox_needed")],
+        )
+        conn.executemany(
+            "INSERT INTO image_tags (file_id, source, tag_type, is_manual) VALUES (?, ?, ?, ?)",
+            [(1, "folder_path", "source_folder", 0), (2, "unexpected_source", "quality", 1)],
+        )
+        conn.executemany(
+            "INSERT INTO file_identity_links (file_id, source, link_type) VALUES (?, ?, ?)",
+            [(1, "ig_parent_folder", "home_folder_member"), (2, "unexpected_identity_source", "curated_override")],
+        )
+        conn.executemany(
+            "INSERT INTO identity_aliases (source_root, alias_type) VALUES (?, ?)",
+            [("ig", "folder_name"), ("ig", "ig_handle")],
+        )
+        conn.executemany(
+            "INSERT INTO candidate_identity_evidence (evidence_status) VALUES (?)",
+            [("mixed_or_ambiguous",), ("strong_folder_candidate",)],
+        )
+        conn.executemany(
+            "INSERT INTO face_identity_matches (review_status, match_tier) VALUES (?, ?)",
+            [("unreviewed", "strong_candidate"), ("unreviewed", "ambiguous")],
+        )
+        conn.executemany(
+            "INSERT INTO ig_pose_region_coverage_summaries (folder_identifier, candidate_id, derivation_policy_version) VALUES (?, ?, ?)",
+            [("ig", "candidate_a", "pose_regions_rtmw133_upright_v1")],
+        )
+        if include_gap_views:
+            conn.executescript(
+                """
+                CREATE VIEW v_search_files AS
+                SELECT
+                    f.file_id,
+                    f.path,
+                    f.root_name,
+                    f.relative_path,
+                    CASE
+                        WHEN f.file_id = 1 THEN 'missing_pose_summary'
+                        WHEN f.file_id = 2 THEN 'face_only_human'
+                        WHEN f.file_id = 3 THEN 'no_pose_person'
+                        ELSE 'ready'
+                    END AS search_processing_status
+                FROM files AS f;
+
+                CREATE VIEW v_search_processing_gaps AS
+                SELECT * FROM v_search_files WHERE search_processing_status <> 'ready';
+                """
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class ModelPipelineInventoryTests(unittest.TestCase):
+    def test_script_discovery_finds_python_batch_and_powershell_workflows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            scripts_root = _build_scripts_fixture(Path(tmp))
+            inventory = discover_script_inventory(scripts_root)
+            kinds = {row["kind"] for row in inventory["entries"]}
+            paths = {row["path"] for row in inventory["entries"]}
+            self.assertEqual(inventory["status"], "present")
+            self.assertIn("python", kinds)
+            self.assertIn("batch", kinds)
+            self.assertIn("powershell", kinds)
+            self.assertTrue(any("build_asset_hashes.py" in path for path in paths))
+            self.assertTrue(any("scan_library_incremental.py" in path for path in paths))
+
+    def test_model_artifact_discovery_reports_paths_sizes_and_model_names_without_reading_binaries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            scripts_root, pose_root, hf_root = _build_model_fixture(Path(tmp))
+            inventory = discover_model_artifacts(scripts_root, pose_root, hf_root)
+            entries = inventory["entries"]
+            self.assertEqual(inventory["status"], "present")
+            self.assertEqual(len(entries), 10)
+            self.assertTrue(any(entry["model"] == "google/siglip2-so400m-patch14-384" for entry in entries))
+            self.assertTrue(any(entry["model"] == "facebook/dinov3-vitl16-pretrain-lvd1689m" for entry in entries))
+            self.assertTrue(any(entry["path"].endswith("yolo26n-pose.pt") for entry in entries))
+            self.assertTrue(all("bytes" in entry and entry["bytes"] > 0 for entry in entries))
+
+    def test_missing_scripts_root_returns_partially_available(self) -> None:
+        inventory = discover_script_inventory(Path(tempfile.gettempdir()) / "definitely_missing_inventory_root")
+        self.assertEqual(inventory["status"], "partially_available")
+        self.assertTrue(inventory["warnings"])
+
+    def test_inventory_measures_coverage_and_gap_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "inventory.sqlite"
+            _build_inventory_db(db_path)
+            scripts_root, pose_root, hf_root = _build_model_fixture(tmp_path)
+            db = ReadOnlySQLite(db_path)
+            inventory = collect_inventory(
+                db,
+                repo_root=REPO_ROOT,
+                scripts_root=scripts_root,
+                pose_pipeline_root=pose_root,
+                hf_cache_root=hf_root,
+                case_file_ids=[1, 2],
+            )
+            exact = inventory["production_coverage"]["exact_hashes"]
+            self.assertEqual(exact["status"], "present")
+            self.assertEqual(exact["distinct_files_with_exact_hashes"], 1)
+            self.assertEqual(exact["missing_or_blank_hash_rows"], 1)
+            self.assertEqual(exact["invalid_hash_rows"], 1)
+            self.assertEqual(exact["orphan_hash_rows"], 1)
+            self.assertEqual(exact["failed_hash_rows"], 1)
+            self.assertEqual(exact["coverage_percent"], 25.0)
+            self.assertTrue(any(row["model"] == "buffalo_l" for row in inventory["production_coverage"]["face_embeddings"]["model_counts"]))
+            self.assertTrue(any(row["model"] == "google/siglip2-so400m-patch14-384" for row in inventory["production_coverage"]["siglip_embeddings"]["model_counts"]))
+            self.assertTrue(any(row["model_name"] == "facebook/dinov3-vitl16-pretrain-lvd1689m" for row in inventory["production_coverage"]["dino_embeddings"]["model_counts"]))
+            gap = inventory["processing_gap_logic"]
+            self.assertEqual(gap["status"], "present")
+            self.assertEqual(gap["precedence"][1]["search_processing_status"], "missing_pose_summary")
+            self.assertIn("missing_pose_summary", gap["explanation"])
+            case_row = inventory["case_study"]["rows"][0]
+            self.assertEqual(case_row["file_id"], 1)
+            self.assertEqual(case_row["search_processing_status"], "missing_pose_summary")
+            self.assertFalse(case_row["artifact_presence"]["face_embeddings"])
+            self.assertFalse(case_row["artifact_presence"]["siglip_embeddings"])
+            self.assertFalse(case_row["artifact_presence"]["dino_embeddings"])
+            markdown = render_markdown(inventory)
+            self.assertIn("## Scripts And Workflows", markdown)
+            self.assertIn("## Models And Providers", markdown)
+            self.assertIn("## Processing-Gap Logic", markdown)
+
+    def test_missing_asset_hashes_table_is_reported_without_crashing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "no_hashes.sqlite"
+            _build_inventory_db(db_path, include_asset_hashes=False)
+            db = ReadOnlySQLite(db_path)
+            inventory = collect_inventory(db, repo_root=REPO_ROOT, scripts_root=tmp_path / "scripts")
+            exact = inventory["production_coverage"]["exact_hashes"]
+            self.assertEqual(exact["status"], "missing_table")
+            self.assertEqual(exact["distinct_files_with_exact_hashes"], 0)
+            self.assertEqual(exact["coverage_percent"], 0.0)
+            self.assertTrue(exact["blockers"])
+            self.assertTrue(exact["warnings"])
+            contract = next(row for row in inventory["database_artifact_contracts"] if row["name"] == "asset_hashes")
+            self.assertEqual(contract["status"], "missing_table")
+
+    def test_markdown_and_json_reports_are_written_and_redacted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "inventory.sqlite"
+            _build_inventory_db(db_path)
+            scripts_root = _build_scripts_fixture(tmp_path / "scripts")
+            _scripts_root_model, pose_root, hf_root = _build_model_fixture(tmp_path)
+            _write_text(scripts_root / "library_index" / "yolo26n-pose.pt", "pose checkpoint")
+            output_md = tmp_path / "reports" / "model_pipeline_inventory.md"
+            output_json = tmp_path / "reports" / "model_pipeline_inventory.json"
+            code = inventory_main(
+                [
+                    "--db-path",
+                    str(db_path),
+                    "--scripts-root",
+                    str(scripts_root),
+                    "--pose-pipeline-root",
+                    str(pose_root),
+                    "--hf-cache-root",
+                    str(hf_root),
+                    "--case-file-range",
+                    "1",
+                    "2",
+                    "--output",
+                    str(output_md),
+                    "--summary",
+                ]
+            )
+            self.assertEqual(code, 0)
+            self.assertTrue(output_md.exists())
+            markdown = output_md.read_text(encoding="utf-8")
+            self.assertIn("## New-File Gap Case Study", markdown)
+            self.assertNotIn(r"G:\Programs\scripts", markdown)
+            self.assertNotIn(r"G:\Programs\pose_pipeline", markdown)
+            self.assertIn("## Scripts And Workflows", markdown)
+            self.assertIn("## Models And Providers", markdown)
+            self.assertIn("build_asset_hashes.py", markdown)
+            self.assertIn("yolo26n-pose.pt", markdown)
+            self.assertIn("<scripts_root>", render_markdown({"paths": {"scripts_root": r"G:\Programs\scripts", "pose_pipeline_root": r"G:\Programs\pose_pipeline", "hf_cache_root": r"G:\Programs\hf_cache"}}))
+            code = inventory_main(
+                [
+                    "--db-path",
+                    str(db_path),
+                    "--scripts-root",
+                    str(scripts_root),
+                    "--pose-pipeline-root",
+                    str(pose_root),
+                    "--hf-cache-root",
+                    str(hf_root),
+                    "--case-file-range",
+                    "1",
+                    "2",
+                    "--output",
+                    str(output_json),
+                    "--output-format",
+                    "json",
+                ]
+            )
+            self.assertEqual(code, 0)
+            self.assertTrue(output_json.exists())
+            payload = json.loads(output_json.read_text(encoding="utf-8"))
+            self.assertEqual(payload["inventory_type"], "model_pipeline_inventory")
+
+    def test_collect_inventory_does_not_modify_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "inventory.sqlite"
+            _build_inventory_db(db_path)
+            scripts_root, pose_root, hf_root = _build_model_fixture(tmp_path)
+            tracked = [path for path in (scripts_root, pose_root, hf_root) if path.exists()]
+            before = {path: (path.stat().st_mtime_ns, path.stat().st_size) for path in tracked}
+            collect_inventory(ReadOnlySQLite(db_path), repo_root=REPO_ROOT, scripts_root=scripts_root, pose_pipeline_root=pose_root, hf_cache_root=hf_root)
+            after = {path: (path.stat().st_mtime_ns, path.stat().st_size) for path in tracked}
+            self.assertEqual(before, after)
+
+
+if __name__ == "__main__":
+    unittest.main()

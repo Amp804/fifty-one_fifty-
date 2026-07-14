@@ -17,6 +17,7 @@ Implemented:
 - explicit opt-in static browser-side review decision controls for HTML search reports, with local JSON/CSV decision downloads that are not database truth;
 - explicit opt-in static browser-side row-level annotation proposal controls for HTML search reports, with local JSON/CSV downloads that are not database truth;
 - read-only metadata and lifecycle inventory tooling for production SQLite, IG folder index exports, measured relocation/hash summaries, and draft manifest/table options;
+- read-only model pipeline inventory tooling for processing scripts, model artifacts, SQLite artifact contracts, production coverage, and processing-gap logic;
 - read-only ingestion preflight for approved roots and root-relative scopes, with filesystem classification proposals and no SQLite or source-file writes;
 - batched read-only ingestion preflight lookups with separate filesystem, path, filename/size, hash, and missing-file phase timings plus query counters;
 - batched ingestion preflight path and filename/size lookups now use root-scoped `IN` queries per chunk instead of per-row joins;
@@ -72,7 +73,7 @@ $env:PYTHONPATH = "G:\Programs\library_manager\src"
 python -m unittest discover -s tests
 ```
 
-Latest local result: 178 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-13 ingestion preflight batching update. Small read-only production preflights succeeded against `ig/120901_` and `ig/1jaelaa`, and the revised lookup queries report actual query-log deltas. Controlled file-registration work is now present as a separate preview/apply path with a dry-run default and explicit confirmation token.
+Latest local result: 185 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-14 model pipeline inventory update. Small read-only production preflights succeeded against `ig/120901_` and `ig/1jaelaa`, the revised lookup queries report actual query-log deltas, and the read-only model pipeline inventory smoke succeeded against the production database and local script/model roots.
 
 ## Local Service
 
