@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 
 from library_manager.api.app import create_app
 from library_manager.db.readonly import ReadOnlySQLite
+from library_manager.ingestion_preflight import IngestionPreflightService
 from library_manager.ingestion_registration import (
     REGISTRATION_CONFIRMATION_TOKEN,
     ControlledFileRegistrationService,
@@ -39,7 +40,7 @@ class IngestionRegistrationTests(unittest.TestCase):
         self._write_bytes("changed.jpg", b"changed-image-bytes")
         self._write_bytes("new_only.jpg", b"brand-new-image-bytes")
         self._write_bytes("nested/nested_keep.jpg", b"nested-image-bytes")
-        self._write_bytes("unicode_Ã±.jpg", b"unicode-image-bytes")
+        self._write_bytes("unicode_ñ.jpg", b"unicode-image-bytes")
         self._write_bytes("unsupported.txt", b"plain text")
         self.db_path = self.repo_root / "fixture.sqlite"
         shutil.copy2(FIXTURE, self.db_path)
@@ -186,6 +187,21 @@ class IngestionRegistrationTests(unittest.TestCase):
         self.assertFalse(result["database_written"])
         self.assertEqual(result["proposed_insert_count"], 3)
         self.assertEqual(self._count("files"), self.file_count_before)
+
+    def test_registration_preview_matches_preflight_for_same_request(self) -> None:
+        request = IngestionRegistrationRequest(
+            profile="fixture",
+            root_id="ingest_root",
+            relative_path="nested",
+            sample_limit=10,
+        )
+        preflight = IngestionPreflightService(ReadOnlySQLite(self.db_path), config=self._config()).preflight(
+            request.to_preflight_request()
+        )
+        registration = self._service().register(request)
+        self.assertEqual(registration["classification_counts"], preflight["classification_counts"])
+        self.assertEqual(registration["proposed_insert_count"], preflight["proposed_new_count"])
+        self.assertEqual(registration["sample_rows"], preflight["sample_rows"])
 
     def test_registration_inserts_only_new_supported_rows_and_preserves_existing_rows(self) -> None:
         before = self.file_count_before
@@ -468,6 +484,43 @@ class IngestionRegistrationTests(unittest.TestCase):
                 os.environ["LIBRARY_MANAGER_CONFIG"] = previous_config
             tmp.cleanup()
 
+    def test_schema_guard_handles_absent_files_table_structurally(self) -> None:
+        tmp, db_path, _root, config_path = self._create_guard_fixture(include_files_table=False)
+        previous_config = os.environ.get("LIBRARY_MANAGER_CONFIG")
+        os.environ["LIBRARY_MANAGER_CONFIG"] = str(config_path)
+        try:
+            service = ControlledFileRegistrationService(ReadOnlySQLite(db_path), config=None)
+            dry_run = service.register(
+                IngestionRegistrationRequest(
+                    profile="fixture",
+                    root_id="ingest_root",
+                    relative_path="nested",
+                    apply=False,
+                )
+            )
+            apply_result = service.register(
+                IngestionRegistrationRequest(
+                    profile="fixture",
+                    root_id="ingest_root",
+                    relative_path="nested",
+                    apply=True,
+                    confirmation_token=self.tok,
+                )
+            )
+            self.assertFalse(dry_run["schema_compatible"])
+            self.assertFalse(apply_result["schema_compatible"])
+            self.assertFalse(apply_result["database_written"])
+            self.assertEqual(apply_result["status"], "blocked")
+            self.assertTrue(dry_run["missing_required_columns"])
+            self.assertTrue(apply_result["missing_required_columns"])
+            self.assertFalse(apply_result["file_id_generation_supported"])
+        finally:
+            if previous_config is None:
+                os.environ.pop("LIBRARY_MANAGER_CONFIG", None)
+            else:
+                os.environ["LIBRARY_MANAGER_CONFIG"] = previous_config
+            tmp.cleanup()
+
     def test_rolls_back_on_injected_failure(self) -> None:
         service = self._service()
         before = self.file_count_before
@@ -593,7 +646,7 @@ class IngestionRegistrationTests(unittest.TestCase):
     def _seed_db(self) -> None:
         keep_path = self.root / "keep.jpg"
         changed_path = self.root / "changed.jpg"
-        unicode_path = self.root / "unicode_Ã±.jpg"
+        unicode_path = self.root / "unicode_ñ.jpg"
         keep_stat = keep_path.stat()
         changed_stat = changed_path.stat()
         with closing(sqlite3.connect(self.db_path)) as conn:
@@ -718,6 +771,7 @@ class IngestionRegistrationTests(unittest.TestCase):
     def _create_guard_fixture(
         self,
         *,
+        include_files_table: bool = True,
         missing_tag_normalization: bool = False,
         bad_file_id: bool = False,
         bad_default_value: int | None = None,
@@ -733,8 +787,8 @@ class IngestionRegistrationTests(unittest.TestCase):
         needs_tag_default = bad_default_value if bad_default_value is not None else 0
         needs_tag_column = "" if missing_tag_normalization else f", needs_tag_normalization INTEGER DEFAULT {needs_tag_default}"
         with closing(sqlite3.connect(db_path)) as conn:
-            conn.executescript(
-                f"""
+            conn.execute(
+                """
                 CREATE TABLE roots (
                     root_name TEXT PRIMARY KEY,
                     path TEXT,
@@ -745,38 +799,43 @@ class IngestionRegistrationTests(unittest.TestCase):
                     build_identity_centroids INTEGER,
                     read_exif_tags INTEGER,
                     last_config_seen TEXT
-                );
-                CREATE TABLE files (
-                    file_id {file_id_decl},
-                    path TEXT NOT NULL,
-                    root_name TEXT,
-                    role TEXT,
-                    priority INTEGER,
-                    phase TEXT,
-                    relative_path TEXT,
-                    parent_folder TEXT,
-                    top_folder TEXT,
-                    filename TEXT,
-                    stem TEXT,
-                    extension TEXT,
-                    size_bytes INTEGER,
-                    mtime_ns INTEGER,
-                    missing INTEGER DEFAULT 0,
-                    needs_metadata INTEGER DEFAULT {needs_metadata_default},
-                    needs_face_embedding INTEGER DEFAULT 0,
-                    needs_image_embedding INTEGER DEFAULT 0
-                    {needs_tag_column},
-                    read_error TEXT,
-                    face_status TEXT,
-                    face_count INTEGER,
-                    primary_face_score REAL,
-                    primary_face_area_ratio REAL,
-                    primary_face_center_score REAL,
-                    extra_face_count INTEGER,
-                    face_processed_at TEXT
-                );
+                )
                 """
             )
+            if include_files_table:
+                conn.execute(
+                    f"""
+                    CREATE TABLE files (
+                        file_id {file_id_decl},
+                        path TEXT NOT NULL,
+                        root_name TEXT,
+                        role TEXT,
+                        priority INTEGER,
+                        phase TEXT,
+                        relative_path TEXT,
+                        parent_folder TEXT,
+                        top_folder TEXT,
+                        filename TEXT,
+                        stem TEXT,
+                        extension TEXT,
+                        size_bytes INTEGER,
+                        mtime_ns INTEGER,
+                        missing INTEGER DEFAULT 0,
+                        needs_metadata INTEGER DEFAULT {needs_metadata_default},
+                        needs_face_embedding INTEGER DEFAULT 0,
+                        needs_image_embedding INTEGER DEFAULT 0
+                        {needs_tag_column},
+                        read_error TEXT,
+                        face_status TEXT,
+                        face_count INTEGER,
+                        primary_face_score REAL,
+                        primary_face_area_ratio REAL,
+                        primary_face_center_score REAL,
+                        extra_face_count INTEGER,
+                        face_processed_at TEXT
+                    )
+                    """
+                )
             conn.execute(
                 """
                 INSERT INTO roots (

@@ -72,7 +72,7 @@ $env:PYTHONPATH = "G:\Programs\library_manager\src"
 python -m unittest discover -s tests
 ```
 
-Latest local result: 152 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-13 ingestion preflight batching update. Small read-only production preflights succeeded against `ig/120901_` and `ig/1jaelaa`, and the revised lookup queries report actual query-log deltas. Controlled file-registration work is now present as a separate preview/apply path with a dry-run default and explicit confirmation token.
+Latest local result: 178 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-13 ingestion preflight batching update. Small read-only production preflights succeeded against `ig/120901_` and `ig/1jaelaa`, and the revised lookup queries report actual query-log deltas. Controlled file-registration work is now present as a separate preview/apply path with a dry-run default and explicit confirmation token.
 
 ## Local Service
 

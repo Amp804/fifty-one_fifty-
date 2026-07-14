@@ -87,68 +87,116 @@ class IngestionPreflightService:
         self.config = config or load_config()
 
     def preflight(self, request: IngestionPreflightRequest) -> dict[str, Any]:
+        inspection = self._inspect_request(request)
+        return inspection["public_result"]
+
+    def _inspect_request(self, request: IngestionPreflightRequest) -> dict[str, Any]:
         started = perf_counter()
         query_log_started = len(self.db.query_log)
         normalized = request.normalized()
         warnings: list[str] = []
         blocked_reasons: list[str] = []
 
+        def package(
+            public_result: dict[str, Any],
+            *,
+            retained_rows: list[dict[str, Any]],
+            root: LibraryRootConfig | None,
+            resolved_root_name: str | None,
+        ) -> dict[str, Any]:
+            root_defaults = self._default_root_file_state(root, resolved_root_name)
+            public_result = dict(public_result)
+            public_result["total_preflight_queries"] = len(self.db.query_log) - query_log_started
+            return {
+                "public_result": public_result,
+                "retained_rows": retained_rows,
+                "root": root,
+                "resolved_root_name": resolved_root_name,
+                "root_defaults": root_defaults,
+                "query_log_started": query_log_started,
+            }
+
         root = self._resolve_root(normalized.root_id)
         if root is None:
-            return self._blocked(
-                normalized,
-                warnings,
-                blocked_reasons,
-                started,
-                reason=f"Root {normalized.root_id!r} is not configured.",
-                query_log_started=query_log_started,
+            return package(
+                self._blocked(
+                    normalized,
+                    warnings,
+                    blocked_reasons,
+                    started,
+                    reason=f"Root {normalized.root_id!r} is not configured.",
+                    query_log_started=query_log_started,
+                ),
+                retained_rows=[],
+                root=None,
+                resolved_root_name=None,
             )
 
         root_path = Path(root.path)
         if not root_path.exists():
-            return self._blocked(
-                normalized,
-                warnings,
-                blocked_reasons,
-                started,
+            return package(
+                self._blocked(
+                    normalized,
+                    warnings,
+                    blocked_reasons,
+                    started,
+                    root=root,
+                    reason=f"Configured root path does not exist: {root_path}",
+                    query_log_started=query_log_started,
+                ),
+                retained_rows=[],
                 root=root,
-                reason=f"Configured root path does not exist: {root_path}",
-                query_log_started=query_log_started,
+                resolved_root_name=root.root_name,
             )
 
         try:
             root_real = root_path.resolve(strict=True)
             scoped_root = self._resolve_scoped_root(root_real, normalized.relative_path)
         except ValueError as exc:
-            return self._blocked(
-                normalized,
-                warnings,
-                blocked_reasons,
-                started,
+            return package(
+                self._blocked(
+                    normalized,
+                    warnings,
+                    blocked_reasons,
+                    started,
+                    root=root,
+                    reason=str(exc),
+                    query_log_started=query_log_started,
+                ),
+                retained_rows=[],
                 root=root,
-                reason=str(exc),
-                query_log_started=query_log_started,
+                resolved_root_name=root.root_name,
             )
         except OSError as exc:
-            return self._blocked(
-                normalized,
-                warnings,
-                blocked_reasons,
-                started,
+            return package(
+                self._blocked(
+                    normalized,
+                    warnings,
+                    blocked_reasons,
+                    started,
+                    root=root,
+                    reason=f"Unable to resolve scoped root: {exc}",
+                    query_log_started=query_log_started,
+                ),
+                retained_rows=[],
                 root=root,
-                reason=f"Unable to resolve scoped root: {exc}",
-                query_log_started=query_log_started,
+                resolved_root_name=root.root_name,
             )
 
         if not scoped_root.exists():
-            return self._blocked(
-                normalized,
-                warnings,
-                blocked_reasons,
-                started,
+            return package(
+                self._blocked(
+                    normalized,
+                    warnings,
+                    blocked_reasons,
+                    started,
+                    root=root,
+                    reason=f"Requested scope does not exist: {scoped_root}",
+                    query_log_started=query_log_started,
+                ),
+                retained_rows=[],
                 root=root,
-                reason=f"Requested scope does not exist: {scoped_root}",
-                query_log_started=query_log_started,
+                resolved_root_name=root.root_name,
             )
 
         resolved_root_name = self._resolve_database_root_name(root)
@@ -175,46 +223,51 @@ class IngestionPreflightService:
                 )
                 scan_ms = round((perf_counter() - scan_started) * 1000.0, 3)
                 classification_counts = self._classification_counts(retained_rows)
-                return self._result_payload(
-                    normalized,
+                return package(
+                    self._result_payload(
+                        normalized,
+                        root=root,
+                        warnings=warnings,
+                        blocked_reasons=blocked_reasons,
+                        status="blocked",
+                        discovered_count=discovered_count,
+                        retained_count=len(retained_rows),
+                        hash_eligible_count=0,
+                        supported_count=sum(1 for row in retained_rows if row["supported"]),
+                        classification_counts=classification_counts,
+                        missing_rows=[],
+                        missing_count=None,
+                        missing_assessment_complete=False,
+                        sample_rows=self._sample_rows(retained_rows, normalized.sample_limit),
+                        threshold=threshold,
+                        would_exceed_threshold=True,
+                        would_run=False,
+                        threshold_assessment_complete=True,
+                        discovered_count_is_lower_bound=True,
+                        hash_index_available=False,
+                        preferred_hash_algorithm="sha256",
+                        started=started,
+                        filesystem_discovery_ms=scan_ms,
+                        database_path_lookup_ms=0.0,
+                        database_name_size_lookup_ms=0.0,
+                        file_hashing_ms=0.0,
+                        database_hash_lookup_ms=0.0,
+                        missing_file_assessment_ms=0.0,
+                        scan_ms=scan_ms,
+                        hash_ms=0.0,
+                        scan_capped=processing_capped or discovery_capped,
+                        requested_root_id=normalized.root_id,
+                        resolved_root_name=resolved_root_name,
+                        path_lookup_queries=0,
+                        name_size_lookup_queries=0,
+                        hash_algorithm_lookup_queries=0,
+                        hash_lookup_queries=0,
+                        missing_file_queries=0,
+                        total_preflight_queries=len(self.db.query_log) - query_log_started,
+                    ),
+                    retained_rows=retained_rows,
                     root=root,
-                    warnings=warnings,
-                    blocked_reasons=blocked_reasons,
-                    status="blocked",
-                    discovered_count=discovered_count,
-                    retained_count=len(retained_rows),
-                    hash_eligible_count=0,
-                    supported_count=sum(1 for row in retained_rows if row["supported"]),
-                    classification_counts=classification_counts,
-                    missing_rows=[],
-                    missing_count=None,
-                    missing_assessment_complete=False,
-                    sample_rows=self._sample_rows(retained_rows, normalized.sample_limit),
-                    threshold=threshold,
-                    would_exceed_threshold=True,
-                    would_run=False,
-                    threshold_assessment_complete=True,
-                    discovered_count_is_lower_bound=True,
-                    hash_index_available=False,
-                    preferred_hash_algorithm="sha256",
-                    started=started,
-                    filesystem_discovery_ms=scan_ms,
-                    database_path_lookup_ms=0.0,
-                    database_name_size_lookup_ms=0.0,
-                    file_hashing_ms=0.0,
-                    database_hash_lookup_ms=0.0,
-                    missing_file_assessment_ms=0.0,
-                    scan_ms=scan_ms,
-                    hash_ms=0.0,
-                    scan_capped=processing_capped or discovery_capped,
-                    requested_root_id=normalized.root_id,
                     resolved_root_name=resolved_root_name,
-                    path_lookup_queries=0,
-                    name_size_lookup_queries=0,
-                    hash_algorithm_lookup_queries=0,
-                    hash_lookup_queries=0,
-                    missing_file_queries=0,
-                    total_preflight_queries=len(self.db.query_log) - query_log_started,
                 )
             if discovered_count > normalized.max_files:
                 processing_capped = True
@@ -395,7 +448,12 @@ class IngestionPreflightService:
             missing_file_queries=missing_file_queries,
             total_preflight_queries=len(self.db.query_log) - query_log_started,
         )
-        return payload
+        return package(
+            payload,
+            retained_rows=retained_rows,
+            root=root,
+            resolved_root_name=resolved_root_name,
+        )
 
     def _resolve_root(self, root_id: str) -> LibraryRootConfig | None:
         for root in self.config.library_roots:
@@ -436,6 +494,32 @@ class IngestionPreflightService:
             if row and row.get("root_name"):
                 return str(row["root_name"])
         return root.root_name
+
+    def _default_root_file_state(self, root: LibraryRootConfig | None, root_name: str | None) -> dict[str, Any]:
+        if root_name is None or not self.db.table_exists("files"):
+            return {"role": None, "phase": "unknown", "priority": 0}
+        row = self.db.fetch_one(
+            """
+            SELECT role, phase, priority, COUNT(*) AS row_count
+            FROM files
+            WHERE root_name = ?
+            GROUP BY role, phase, priority
+            ORDER BY row_count DESC, priority ASC, role ASC, phase ASC
+            LIMIT 1
+            """,
+            (root_name,),
+        )
+        if row:
+            return {
+                "role": _normalized_text(row.get("role")) or (root.role if root else None),
+                "phase": _normalized_text(row.get("phase")) or "unknown",
+                "priority": int(row.get("priority")) if row.get("priority") is not None else (root.order if root else 0),
+            }
+        return {
+            "role": root.role if root else None,
+            "phase": "unknown",
+            "priority": root.order if root else 0,
+        }
 
     def _normalize_relative_path(self, relative_path: str) -> str:
         return str(PureWindowsPath(relative_path.replace("/", "\\")))

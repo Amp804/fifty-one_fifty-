@@ -96,6 +96,7 @@ class ControlledSQLiteWriter:
                 )
                 lookup_queries += path_lookup_queries + relative_lookup_queries
 
+                planned_inserts: list[dict[str, Any]] = []
                 for row in rows:
                     classification = self._classify_row(
                         root_name,
@@ -109,11 +110,7 @@ class ControlledSQLiteWriter:
                     if classification["status"] == "skip_existing":
                         skipped_existing_rows.append(classification["row"])
                         continue
-                    cursor = conn.execute(self._insert_sql(), self._registration_row_values(row))
-                    insert_queries += 1
-                    if cursor.lastrowid is not None:
-                        inserted_file_ids.append(int(cursor.lastrowid))
-                    inserted_rows.append(dict(row))
+                    planned_inserts.append(classification["row"])
 
                 if conflict_rows:
                     conn.rollback()
@@ -130,6 +127,13 @@ class ControlledSQLiteWriter:
                         insert_queries=0,
                         transaction_ms=transaction_ms,
                     )
+
+                for row in planned_inserts:
+                    cursor = conn.execute(self._insert_sql(), self._registration_row_values(row))
+                    insert_queries += 1
+                    if cursor.lastrowid is not None:
+                        inserted_file_ids.append(int(cursor.lastrowid))
+                    inserted_rows.append(dict(row))
 
                 conn.commit()
             except Exception:

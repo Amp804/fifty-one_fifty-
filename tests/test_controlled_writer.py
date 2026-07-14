@@ -64,6 +64,8 @@ class ControlledSQLiteWriterTests(unittest.TestCase):
         self.assertEqual(result.inserted_count, 0)
         self.assertEqual(result.skipped_existing_count, 0)
         self.assertEqual(result.conflict_count, 1)
+        self.assertEqual(result.insert_queries, 0)
+        self.assertGreaterEqual(result.lookup_queries, 1)
 
     def test_conflicts_when_duplicate_relative_rows_already_exist(self) -> None:
         file_path = self.root / "duplicate.jpg"
