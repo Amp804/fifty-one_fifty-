@@ -1,10 +1,12 @@
 # Ingestion Preflight
 
-This document describes the read-only ingestion preflight API and CLI added for PR #16.
+This document describes the read-only ingestion preflight API and CLI added for PR #16, plus the controlled registration follow-up that consumes preflight output but uses a separate writer and separate confirmation gate.
 
 ## Purpose
 
 The preflight step inspects a configured logical root and a root-relative folder scope, then reports what would likely be registered later. It does not write production SQLite, move files, copy files, hash entire libraries, run models, or register any new rows.
+
+Controlled registration is a separate operation that may consume a successful preflight result and then apply only new file rows through an explicit confirmation token. It remains transactional, dry-run-first, and root-scoped.
 
 New files do not need embeddings or scores before registration. Similarity search remains limited to files that have already been registered and processed.
 
@@ -148,4 +150,4 @@ Invoke-RestMethod `
 
 ## Write Boundary
 
-The next PR may add an explicitly enabled, audited registration transaction. This PR stops at inspection and proposal output only.
+Controlled file registration is implemented as a separate operation with a dry-run default and explicit confirmation token. The registration path is limited to approved logical roots and root-relative scopes, and it does not update existing rows, generate embeddings, write EXIF/XMP, or modify source files.

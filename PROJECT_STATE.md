@@ -20,6 +20,7 @@ Implemented:
 - read-only ingestion preflight for approved roots and root-relative scopes, with filesystem classification proposals and no SQLite or source-file writes;
 - batched read-only ingestion preflight lookups with separate filesystem, path, filename/size, hash, and missing-file phase timings plus query counters;
 - batched ingestion preflight path and filename/size lookups now use root-scoped `IN` queries per chunk instead of per-row joins;
+- controlled file-registration previews and apply transactions for approved roots, with dry-run default behavior and explicit confirmation gating before any production SQLite writes;
 - deterministic exact-cosine face search over existing Buffalo-L embeddings;
 - read-only compatible-face search using configurable exact-cosine similarity bands;
 - batched exact face-search filter evidence retrieval without per-candidate duplicate-family lookups;
@@ -51,6 +52,7 @@ Not implemented:
 
 - Folder/global identity annotation belongs on a future folder/feed/identity page rather than normal search result reports. Any browser-side folder/global tags, aliases, NSFW flags, and notes must remain proposals until a reviewed importer and approved write contract exist.
 - Search criteria preflight should grow into a clearer estimate-and-confirm workflow for large searches. The user wants existing metadata/path/tag/root criteria such as `nsfw`, `asian`, `full-body`, root/folder, and exclude-tags filters to narrow candidate pools before expensive scans, with a preflight estimate mode that reports candidate count before the scan runs. Large candidate sets should require explicit confirmation such as `--allow-large-search` or a narrower query. Race/ethnicity filters must use existing user-provided metadata, tags, path, and folder data only, not pixel-based inference.
+- Controlled file registration is read/write only for the approved registration operation. It should remain explicit, transactional, idempotent, and auditable, and it must not expand into embeddings, scores, tag extraction, EXIF extraction, or other model work in the same request.
 - Metadata / lifecycle schema work should stay read-only until the current inventory is used to settle the draft folder-manifest and table/view contract. The existing production evidence for tags, aliases, roots, relocation, and lifecycle is incomplete, so new write paths should not be designed against assumptions.
 
 ## Safety Rules
@@ -70,7 +72,7 @@ $env:PYTHONPATH = "G:\Programs\library_manager\src"
 python -m unittest discover -s tests
 ```
 
-Latest local result: 152 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-13 ingestion preflight batching update. Small read-only production preflights succeeded against `ig/120901_` and `ig/1jaelaa`, and the revised lookup queries report actual query-log deltas.
+Latest local result: 178 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-13 ingestion preflight batching update. Small read-only production preflights succeeded against `ig/120901_` and `ig/1jaelaa`, and the revised lookup queries report actual query-log deltas. Controlled file-registration work is now present as a separate preview/apply path with a dry-run default and explicit confirmation token.
 
 ## Local Service
 
