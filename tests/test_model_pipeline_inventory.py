@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.model_pipeline_inventory import (
@@ -12,6 +14,7 @@ from library_manager.model_pipeline_inventory import (
     discover_model_artifacts,
     discover_script_inventory,
     render_markdown,
+    _redact_text,
 )
 from tools.inventory_model_pipeline import main as inventory_main
 
@@ -27,7 +30,9 @@ def _write_text(path: Path, text: str) -> None:
 def _build_scripts_fixture(root: Path) -> Path:
     _write_text(root / "scan_library_incremental.py", "def main():\n    return 'scan'\n")
     _write_text(root / "library_index" / "build_asset_hashes.py", "HASH = 'sha256'\n")
+    _write_text(root / "library_index" / "hash_summary.md", "hash summary\n")
     _write_text(root / "IG_tag_scan" / "ig_tag_scan.py", "EXIFTOOL = True\n")
+    _write_text(root / "censor_nudenet" / "censor_nudenet.py", "NUDENET = True\n")
     _write_text(root / "tools" / "run_face_queue.py", "MODEL_NAME = 'buffalo_l'\n")
     _write_text(root / "tools" / "build_dinov3_visual_embeddings.py", "MODEL_REPOSITORY = 'facebook/dinov3-vitl16-pretrain-lvd1689m'\n")
     _write_text(root / "tools" / "run_image_embed_queue.py", "MODEL_NAME = 'google/siglip2-so400m-patch14-384'\n")
@@ -113,6 +118,18 @@ def _build_inventory_db(path: Path, *, include_asset_hashes: bool = True, includ
                 model_version TEXT,
                 status TEXT,
                 hash_hex TEXT
+            );
+            CREATE TABLE image_regions (
+                file_id INTEGER,
+                region_type TEXT,
+                region_usable INTEGER,
+                usable_for_embedding INTEGER
+            );
+            CREATE TABLE region_embeddings (
+                file_id INTEGER,
+                model_name TEXT,
+                status TEXT,
+                embedding BLOB
             );
             CREATE TABLE person_pose_file_runs (
                 file_id INTEGER,
@@ -331,10 +348,15 @@ class ModelPipelineInventoryTests(unittest.TestCase):
             inventory = discover_script_inventory(scripts_root)
             kinds = {row["kind"] for row in inventory["entries"]}
             paths = {row["path"] for row in inventory["entries"]}
+            counts = inventory["counts"]
             self.assertEqual(inventory["status"], "present")
             self.assertIn("python", kinds)
             self.assertIn("batch", kinds)
             self.assertIn("powershell", kinds)
+            self.assertGreater(counts["executable_script_count"], 0)
+            self.assertGreater(counts["documentation_count"], 0)
+            self.assertEqual(counts["total_count"], len(inventory["entries"]))
+            self.assertGreater(counts["total_count"], counts["executable_script_count"])
             self.assertTrue(any("build_asset_hashes.py" in path for path in paths))
             self.assertTrue(any("scan_library_incremental.py" in path for path in paths))
 
@@ -343,24 +365,55 @@ class ModelPipelineInventoryTests(unittest.TestCase):
             scripts_root, pose_root, hf_root = _build_model_fixture(Path(tmp))
             inventory = discover_model_artifacts(scripts_root, pose_root, hf_root)
             entries = inventory["entries"]
+            summary = inventory["summary"]
             self.assertEqual(inventory["status"], "present")
             self.assertEqual(len(entries), 10)
+            self.assertEqual(summary["artifact_file_count"], 10)
+            self.assertEqual(summary["unique_logical_model_count"], 5)
+            self.assertEqual(summary["weight_file_count"], 6)
+            self.assertEqual(summary["config_file_count"], 2)
+            self.assertEqual(summary["preprocessor_file_count"], 2)
+            self.assertEqual(summary["duplicate_copy_group_count"], 1)
+            self.assertTrue(any(group["logical_model"] == "yolo26n-pose" and group["artifact_role"] == "weight" for group in summary["duplicate_copy_groups"]))
             self.assertTrue(any(entry["model"] == "google/siglip2-so400m-patch14-384" for entry in entries))
             self.assertTrue(any(entry["model"] == "facebook/dinov3-vitl16-pretrain-lvd1689m" for entry in entries))
             self.assertTrue(any(entry["path"].endswith("yolo26n-pose.pt") for entry in entries))
             self.assertTrue(all("bytes" in entry and entry["bytes"] > 0 for entry in entries))
 
-    def test_missing_scripts_root_returns_partially_available(self) -> None:
-        inventory = discover_script_inventory(Path(tempfile.gettempdir()) / "definitely_missing_inventory_root")
-        self.assertEqual(inventory["status"], "partially_available")
-        self.assertTrue(inventory["warnings"])
+    def test_missing_roots_return_not_supplied_or_partially_available(self) -> None:
+        self.assertEqual(discover_script_inventory(None)["status"], "not_supplied")
+        missing_root = discover_script_inventory(Path(tempfile.gettempdir()) / "definitely_missing_inventory_root")
+        self.assertEqual(missing_root["status"], "partially_available")
+        self.assertTrue(missing_root["warnings"])
+        missing_models = discover_model_artifacts(None, None, None)
+        self.assertEqual(missing_models["status"], "partially_available")
+        self.assertTrue(missing_models["warnings"])
+
+    def test_cli_without_scripts_env_reports_not_supplied_instead_of_defaulting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "inventory.sqlite"
+            _build_inventory_db(db_path)
+            output_md = tmp_path / "reports" / "inventory.md"
+            with mock.patch.dict(os.environ, {}, clear=False):
+                code = inventory_main([
+                    "--db-path",
+                    str(db_path),
+                    "--output",
+                    str(output_md),
+                ])
+            self.assertEqual(code, 0)
+            markdown = output_md.read_text(encoding="utf-8")
+            self.assertIn("scripts_root: `None`", markdown)
+            self.assertIn("status: `not_supplied`", markdown)
 
     def test_inventory_measures_coverage_and_gap_precedence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             db_path = tmp_path / "inventory.sqlite"
             _build_inventory_db(db_path)
-            scripts_root, pose_root, hf_root = _build_model_fixture(tmp_path)
+            scripts_root = _build_scripts_fixture(tmp_path / "scripts")
+            _model_scripts_root, pose_root, hf_root = _build_model_fixture(tmp_path)
             db = ReadOnlySQLite(db_path)
             inventory = collect_inventory(
                 db,
@@ -385,16 +438,39 @@ class ModelPipelineInventoryTests(unittest.TestCase):
             self.assertEqual(gap["status"], "present")
             self.assertEqual(gap["precedence"][1]["search_processing_status"], "missing_pose_summary")
             self.assertIn("missing_pose_summary", gap["explanation"])
+            self.assertEqual(gap["workflow_decision"], "pose_deferred")
+            pose_stage = next(row for row in inventory["stage_table"] if row["stage"] == "RTMW / YOLO pose pipeline")
+            self.assertEqual(pose_stage["workflow_decision"], "defer")
+            self.assertEqual(pose_stage["current_runnability"], "historical_or_quarantined")
+            self.assertFalse(any("pose" in step.lower() and "processing" in step.lower() for step in inventory["proposed_incremental_sequence"]))
+            capability_rows = {row["capability"]: row for row in inventory["capability_inventory"]}
+            self.assertEqual(capability_rows["nsfw_nudity_detection"]["producer_found"], True)
+            self.assertEqual(capability_rows["nsfw_nudity_detection"]["database_storage_found"], False)
+            self.assertEqual(capability_rows["blur_scoring"]["producer_found"], False)
+            self.assertEqual(capability_rows["image_quality_scoring"]["database_storage_found"], False)
+            self.assertEqual(capability_rows["aesthetic_scoring"]["database_storage_found"], False)
+            self.assertEqual(capability_rows["exif_windows_properties_metadata"]["database_storage_found"], True)
+            self.assertEqual(capability_rows["body_crop_and_body_embedding_evidence"]["workflow_decision"], "include_historical_only")
             case_row = inventory["case_study"]["rows"][0]
+            gap_row = inventory["case_study"]["artifact_gap_matrix"][0]
             self.assertEqual(case_row["file_id"], 1)
             self.assertEqual(case_row["search_processing_status"], "missing_pose_summary")
             self.assertFalse(case_row["artifact_presence"]["face_embeddings"])
             self.assertFalse(case_row["artifact_presence"]["siglip_embeddings"])
             self.assertFalse(case_row["artifact_presence"]["dino_embeddings"])
+            self.assertEqual(gap_row["exact_hash_state"], "present")
+            self.assertEqual(gap_row["metadata_exif_state"], "pending")
+            self.assertEqual(gap_row["face_embedding_state"], "missing")
+            self.assertEqual(gap_row["siglip_state"], "missing")
+            self.assertEqual(gap_row["dino_state"], "missing")
+            self.assertEqual(gap_row["pose_summary_state"], "legacy_view_precedence_artifact_ignored")
             markdown = render_markdown(inventory)
             self.assertIn("## Scripts And Workflows", markdown)
             self.assertIn("## Models And Providers", markdown)
+            self.assertIn("## Capability Inventory", markdown)
             self.assertIn("## Processing-Gap Logic", markdown)
+            self.assertIn("RTMW / YOLO pose pipeline", markdown)
+            self.assertNotIn("pose processing stays", markdown.lower())
 
     def test_missing_asset_hashes_table_is_reported_without_crashing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -419,27 +495,29 @@ class ModelPipelineInventoryTests(unittest.TestCase):
             _build_inventory_db(db_path)
             scripts_root = _build_scripts_fixture(tmp_path / "scripts")
             _scripts_root_model, pose_root, hf_root = _build_model_fixture(tmp_path)
-            _write_text(scripts_root / "library_index" / "yolo26n-pose.pt", "pose checkpoint")
             output_md = tmp_path / "reports" / "model_pipeline_inventory.md"
             output_json = tmp_path / "reports" / "model_pipeline_inventory.json"
-            code = inventory_main(
-                [
-                    "--db-path",
-                    str(db_path),
-                    "--scripts-root",
-                    str(scripts_root),
-                    "--pose-pipeline-root",
-                    str(pose_root),
-                    "--hf-cache-root",
-                    str(hf_root),
-                    "--case-file-range",
-                    "1",
-                    "2",
-                    "--output",
-                    str(output_md),
-                    "--summary",
-                ]
-            )
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "LIBRARY_MANAGER_SCRIPTS_ROOT": str(scripts_root),
+                    "LIBRARY_MANAGER_POSE_PIPELINE_ROOT": str(pose_root),
+                    "LIBRARY_MANAGER_HF_CACHE_ROOT": str(hf_root),
+                },
+                clear=False,
+            ):
+                code = inventory_main(
+                    [
+                        "--db-path",
+                        str(db_path),
+                        "--case-file-range",
+                        "1",
+                        "2",
+                        "--output",
+                        str(output_md),
+                        "--summary",
+                    ]
+                )
             self.assertEqual(code, 0)
             self.assertTrue(output_md.exists())
             markdown = output_md.read_text(encoding="utf-8")
@@ -450,26 +528,31 @@ class ModelPipelineInventoryTests(unittest.TestCase):
             self.assertIn("## Models And Providers", markdown)
             self.assertIn("build_asset_hashes.py", markdown)
             self.assertIn("yolo26n-pose.pt", markdown)
+            self.assertEqual(_redact_text(r"D:\Users\alice\Documents\files\ig_folder_index.json"), "<user_documents>\\ig_folder_index.json")
+            self.assertEqual(_redact_text(r"E:\Users\casey\Pictures\photo.jpg"), "<user_profile>\\Pictures\\photo.jpg")
             self.assertIn("<scripts_root>", render_markdown({"paths": {"scripts_root": r"G:\Programs\scripts", "pose_pipeline_root": r"G:\Programs\pose_pipeline", "hf_cache_root": r"G:\Programs\hf_cache"}}))
-            code = inventory_main(
-                [
-                    "--db-path",
-                    str(db_path),
-                    "--scripts-root",
-                    str(scripts_root),
-                    "--pose-pipeline-root",
-                    str(pose_root),
-                    "--hf-cache-root",
-                    str(hf_root),
-                    "--case-file-range",
-                    "1",
-                    "2",
-                    "--output",
-                    str(output_json),
-                    "--output-format",
-                    "json",
-                ]
-            )
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "LIBRARY_MANAGER_SCRIPTS_ROOT": str(scripts_root),
+                    "LIBRARY_MANAGER_POSE_PIPELINE_ROOT": str(pose_root),
+                    "LIBRARY_MANAGER_HF_CACHE_ROOT": str(hf_root),
+                },
+                clear=False,
+            ):
+                code = inventory_main(
+                    [
+                        "--db-path",
+                        str(db_path),
+                        "--case-file-range",
+                        "1",
+                        "2",
+                        "--output",
+                        str(output_json),
+                        "--output-format",
+                        "json",
+                    ]
+                )
             self.assertEqual(code, 0)
             self.assertTrue(output_json.exists())
             payload = json.loads(output_json.read_text(encoding="utf-8"))

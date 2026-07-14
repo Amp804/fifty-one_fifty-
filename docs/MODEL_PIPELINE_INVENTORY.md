@@ -1,22 +1,6 @@
 # Model Pipeline Inventory
 
-This document records the read-only inventory for the image-processing toolchain, model artifacts, SQLite contracts, and processing-gap logic used to plan the incremental workflow for newly registered files.
-
-The authoritative, full-detail report is generated locally under `reports/model_pipeline_inventory/` and is ignored by git.
-
-## How To Run
-
-```powershell
-$env:PYTHONPATH = "G:\Programs\library_manager\src"
-python tools\inventory_model_pipeline.py `
-    --profile production `
-    --scripts-root "G:\Programs\scripts" `
-    --pose-pipeline-root "G:\Programs\pose_pipeline" `
-    --hf-cache-root "G:\Programs\hf_cache" `
-    --case-file-range 715250 715259 `
-    --output "G:\Programs\library_manager\reports\model_pipeline_inventory\production_inventory.md" `
-    --summary
-```
+This document summarizes the read-only inventory for the image-processing scripts, model artifacts, SQLite contracts, and processing-gap logic that exist today. The authoritative detailed report is generated locally under `reports/model_pipeline_inventory/` and is ignored by git.
 
 The inventory is read-only:
 
@@ -25,47 +9,88 @@ The inventory is read-only:
 - no source images are modified;
 - no queue rows or schema changes are written.
 
+## How To Run
+
+Use explicit roots or the matching environment variables. When a value is not supplied, the inventory reports `not_supplied` or `partially_available` instead of guessing a default.
+
+```powershell
+$env:PYTHONPATH = "<repo_root>\src"
+python tools\inventory_model_pipeline.py `
+    --profile production `
+    --scripts-root <scripts_root> `
+    --pose-pipeline-root <pose_pipeline_root> `
+    --hf-cache-root <hf_cache_root> `
+    --ig-folder-index <ig_folder_index> `
+    --case-file-range 715250 715259 `
+    --output "<repo_root>\reports\model_pipeline_inventory\production_inventory.md" `
+    --summary
+```
+
+Supported environment variables:
+
+- `LIBRARY_MANAGER_SCRIPTS_ROOT`
+- `LIBRARY_MANAGER_POSE_PIPELINE_ROOT`
+- `LIBRARY_MANAGER_HF_CACHE_ROOT`
+- `LIBRARY_MANAGER_IG_FOLDER_INDEX`
+
 ## Evidence Sources
 
 | Source | Purpose | Notes |
 | --- | --- | --- |
-| `G:\Programs\scripts` | Local script/workflow discovery | Redacted in reports as `<scripts_root>`. |
-| `G:\Programs\pose_pipeline` | Pose model/checkpoint discovery | Redacted in reports as `<pose_pipeline_root>`. |
-| `G:\Programs\hf_cache` | Hugging Face model snapshot discovery | Redacted in reports as `<hf_cache_root>`. |
-| `G:\Programs\scripts\library_index\library_index.sqlite` | Production SQLite contract and coverage inspection | Opened read-only only. |
-| `C:\Users\ajone\Documents\files\ig_folder_index.json` | Optional IG folder metadata export | Reports `not_supplied` unless an explicit path is provided. |
+| `<scripts_root>` | Local script/workflow discovery | Optional. Redacted in committed reports. |
+| `<pose_pipeline_root>` | Pose model/checkpoint discovery | Optional. Redacted in committed reports. |
+| `<hf_cache_root>` | Hugging Face model snapshot discovery | Optional. Redacted in committed reports. |
+| `<production_sqlite>` | Production SQLite contract and coverage inspection | Opened read-only only. |
+| `<ig_folder_index>` | Optional IG folder metadata export | Optional. Reports `not_supplied` when absent. |
+
+## Current Evidence Snapshot
+
+Fresh production smoke on 2026-07-14 reported:
+
+| Metric | Count |
+| --- | ---: |
+| Tables | 40 |
+| Views | 18 |
+| Scripts discovered | 145 |
+| Executable scripts | 115 |
+| Documentation/reference files | 30 |
+| Configuration files | 0 |
+| Unknown relevant files | 0 |
+| Model artifact files | 10 |
+| Unique logical models | 5 |
+| Case file IDs inspected | 10 |
 
 ## Scripts And Workflows
 
-| Family | Representative scripts | What they do | Status |
-| --- | --- | --- | --- |
-| Exact hash and duplicate families | `build_asset_hashes.py`, `asset_hash_summary.py` | Compute exact file hashes and duplicate families. | Working |
-| Metadata and folder scans | `scan_library_incremental.py`, `IG_tag_scan/ig_tag_scan.py` | Historical scan/import path and ExifTool folder export. | Legacy / read-only export source |
-| Face detection and embeddings | `run_face_queue.py` | Populate Buffalo-L face embeddings and face status. | Working |
-| SigLIP embeddings | `run_image_embed_queue.py`, `build_face_crop_embeddings.py` | Populate full-image and face-primary SigLIP embeddings. | Working |
-| DINOv3 embeddings | `build_dinov3_visual_embeddings.py` | Populate global and face-primary DINOv3 embeddings. | Working |
-| Identity foundation | `build_identity_foundation.py` | Build aliases, centroids, file links, and candidate identity evidence. | Working, but provenance is still folder-heavy and mostly unreviewed |
-| Perceptual hashes | `build_perceptual_hashes.py` | Populate pHash/dHash evidence and review candidates. | Working |
-| Pose queue and derivation | `build_person_pose_queue.py`, `run_person_pose_production_chunk.py`, `derive_pose_regions_and_coverage.py`, `derive_pose_orientation_labels.py` | Produce pose summaries, region summaries, and pose labels. | Working, bounded, review-driven |
-| Review exports and provenance import | `export_pose_review.py`, `export_perceptual_review.py`, `apply_label_provenance_step4.py`, `import_incremental_labels.py` | Generate review bundles and append-only label provenance. | Working, but browser-side proposals remain provisional until imported |
-| Experimental VLM pilot | `VLM_Visible_Only_Pilot_Step_6` | Read-only local pilot for visible-only body framing labels. | Experimental |
-| Inventory tooling | `inventory_metadata_lifecycle.py`, `inventory_model_pipeline.py` | Read-only inventory reports for metadata/lifecycle and model pipeline evidence. | Read-only reporting |
+The inventory now reports scripts separately from documentation/reference files.
 
-The production inventory found 138 script/workflow entries under the scripts root.
+| Family | Representative entries | What they do | Status |
+| --- | --- | --- | --- |
+| Exact hash and duplicate families | `build_asset_hashes.py`, `asset_hash_summary.py` | Compute exact file hashes and duplicate families. | Verified / active |
+| Metadata and folder scans | `scan_library_incremental.py`, `IG_tag_scan/ig_tag_scan.py` | Historical scan path and ExifTool folder export. | Legacy / read-only export source |
+| Face detection and embeddings | `run_face_queue.py` | Populate Buffalo-L face embeddings and face status. | Verified / active |
+| SigLIP embeddings | `run_image_embed_queue.py`, `build_face_crop_embeddings.py` | Populate full-image and face-primary SigLIP embeddings. | Verified / active |
+| DINOv3 embeddings | `build_dinov3_visual_embeddings.py` | Populate global and face-primary DINOv3 embeddings. | Verified / active |
+| Identity foundation | `build_identity_foundation.py` | Build aliases, centroids, file links, and candidate identity evidence. | Present, but provenance remains mostly unreviewed |
+| Perceptual hashes | `build_perceptual_hashes.py` | Populate pHash/dHash evidence and duplicate candidates. | Verified / active |
+| Pose queue, derivation, and review tools | `build_person_pose_queue.py`, `run_person_pose_production_chunk.py`, `derive_pose_regions_and_coverage.py`, `derive_pose_orientation_labels.py`, pose review exporters | Historical pose production and review artifacts. | Historical / quarantined / deferred from future workflow |
+| Inventory tooling | `inventory_metadata_lifecycle.py`, `inventory_model_pipeline.py` | Read-only inventory reports for metadata/lifecycle and model pipeline evidence. | Read-only reporting |
 
 ## Models And Providers
 
-| Provider / model | Evidence | Status |
+The inventory groups model config, preprocessor, and weight artifacts under logical models instead of counting every file as a separate model.
+
+| Logical model / provider | Evidence | Status |
 | --- | --- | --- |
-| `buffalo_l` / InsightFace | Face embeddings in `face_embeddings`. | Working |
-| `google/siglip2-so400m-patch14-384` | Full-image SigLIP embeddings in `image_embeddings`; face-primary SigLIP embeddings in `build_face_crop_embeddings.py`. | Working |
-| `facebook/dinov3-vitl16-pretrain-lvd1689m` | Full-image and face-primary DINOv3 embeddings in `file_visual_embeddings`. | Working |
-| `rtmw_pose384_yolo26n_det` / RTMW pose stack | Pose runs, pose summaries, derived regions, and pose labels. | Working, but the stick-figure / line-segment experiments remain deferred |
-| `yolo26n-pose.pt` | Local checkpoint referenced from `G:\Programs\scripts\library_index`. | Working |
-| `ExifTool` | IG folder index export source. | Working as an external read-only scan export |
+| `buffalo_l` / InsightFace | Face embeddings in `face_embeddings`. | Verified persisted face pipeline |
+| `google/siglip2-so400m-patch14-384` | Full-image SigLIP embeddings in `image_embeddings`; face crop embeddings in `build_face_crop_embeddings.py`. | Verified persisted global/face embedding surface |
+| `facebook/dinov3-vitl16-pretrain-lvd1689m` | Full-image and face-primary DINOv3 embeddings in `file_visual_embeddings`. | Verified persisted global embedding surface |
+| `rtmw_pose384_yolo26n_det` / RTMW pose stack | Pose runs, pose summaries, derived regions, and pose labels. | Historical evidence only; quarantined/deferred |
+| `yolo26n-pose.pt` | Local checkpoint copy in `library_index`. | Duplicate checkpoint artifact; not a separate logical model |
+| `ExifTool` | IG folder index export source. | External read-only scan source |
 | `Ollama / Qwen3-VL` | Visible-only pilot workflow. | Experimental |
 
-The production inventory found 10 model-artifact entries across the pose pipeline, Hugging Face cache, and scripts workspace.
+Fresh production smoke reported 5 unique logical models across 10 artifact files.
 
 ## Database Artifact Contracts
 
@@ -92,18 +117,16 @@ The production inventory found 10 model-artifact entries across the pose pipelin
 | `perceptual_hashes` | pHash/dHash evidence. |
 | `v_search_files` / `v_search_processing_gaps` | Search-facing file projection and gap view. |
 
-The production schema inspection found 40 tables and 18 views.
-
 ## Production Coverage Highlights
 
 | Artifact family | Measured coverage / counts |
 | --- | --- |
 | Files | 715,259 files total. |
 | Exact hashes | 715,249 distinct files with valid exact hashes, or 99.9986% coverage. |
-| Face embeddings | 715,249 rows total; status breakdown is dominated by `face_found`, with smaller `no_face` and `read_error` buckets. |
-| SigLIP embeddings | 688,673 rows total; `embedded` dominates, with a smaller `read_error` bucket. |
-| DINOv3 embeddings | 711,914 rows total; `embedded` dominates, with a smaller `read_error` bucket. |
-| Perceptual hashes | 1,430,498 rows total; `phash64` and `dhash64` are both populated, with `decode_error` rows for unreadable files. |
+| Face embeddings | 715,249 rows total; face_found dominates, with smaller no_face and read_error buckets. |
+| SigLIP embeddings | 688,673 rows total; embedded dominates, with a smaller read_error bucket. |
+| DINOv3 embeddings | 711,914 rows total; embedded dominates, with a smaller read_error bucket. |
+| Perceptual hashes | 1,430,498 rows total; pHash/dHash are both populated, with decode_error rows for unreadable files. |
 | Identity links | 504,590 rows total. |
 | Identity aliases | 2,690 rows total. |
 | Candidate identity evidence | 2,320 rows total. |
@@ -116,70 +139,80 @@ The production schema inspection found 40 tables and 18 views.
 The production gap view reports:
 
 | `search_processing_status` | Count |
-| --- | --- |
+| --- | ---: |
 | `no_pose_person` | 42,212 |
 | `face_only_human` | 5,408 |
 | `missing_pose_summary` | 3,345 |
 
 ## New-File Gap Case Study
 
-The first ten registered files under `erome_new` were inspected by file ID range in the read-only inventory. They currently have:
+The ten newly registered `erome_new` files under file IDs 715250-715259 share the same broad gap pattern:
 
-- no face embeddings;
-- no SigLIP embeddings;
-- no DINO embeddings;
-- no identity links;
-- no image tags;
-- no watermark annotations;
-- no pose summary rows;
-- no pose runs or pose-derived regions.
+| file_id | relative_path | exact_hash | metadata/EXIF | face | SigLIP | DINO | tags | identity | watermark | pose_summary |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 715250 | `black\New black\Drekacakez -\Drekacakez m (1).jpg` | missing | pending | missing | missing | missing | missing | missing | missing | missing / legacy ignored |
+| 715251 | `black\New black\Drekacakez -\Drekacakez m (10).jpg` | missing | pending | missing | missing | missing | missing | missing | missing | missing / legacy ignored |
+| 715252 | `black\New black\Drekacakez -\Drekacakez m (2).jpg` | missing | pending | missing | missing | missing | missing | missing | missing | missing / legacy ignored |
+| 715253 | `black\New black\Drekacakez -\Drekacakez m (3).jpg` | missing | pending | missing | missing | missing | missing | missing | missing | missing / legacy ignored |
+| 715254 | `black\New black\Drekacakez -\Drekacakez m (4).jpg` | missing | pending | missing | missing | missing | missing | missing | missing | missing / legacy ignored |
+| 715255 | `black\New black\Drekacakez -\Drekacakez m (5).jpg` | missing | pending | missing | missing | missing | missing | missing | missing | missing / legacy ignored |
+| 715256 | `black\New black\Drekacakez -\Drekacakez m (6).jpg` | missing | pending | missing | missing | missing | missing | missing | missing | missing / legacy ignored |
+| 715257 | `black\New black\Drekacakez -\Drekacakez m (7).jpg` | missing | pending | missing | missing | missing | missing | missing | missing | missing / legacy ignored |
+| 715258 | `black\New black\Drekacakez -\Drekacakez m (8).jpg` | missing | pending | missing | missing | missing | missing | missing | missing | missing / legacy ignored |
+| 715259 | `black\New black\Drekacakez -\Drekacakez m (9).jpg` | missing | pending | missing | missing | missing | missing | missing | missing | missing / legacy ignored |
 
-The gap precedence still reports `missing_pose_summary` for those files because `v_search_files` checks for the absence of `pose_derived_file_summaries` before the later pose-related conditions. That is a precedence artifact, not evidence that the missing face/SigLIP/DINO work is complete.
+Additional capabilities were not measurable from these ten rows alone:
 
-## Working / Unknown / Deprecated Stages
+- NSFW / nude detection: producer tooling exists locally, but no production indexed score table was confirmed.
+- Blur / image-quality / aesthetic scoring: no production indexed coverage was confirmed.
+- Pose summary: missing in the view, but the label is a legacy precedence artifact and must not schedule pose work.
 
-| Stage | Status | Notes |
-| --- | --- | --- |
-| Exact hash | Working | Exact hashes are measured separately and are not assumed to be complete for every file. |
-| Metadata / filesystem scan | Working | The legacy scan/import path exists, but the IG folder export is the safer read-only evidence source. |
-| Face detection | Working | Buffalo-L is the persisted face pipeline. |
-| Face crop SigLIP2 | Working | Face-primary embedding rows exist. |
-| Full-image SigLIP2 | Working | Current global-image embedding surface. |
-| DINOv3 embeddings | Working | Both full-image and face-primary targets are populated. |
-| Perceptual hashes | Working | Useful for duplicate review, not the same as exact hashes. |
-| Identity foundation | Working but provisional | Folder/handle-heavy provenance remains unreviewed. |
-| Pose production | Working | Mature, bounded, and review-driven. |
-| Pose label preview / review | Working but provisional | Useful for human review, not truth on its own. |
-| Label provenance import | Working | Append-only assertions only. |
-| VLM visible-only pilot | Experimental | Local-only read path. |
-| Legacy full-library scan | Deprecated | Historical import path, not part of the intended incremental workflow. |
+## Implementation And Workflow Decisions
+
+| stage | implementation_status | production_population | current_runnability | output_quality | workflow_decision | notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| exact hash | present | populated | verified | accepted | include | Use for duplicate detection and relocation identity evidence. |
+| metadata / filesystem scan | present | partial | mixed | mixed | include | Windows Properties/ExifTool evidence exists in the IG index export, not as a production observation table. |
+| face detection | present | populated | verified | mixed | include | Buffalo-L remains the approved persisted face pipeline. |
+| face crop SigLIP2 | present | populated | verified | accepted | include | Face crop embeddings are approved person-related evidence. |
+| full-image SigLIP2 | present | populated | verified | accepted | include | Approved global-image embedding surface. |
+| DINOv3 embeddings | present | populated | verified | accepted | include | Approved global-image embedding surface. |
+| perceptual hashes | present | populated | verified | accepted | include | Useful for duplicate review, not the same as exact hashes. |
+| identity foundation | present | populated | verified | mixed | include | Identity evidence exists, but provenance is still folder/handle heavy and mostly unreviewed. |
+| RTMW / YOLO pose pipeline | present | populated | historical_or_quarantined | mixed_unreviewed | defer | Historical evidence only. Do not treat pose rows as approved future workflow completion evidence. `missing_pose_summary` is a legacy precedence artifact and must not schedule a pose job. |
+| pose label preview / review | present | historical_only | historical_or_quarantined | mixed_unreviewed | defer | Historical tools only; not active pipeline stages. |
+| label provenance import | present | populated | verified | mixed | include | Current pattern for file/person-level manual assertions. |
+| VLM visible-only pilot | present | empty | verified | experimental | defer | Provisional only; not imported into production provenance tables. |
+| legacy full-library scan | present | historical_only | historical_or_broken | mixed | exclude | Historical import path; not part of the intended incremental workflow. |
 
 ## Proposed Incremental Sequence
 
 1. Controlled registration under an approved logical root with no model execution.
-2. Cheap filesystem validation: containment, path normalization, size, mtime, and supported extension checks.
+2. Cheap filesystem validation: root containment, path normalization, size, mtime, and supported extension checks.
 3. Persist or confirm exact hashes only when required for duplicate detection or later exact-match reuse.
-4. EXIF / Windows Properties extraction where useful, using the existing IG folder index path rather than a new blind scanner.
-5. Valid face and body artifact stages: face detection, face embeddings, pose rows, pose-derived metrics, and region summaries.
-6. Useful global embeddings: SigLIP first, then DINOv3 where those rows are already proven compatible.
-7. Selected scores that already have working producers, such as perceptual hashes and other bounded duplicate evidence.
-8. Metadata / tag normalization, including preserving source-folder observations and provenance splits.
-9. Identity/style review and provenance imports, using append-only assertion tables and review sheets.
-10. Optional manual labels and folder/group exceptions, with browser-side proposals kept separate from truth.
-11. Pose processing stays bounded and review-driven; the unsuccessful stick-figure / line-segment experiments remain deferred.
+4. EXIF / Windows Properties extraction where useful, using the existing IG folder index export or other approved read-only sources.
+5. Approved face detection, face crops, and face embeddings.
+6. Approved body crops or body embeddings only if a non-pose producer and storage contract are separately verified; otherwise leave the stage unresolved.
+7. SigLIP, DINO, or other validated global embeddings with proven storage contracts.
+8. Only scores with verified producers and storage contracts.
+9. Metadata / tag normalization, including preserving source-folder observations and provenance splits.
+10. Identity/style review and provenance imports, using append-only assertion tables and review sheets.
+11. Manual group labels with per-file exceptions and browser-side proposals kept separate from truth.
+
+Pose processing remains historical, quarantined, and deferred from the future workflow.
 
 ## Unresolved Questions
 
 - Should `image_tags` remain the production source-folder tag store, or should it later become a migration source for canonical tags?
-- Should `missing_pose_summary` stay the top-level gap label, or should the search view expose more granular missing-artifact precedence?
+- Should `missing_pose_summary` stay in the legacy view at all, or should the search view expose more granular missing-artifact precedence without implying a pose job?
 - Should `needs_image_embedding` eventually be retired or recalculated from the actual SigLIP/DINO tables?
 - Which existing provenance tables should absorb future folder/global annotation proposals without inventing duplicate concepts?
-- Can the pose pipeline keep using current labels while deferring the unsuccessful stick-figure / line-segment experiments entirely?
+- Can body-position review rely entirely on manual group labels and per-file corrections without reintroducing a pose pipeline?
 
 ## Safety Notes
 
-- This inventory is read-only.
-- All production paths are redacted in the committed report.
+- This inventory is read-only. It does not run models or write production SQLite.
+- All production paths are redacted in committed summaries.
 - The IG folder index is an external ExifTool export; it is not authoritative SQLite truth.
-- `missing_pose_summary` is a derived gap state, not proof that other artifact families are complete.
-- Pose experiments that relied on stick-figure or line-segment artifacts remain deferred.
+- `missing_pose_summary` is a legacy view-precedence artifact and must not schedule a pose job.
+- RTMW / YOLO pose rows and exports are historical evidence only; they are deferred/quarantined from the future workflow.

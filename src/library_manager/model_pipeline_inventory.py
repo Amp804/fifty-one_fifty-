@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from collections import Counter, defaultdict
 import json
 import os
 import re
@@ -35,13 +36,14 @@ SCRIPT_EXCLUDE_DIRS = {
 }
 
 MODEL_FILE_EXTENSIONS = {".onnx", ".pt", ".safetensors", ".bin", ".json"}
-REDACTION_RULES = (
-    (r"G:\Programs\scripts\library_index", "<library_index_root>"),
-    (r"G:\Programs\scripts", "<scripts_root>"),
-    (r"G:\Programs\pose_pipeline", "<pose_pipeline_root>"),
-    (r"G:\Programs\hf_cache", "<hf_cache_root>"),
-    (r"G:\photo_data\working_sets", "<working_sets>"),
-    (r"C:\Users\ajone\Documents\files", "<user_documents>"),
+REDACTION_PATTERNS = (
+    (re.compile(r"(?i)\b[A-Z]:\\Users\\[^\\]+\\Documents\\files"), "<user_documents>"),
+    (re.compile(r"(?i)\b[A-Z]:\\Users\\[^\\]+"), "<user_profile>"),
+    (re.compile(r"(?i)\b[A-Z]:\\Programs\\scripts\\library_index"), "<library_index_root>"),
+    (re.compile(r"(?i)\b[A-Z]:\\Programs\\scripts"), "<scripts_root>"),
+    (re.compile(r"(?i)\b[A-Z]:\\Programs\\pose_pipeline"), "<pose_pipeline_root>"),
+    (re.compile(r"(?i)\b[A-Z]:\\Programs\\hf_cache"), "<hf_cache_root>"),
+    (re.compile(r"(?i)\b[A-Z]:\\photo_data\\working_sets"), "<working_sets>"),
 )
 
 KEYWORD_HINTS = (
@@ -50,6 +52,8 @@ KEYWORD_HINTS = (
     "siglip",
     "dino",
     "pose",
+    "censor",
+    "nudenet",
     "identity",
     "tag",
     "watermark",
@@ -96,9 +100,8 @@ def _read_text(path: Path, limit: int | None = None) -> str:
 
 def _redact_text(text: str) -> str:
     result = str(text)
-    for source, replacement in REDACTION_RULES:
-        result = result.replace(source, replacement)
-        result = result.replace(source.replace("\\", "/"), replacement)
+    for pattern, replacement in REDACTION_PATTERNS:
+        result = pattern.sub(replacement, result)
     return result
 
 
@@ -632,16 +635,59 @@ def _classify_script(path: Path, repo_root: Path) -> dict[str, Any]:
         if model_matches:
             info["model"] = model_matches[0]
 
+    info["category"] = _script_category(str(info["kind"]), path)
+
     return info
 
 
-def discover_script_inventory(scripts_root: str | Path) -> dict[str, Any]:
+def _script_category(kind: str, path: Path) -> str:
+    suffix = path.suffix.lower()
+    if suffix in {".py", ".bat", ".cmd", ".ps1", ".sh"}:
+        return "executable_script"
+    if suffix in {".ipynb"}:
+        return "notebook"
+    if suffix in {".json", ".ini", ".cfg", ".yaml", ".yml", ".toml"}:
+        return "configuration"
+    if suffix in {".md", ".txt", ".rst"}:
+        return "documentation"
+    if kind == "text":
+        return "documentation"
+    return "unknown_relevant"
+
+
+def _is_executable_script_entry(entry: dict[str, Any]) -> bool:
+    return entry.get("category") == "executable_script"
+
+
+def _script_inventory_counts(entries: Sequence[dict[str, Any]]) -> dict[str, int]:
+    counts = Counter(entry.get("category", "unknown_relevant") for entry in entries)
+    return {
+        "executable_script_count": int(counts.get("executable_script", 0)),
+        "notebook_count": int(counts.get("notebook", 0)),
+        "configuration_count": int(counts.get("configuration", 0)),
+        "documentation_count": int(counts.get("documentation", 0)),
+        "unknown_relevant_count": int(counts.get("unknown_relevant", 0)),
+        "total_count": len(entries),
+    }
+
+
+def discover_script_inventory(scripts_root: str | Path | None) -> dict[str, Any]:
+    if not scripts_root:
+        return {
+            "status": "not_supplied",
+            "root": None,
+            "entries": [],
+            "counts": _script_inventory_counts([]),
+            "warnings": ["Scripts root not supplied."],
+        }
+
     root = Path(scripts_root)
     if not root.exists():
         return {
             "status": "partially_available",
             "root": _redact_path(root),
             "entries": [],
+            "counts": _script_inventory_counts([]),
             "warnings": [f"Scripts root not found: {_redact_path(root)}"],
         }
 
@@ -689,6 +735,7 @@ def discover_script_inventory(scripts_root: str | Path) -> dict[str, Any]:
         "root": _redact_path(root),
         "candidate_roots": sorted({_redact_path(p, root) for p in candidate_roots}),
         "count": len(entries),
+        "counts": _script_inventory_counts(entries),
         "entries": entries,
         "warnings": warnings,
     }
@@ -757,8 +804,170 @@ def discover_model_artifacts(
     return {
         "status": "present" if entries else "partially_available",
         "entries": entries,
+        "summary": _model_inventory_summary(entries),
         "warnings": warnings,
     }
+
+
+def _model_artifact_family(entry: dict[str, Any]) -> str:
+    model = str(entry.get("model") or "")
+    kind = str(entry.get("kind") or "")
+    if model:
+        return model
+    if "pose" in kind:
+        return "pose"
+    return kind or "unknown"
+
+
+def _model_artifact_role(entry: dict[str, Any]) -> str:
+    kind = str(entry.get("kind") or "")
+    path = str(entry.get("path") or "").lower()
+    if "preprocessor" in path:
+        return "preprocessor"
+    if path.endswith(".safetensors") or path.endswith(".onnx") or path.endswith(".pt") or "weights" in kind:
+        return "weight"
+    if path.endswith("config.json") or "config" in path:
+        return "config"
+    return "artifact"
+
+
+def _model_inventory_summary(entries: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    logical_models: dict[str, dict[str, Any]] = {}
+    duplicate_groups: list[dict[str, Any]] = []
+    family_counts = Counter()
+    role_counts = Counter()
+    provider_counts = Counter()
+    for entry in entries:
+        family = _model_artifact_family(entry)
+        role = _model_artifact_role(entry)
+        provider = str(entry.get("provider") or "unknown")
+        family_counts[family] += 1
+        role_counts[role] += 1
+        provider_counts[provider] += 1
+        model_entry = logical_models.setdefault(
+            family,
+            {
+                "logical_model": family,
+                "provider": provider,
+                "artifact_count": 0,
+                "weight_files": 0,
+                "config_files": 0,
+                "preprocessor_files": 0,
+                "other_files": 0,
+                "paths": [],
+                "_role_paths": defaultdict(list),
+            },
+        )
+        model_entry["artifact_count"] += 1
+        model_entry["paths"].append(entry.get("path"))
+        model_entry["_role_paths"][role].append(entry.get("path"))
+        if role == "weight":
+            model_entry["weight_files"] += 1
+        elif role == "config":
+            model_entry["config_files"] += 1
+        elif role == "preprocessor":
+            model_entry["preprocessor_files"] += 1
+        else:
+            model_entry["other_files"] += 1
+
+    for model, payload in logical_models.items():
+        for role, paths in payload["_role_paths"].items():
+            if len(paths) > 1:
+                duplicate_groups.append(
+                    {
+                        "logical_model": model,
+                        "artifact_role": role,
+                        "artifact_count": len(paths),
+                        "paths": paths,
+                    }
+                )
+        payload.pop("_role_paths", None)
+
+    return {
+        "unique_logical_model_count": len(logical_models),
+        "artifact_file_count": len(entries),
+        "weight_file_count": int(role_counts.get("weight", 0)),
+        "config_file_count": int(role_counts.get("config", 0)),
+        "preprocessor_file_count": int(role_counts.get("preprocessor", 0)),
+        "duplicate_copy_group_count": len(duplicate_groups),
+        "duplicate_copy_groups": duplicate_groups,
+        "logical_models": sorted(logical_models.values(), key=lambda item: item["logical_model"].lower()),
+        "provider_counts": [{"provider": key, "artifact_count": value} for key, value in sorted(provider_counts.items())],
+    }
+
+
+def _capability_inventory(db: ReadOnlySQLite, script_inventory: dict[str, Any], model_inventory: dict[str, Any]) -> list[dict[str, Any]]:
+    script_paths = [str(entry.get("path") or "").lower() for entry in script_inventory.get("entries", [])]
+
+    def has_script(*needles: str) -> bool:
+        return any(any(needle in path for needle in needles) for path in script_paths)
+
+    capabilities = [
+        {
+            "capability": "nsfw_nudity_detection",
+            "producer_found": has_script("nudenet", "censor_nudenet", "censor_sam_nudenet"),
+            "database_storage_found": _object_exists(db, "nsfw_annotations") or _object_exists(db, "nudity_scores"),
+            "production_coverage": "unavailable",
+            "current_usability": "unknown",
+            "workflow_decision": "defer",
+            "notes": "Script folders suggest local NSFW tooling may exist, but no production indexed score table is present in SQLite.",
+        },
+        {
+            "capability": "blur_scoring",
+            "producer_found": has_script("blur"),
+            "database_storage_found": _object_exists(db, "blur_scores") or _object_exists(db, "image_quality_scores"),
+            "production_coverage": "unavailable",
+            "current_usability": "unknown",
+            "workflow_decision": "defer",
+            "notes": "No indexed blur-score storage was found in production SQLite.",
+        },
+        {
+            "capability": "image_quality_scoring",
+            "producer_found": has_script("quality", "aesthetic"),
+            "database_storage_found": _object_exists(db, "image_quality_scores") or _object_exists(db, "quality_scores"),
+            "production_coverage": "unavailable",
+            "current_usability": "unknown",
+            "workflow_decision": "defer",
+            "notes": "No production SQLite quality score table was confirmed.",
+        },
+        {
+            "capability": "aesthetic_scoring",
+            "producer_found": has_script("aesthetic"),
+            "database_storage_found": _object_exists(db, "aesthetic_scores"),
+            "production_coverage": "unavailable",
+            "current_usability": "unknown",
+            "workflow_decision": "defer",
+            "notes": "No indexed aesthetic score coverage was confirmed.",
+        },
+        {
+            "capability": "exif_windows_properties_metadata",
+            "producer_found": has_script("ig_tag_scan", "exiftool"),
+            "database_storage_found": _object_exists(db, "image_tags") or _object_exists(db, "metadata_observations"),
+            "production_coverage": "measured_in_external_export" if _object_exists(db, "image_tags") else "unavailable",
+            "current_usability": "verified" if _object_exists(db, "image_tags") else "unknown",
+            "workflow_decision": "include",
+            "notes": "The production SQLite does not store raw EXIF observations as a dedicated table; folder-tag evidence and external folder-index exports are the current read-only source.",
+        },
+        {
+            "capability": "body_crop_and_body_embedding_evidence",
+            "producer_found": has_script("body", "pose", "region_embeddings", "build_face_crop_embeddings", "build_dinov3_visual_embeddings"),
+            "database_storage_found": _object_exists(db, "pose_derived_regions") or _object_exists(db, "region_embeddings") or _object_exists(db, "image_regions"),
+            "production_coverage": "measured" if (_object_exists(db, "pose_derived_regions") or _object_exists(db, "region_embeddings")) else "unavailable",
+            "current_usability": "historical_only" if _object_exists(db, "pose_derived_regions") else "unknown",
+            "workflow_decision": "include_historical_only",
+            "notes": "Body-region evidence exists historically in SQLite, but the pose producer is quarantined/deferred and must not be treated as future active pipeline truth.",
+        },
+        {
+            "capability": "captions",
+            "producer_found": has_script("caption"),
+            "database_storage_found": _object_exists(db, "caption_versions") or _object_exists(db, "caption_runs"),
+            "production_coverage": "unavailable",
+            "current_usability": "unknown",
+            "workflow_decision": "defer",
+            "notes": "Caption tooling exists locally, but no production caption storage was confirmed.",
+        },
+    ]
+    return capabilities
 
 
 def _safe_count_query(db: ReadOnlySQLite, sql: str, params: Sequence[Any] = ()) -> int:
@@ -1341,9 +1550,10 @@ def _processing_gap_logic(db: ReadOnlySQLite) -> dict[str, Any]:
         "explanation": (
             "v_search_processing_gaps is a thin WHERE-filter over v_search_files. "
             "The view reports missing_pose_summary whenever pose_derived_file_summaries has no row for a file, "
-            "even if face, SigLIP, and DINO embeddings are also absent. The current needs_* file flags are advisory; "
-            "derived artifact rows determine the gap state."
+            "even if face, SigLIP, and DINO embeddings are also absent. This is a legacy view-precedence artifact and must not be used to schedule a pose job. "
+            "The current needs_* file flags are advisory; derived artifact rows determine the gap state."
         ),
+        "workflow_decision": "pose_deferred",
     }
 
 
@@ -1352,6 +1562,17 @@ def _case_study(db: ReadOnlySQLite, file_ids: Sequence[int]) -> dict[str, Any]:
     if not ids:
         return {"requested_file_ids": [], "rows": [], "warnings": []}
     placeholders = ",".join("?" for _ in ids)
+    region_embeddings_columns = set(_table_columns(db, "region_embeddings"))
+    image_regions_columns = set(_table_columns(db, "image_regions"))
+    if "file_id" in region_embeddings_columns:
+        region_embedding_exists_sql = "EXISTS(SELECT 1 FROM region_embeddings re WHERE re.file_id = f.file_id)"
+    elif "region_id" in region_embeddings_columns and "region_id" in image_regions_columns:
+        region_embedding_exists_sql = (
+            "EXISTS(SELECT 1 FROM image_regions ir JOIN region_embeddings re ON re.region_id = ir.region_id "
+            "WHERE ir.file_id = f.file_id)"
+        )
+    else:
+        region_embedding_exists_sql = "0"
     query = f"""
         SELECT
             f.file_id,
@@ -1372,6 +1593,8 @@ def _case_study(db: ReadOnlySQLite, file_ids: Sequence[int]) -> dict[str, Any]:
             EXISTS(SELECT 1 FROM file_identity_links fil WHERE fil.file_id = f.file_id) AS has_identity_links,
             EXISTS(SELECT 1 FROM image_tags it WHERE it.file_id = f.file_id) AS has_image_tags,
             EXISTS(SELECT 1 FROM watermark_annotations wa WHERE wa.file_id = f.file_id) AS has_watermark,
+            EXISTS(SELECT 1 FROM image_regions ir WHERE ir.file_id = f.file_id) AS has_image_regions,
+            {region_embedding_exists_sql} AS has_region_embeddings,
             EXISTS(SELECT 1 FROM pose_derived_file_summaries pfs WHERE pfs.file_id = f.file_id) AS has_pose_summary,
             EXISTS(SELECT 1 FROM person_pose_file_runs pfr WHERE pfr.file_id = f.file_id) AS has_pose_run,
             EXISTS(SELECT 1 FROM pose_derived_person_metrics pm WHERE pm.file_id = f.file_id) AS has_pose_metrics,
@@ -1384,9 +1607,47 @@ def _case_study(db: ReadOnlySQLite, file_ids: Sequence[int]) -> dict[str, Any]:
         ORDER BY f.file_id
     """
     rows = db.fetch_all(query, ids)
-    return {
-        "requested_file_ids": ids,
-        "rows": [
+    row_payloads: list[dict[str, Any]] = []
+    artifact_gap_matrix: list[dict[str, Any]] = []
+    for row in rows:
+        needs_metadata = int(row["needs_metadata"]) if row["needs_metadata"] is not None else None
+        has_exact_hash = bool(row["has_exact_hash"])
+        has_face_embeddings = bool(row["has_face_embeddings"])
+        has_siglip = bool(row["has_siglip"])
+        has_dino = bool(row["has_dino"])
+        has_identity_links = bool(row["has_identity_links"])
+        has_image_tags = bool(row["has_image_tags"])
+        has_watermark = bool(row["has_watermark"])
+        has_image_regions = bool(row["has_image_regions"])
+        has_region_embeddings = bool(row["has_region_embeddings"])
+        has_pose_summary = bool(row["has_pose_summary"])
+        has_pose_run = bool(row["has_pose_run"])
+        has_pose_metrics = bool(row["has_pose_metrics"])
+        has_pose_regions = bool(row["has_pose_regions"])
+        has_pose_labels = bool(row["has_pose_labels"])
+        artifact_gap_matrix.append(
+            {
+                "file_id": int(row["file_id"]),
+                "relative_path": str(row["relative_path"]) if row["relative_path"] is not None else None,
+                "exact_hash_state": "present" if has_exact_hash else "missing",
+                "metadata_exif_state": "pending" if needs_metadata == 1 else "unknown",
+                "face_detection_state": "missing_or_unconfirmed",
+                "face_embedding_state": "present" if has_face_embeddings else "missing",
+                "siglip_state": "present" if has_siglip else "missing",
+                "dino_state": "present" if has_dino else "missing",
+                "body_crop_state": "historical_or_present" if (has_image_regions or has_region_embeddings or has_pose_summary or has_pose_run or has_pose_metrics or has_pose_regions or has_pose_labels) else "missing_or_unconfirmed",
+                "tag_state": "present" if has_image_tags else "missing",
+                "identity_link_state": "present" if has_identity_links else "missing",
+                "watermark_state": "present" if has_watermark else "missing",
+                "nsfw_state": "unavailable",
+                "blur_state": "unavailable",
+                "quality_state": "unavailable",
+                "aesthetic_state": "unavailable",
+                "pose_summary_state": "legacy_view_precedence_artifact_ignored",
+                "legacy_processing_status": str(row["search_processing_status"]),
+            }
+        )
+        row_payloads.append(
             {
                 "file_id": int(row["file_id"]),
                 "root_name": str(row["root_name"]),
@@ -1394,28 +1655,34 @@ def _case_study(db: ReadOnlySQLite, file_ids: Sequence[int]) -> dict[str, Any]:
                 "path": _redact_text(str(row["path"])) if row["path"] is not None else None,
                 "size_bytes": int(row["size_bytes"]) if row["size_bytes"] is not None else None,
                 "mtime_ns": int(row["mtime_ns"]) if row["mtime_ns"] is not None else None,
-                "needs_metadata": int(row["needs_metadata"]) if row["needs_metadata"] is not None else None,
+                "needs_metadata": needs_metadata,
                 "needs_face_embedding": int(row["needs_face_embedding"]) if row["needs_face_embedding"] is not None else None,
                 "needs_image_embedding": int(row["needs_image_embedding"]) if row["needs_image_embedding"] is not None else None,
                 "needs_tag_normalization": int(row["needs_tag_normalization"]) if row["needs_tag_normalization"] is not None else None,
                 "search_processing_status": str(row["search_processing_status"]),
                 "artifact_presence": {
-                    "exact_hash": bool(row["has_exact_hash"]),
-                    "face_embeddings": bool(row["has_face_embeddings"]),
-                    "siglip_embeddings": bool(row["has_siglip"]),
-                    "dino_embeddings": bool(row["has_dino"]),
-                    "identity_links": bool(row["has_identity_links"]),
-                    "image_tags": bool(row["has_image_tags"]),
-                    "watermark_annotations": bool(row["has_watermark"]),
-                    "pose_summary": bool(row["has_pose_summary"]),
-                    "person_pose_runs": bool(row["has_pose_run"]),
-                    "pose_metrics": bool(row["has_pose_metrics"]),
-                    "pose_regions": bool(row["has_pose_regions"]),
-                    "pose_labels": bool(row["has_pose_labels"]),
+                    "exact_hash": has_exact_hash,
+                    "face_embeddings": has_face_embeddings,
+                    "siglip_embeddings": has_siglip,
+                    "dino_embeddings": has_dino,
+                    "identity_links": has_identity_links,
+                    "image_tags": has_image_tags,
+                    "watermark_annotations": has_watermark,
+                    "image_regions": has_image_regions,
+                    "region_embeddings": has_region_embeddings,
+                    "pose_summary": has_pose_summary,
+                    "person_pose_runs": has_pose_run,
+                    "pose_metrics": has_pose_metrics,
+                    "pose_regions": has_pose_regions,
+                    "pose_labels": has_pose_labels,
                 },
+                "artifact_gap": artifact_gap_matrix[-1],
             }
-            for row in rows
-        ],
+        )
+    return {
+        "requested_file_ids": ids,
+        "rows": row_payloads,
+        "artifact_gap_matrix": artifact_gap_matrix,
         "warnings": [],
     }
 
@@ -1424,106 +1691,132 @@ def _stage_table() -> list[dict[str, Any]]:
     return [
         {
             "stage": "exact hash",
-            "status": "working",
-        "evidence": "asset_hashes, asset_families, and asset_family_members are populated; exact-hash coverage is measured separately and is not assumed to be complete for every file.",
-            "safe_to_rerun": "yes",
-            "source_image_writes": "no",
-            "notes": "Prefer this for duplicate detection and relocation identity evidence.",
+            "implementation_status": "present",
+            "production_population": "populated",
+            "current_runnability": "verified",
+            "output_quality": "accepted",
+            "workflow_decision": "include",
+            "evidence": "asset_hashes, asset_families, and asset_family_members are populated; exact-hash coverage is measured separately and is not assumed to be complete for every file.",
+            "notes": "Use for duplicate detection and relocation identity evidence.",
         },
         {
             "stage": "metadata / filesystem scan",
-            "status": "working",
+            "implementation_status": "present",
+            "production_population": "partial",
+            "current_runnability": "mixed",
+            "output_quality": "mixed",
+            "workflow_decision": "include",
             "evidence": "scan_library_incremental.py exists; IG_tag_scan.py exports ig_folder_index.json/xlsx; current production source metadata sits in image_tags and the external folder index export.",
-            "safe_to_rerun": "yes for read-only inventory tools; legacy scan script is write-enabled.",
-            "source_image_writes": "no",
             "notes": "Windows Properties/ExifTool evidence exists in the IG index export, not as a production observation table.",
         },
         {
             "stage": "face detection",
-            "status": "working",
+            "implementation_status": "present",
+            "production_population": "populated",
+            "current_runnability": "verified",
+            "output_quality": "mixed",
+            "workflow_decision": "include",
             "evidence": "face_embeddings has 715,249 rows with buffalo_l model and a mix of face_found/no_face/read_error statuses.",
-            "safe_to_rerun": "yes",
-            "source_image_writes": "no",
-            "notes": "Buffalo-L is the current persisted face pipeline.",
+            "notes": "Buffalo-L remains the approved persisted face pipeline.",
         },
         {
             "stage": "face crop SigLIP2",
-            "status": "working",
+            "implementation_status": "present",
+            "production_population": "populated",
+            "current_runnability": "verified",
+            "output_quality": "accepted",
+            "workflow_decision": "include",
             "evidence": "image_embeddings and face-crop region embeddings are populated; build_face_crop_embeddings.py uses google/siglip2-so400m-patch14-384.",
-            "safe_to_rerun": "yes",
-            "source_image_writes": "no",
-            "notes": "Face crop embeddings are distinct from full-image embeddings.",
+            "notes": "Face crop embeddings are approved person-related evidence.",
         },
         {
             "stage": "full-image SigLIP2",
-            "status": "working",
+            "implementation_status": "present",
+            "production_population": "populated",
+            "current_runnability": "verified",
+            "output_quality": "accepted",
+            "workflow_decision": "include",
             "evidence": "image_embeddings contains 688,673 rows for google/siglip2-so400m-patch14-384 with embedded/read_error states.",
-            "safe_to_rerun": "yes",
-            "source_image_writes": "no",
-            "notes": "This is the current global-image embedding surface.",
+            "notes": "Approved global-image embedding surface.",
         },
         {
             "stage": "DINOv3 embeddings",
-            "status": "working",
+            "implementation_status": "present",
+            "production_population": "populated",
+            "current_runnability": "verified",
+            "output_quality": "accepted",
+            "workflow_decision": "include",
             "evidence": "file_visual_embeddings contains 711,914 rows for facebook/dinov3-vitl16-pretrain-lvd1689m.",
-            "safe_to_rerun": "yes",
-            "source_image_writes": "no",
-            "notes": "Both full-image and face-primary targets are present.",
+            "notes": "Approved global-image embedding surface.",
         },
         {
             "stage": "perceptual hashes",
-            "status": "working",
+            "implementation_status": "present",
+            "production_population": "populated",
+            "current_runnability": "verified",
+            "output_quality": "accepted",
+            "workflow_decision": "include",
             "evidence": "perceptual_hashes contains 1,430,498 rows with phash64/dhash64 ok and decode_error statuses.",
-            "safe_to_rerun": "yes",
-            "source_image_writes": "no",
             "notes": "Useful for duplicate review, not the same as exact hashes.",
         },
         {
             "stage": "identity foundation",
-            "status": "working but provisional",
+            "implementation_status": "present",
+            "production_population": "populated",
+            "current_runnability": "verified",
+            "output_quality": "mixed",
+            "workflow_decision": "include",
             "evidence": "identities, identity_aliases, identity_centroids, file_identity_links, face_identity_matches, and candidate_identity_evidence are populated.",
-            "safe_to_rerun": "yes",
-            "source_image_writes": "no",
             "notes": "Identity evidence exists, but provenance is still folder/handle heavy and mostly unreviewed.",
         },
         {
-            "stage": "pose production",
-            "status": "working",
+            "stage": "RTMW / YOLO pose pipeline",
+            "implementation_status": "present",
+            "production_population": "populated",
+            "current_runnability": "historical_or_quarantined",
+            "output_quality": "mixed_unreviewed",
+            "workflow_decision": "defer",
             "evidence": "person_pose_file_runs, person_pose_results, pose_derived_file_summaries, pose_derived_person_metrics, pose_derived_regions, and pose_derived_labels are populated.",
-            "safe_to_rerun": "yes in bounded chunks",
-            "source_image_writes": "no",
-            "notes": "The current pose pipeline is mature but should remain bounded and review-driven.",
+            "notes": "Historical evidence only. Do not treat pose rows as approved future workflow completion evidence. missing_pose_summary is a legacy precedence artifact and must not schedule a pose job.",
         },
         {
             "stage": "pose label preview / review",
-            "status": "working but provisional",
+            "implementation_status": "present",
+            "production_population": "historical_only",
+            "current_runnability": "historical_or_quarantined",
+            "output_quality": "mixed_unreviewed",
+            "workflow_decision": "defer",
             "evidence": "preview and export scripts exist for pose labels and review sheets.",
-            "safe_to_rerun": "yes",
-            "source_image_writes": "no",
-            "notes": "These are useful for human review, but not truth on their own.",
+            "notes": "Historical tools only; not active pipeline stages.",
         },
         {
             "stage": "label provenance import",
-            "status": "working",
+            "implementation_status": "present",
+            "production_population": "populated",
+            "current_runnability": "verified",
+            "output_quality": "mixed",
+            "workflow_decision": "include",
             "evidence": "apply_label_provenance_step4.py and import_incremental_labels.py exist as append-only provenance writers.",
-            "safe_to_rerun": "bounded/append-only",
-            "source_image_writes": "no",
             "notes": "This is the current pattern for file/person-level manual assertions.",
         },
         {
             "stage": "VLM visible-only pilot",
-            "status": "experimental",
+            "implementation_status": "present",
+            "production_population": "empty",
+            "current_runnability": "verified",
+            "output_quality": "experimental",
+            "workflow_decision": "defer",
             "evidence": "VLM_Visible_Only_Pilot_Step_6 is read-only and explicitly says it does not touch SQLite.",
-            "safe_to_rerun": "yes",
-            "source_image_writes": "no",
             "notes": "Provisional only; not imported into production provenance tables.",
         },
         {
             "stage": "legacy full-library scan",
-            "status": "deprecated",
+            "implementation_status": "present",
+            "production_population": "historical_only",
+            "current_runnability": "historical_or_broken",
+            "output_quality": "mixed",
+            "workflow_decision": "exclude",
             "evidence": "scan_library_incremental.py creates/mutates SQLite tables directly.",
-            "safe_to_rerun": "no for production",
-            "source_image_writes": "no",
             "notes": "Historical import path; not part of the intended incremental workflow.",
         },
     ]
@@ -1535,23 +1828,23 @@ def _incremental_sequence() -> list[str]:
         "2. Cheap filesystem validation: root containment, path normalization, size, mtime, and supported extension checks.",
         "3. Persist or confirm exact hashes only when required for duplicate detection or later exact-match reuse.",
         "4. EXIF / Windows Properties extraction where useful, using the existing IG folder index path rather than a new blind scanner.",
-        "5. Valid face and body artifact stages: face detection, face embeddings, pose rows, pose-derived metrics, and region summaries.",
-        "6. Useful global embeddings: SigLIP first, then DINOv3 where those rows are already proven compatible.",
-        "7. Selected scores that already have working producers, such as perceptual hashes and other bounded duplicate evidence.",
-        "8. Metadata / tag normalization, including preserving source-folder observations and provenance splits.",
-        "9. Identity/style review and provenance imports, using append-only assertion tables and review sheets.",
-        "10. Optional manual labels and folder/group exceptions, with future write contracts keeping browser-side proposals separate from truth.",
-        "11. Pose processing stays bounded and review-driven; stick-figure / line-art pose experiments remain deferred and are not completion evidence.",
+        "5. Approved face detection, face crops, and face embeddings.",
+        "6. Approved body crops or body embeddings only if a non-pose producer and storage contract are separately verified; otherwise leave the stage unresolved.",
+        "7. SigLIP, DINO, or other validated global embeddings with proven storage contracts.",
+        "8. Only scores with verified producers and storage contracts.",
+        "9. Metadata / tag normalization, including preserving source-folder observations and provenance splits.",
+        "10. Identity/style review and provenance imports, using append-only assertion tables and review sheets.",
+        "11. Manual group labels with per-file exceptions and browser-side proposals kept separate from truth.",
     ]
 
 
 def _unresolved_questions() -> list[str]:
     return [
         "Should image_tags remain the production source-folder tag store, or should it later become a migration source for canonical tags?",
-        "Should missing_pose_summary stay the top-level gap label, or should the search view expose more granular missing-artifact precedence?",
+        "Should missing_pose_summary stay in the legacy view at all, or should the search view expose more granular missing-artifact precedence without implying a pose job?",
         "Should needs_image_embedding eventually be retired or recalculated from the actual SigLIP/DINO tables?",
         "Which existing provenance tables should absorb future folder/global annotation proposals without inventing duplicate concepts?",
-        "Can the pose pipeline keep using current labels while deferring the unsuccessful stick-figure / line-segment pose experiments entirely?",
+        "Can the body-position review path rely entirely on manual group labels and per-file corrections without reintroducing a pose pipeline?",
     ]
 
 
@@ -1591,22 +1884,22 @@ def collect_inventory(
     db: ReadOnlySQLite,
     *,
     repo_root: str | Path,
-    scripts_root: str | Path,
+    scripts_root: str | Path | None = None,
     pose_pipeline_root: str | Path | None = None,
     hf_cache_root: str | Path | None = None,
     ig_folder_index_path: str | Path | None = None,
     case_file_ids: Sequence[int] = (),
 ) -> dict[str, Any]:
     repo_root_path = Path(repo_root)
-    scripts_root_path = Path(scripts_root)
     schema = schema_summary(db)
-    script_inventory = discover_script_inventory(scripts_root_path)
-    model_inventory = discover_model_artifacts(scripts_root_path, pose_pipeline_root, hf_cache_root)
+    script_inventory = discover_script_inventory(scripts_root)
+    model_inventory = discover_model_artifacts(scripts_root, pose_pipeline_root, hf_cache_root)
     provenance = _collect_provenance_summary(db)
     coverage = _production_coverage(db)
     contracts = _database_artifact_contracts(db)
     gap_logic = _processing_gap_logic(db)
     case_study = _case_study(db, case_file_ids)
+    capability_inventory = _capability_inventory(db, script_inventory, model_inventory)
     inventory = {
         "inventory_type": "model_pipeline_inventory",
         "generated_at": _utc_now(),
@@ -1617,13 +1910,14 @@ def collect_inventory(
         },
         "paths": {
             "repo_root": _redact_path(repo_root_path),
-            "scripts_root": _redact_path(scripts_root_path),
+            "scripts_root": _redact_path(scripts_root) if scripts_root else None,
             "pose_pipeline_root": _redact_path(pose_pipeline_root) if pose_pipeline_root else None,
             "hf_cache_root": _redact_path(hf_cache_root) if hf_cache_root else None,
         },
         "ig_folder_index": _ig_folder_index_summary(ig_folder_index_path),
         "script_inventory": script_inventory,
         "model_inventory": model_inventory,
+        "capability_inventory": capability_inventory,
         "provenance": provenance,
         "database_artifact_contracts": contracts,
         "production_coverage": coverage,
@@ -1677,8 +1971,13 @@ def render_markdown(inventory: dict[str, Any]) -> str:
         "",
         f"- tables: `{inventory.get('database', {}).get('schema_counts', {}).get('table', 0)}`",
         f"- views: `{inventory.get('database', {}).get('schema_counts', {}).get('view', 0)}`",
-        f"- scripts discovered: `{inventory.get('script_inventory', {}).get('count', 0)}`",
-        f"- model artifacts discovered: `{len(inventory.get('model_inventory', {}).get('entries', []))}`",
+        f"- scripts discovered: `{inventory.get('script_inventory', {}).get('counts', {}).get('total_count', 0)}`",
+        f"- executable scripts: `{inventory.get('script_inventory', {}).get('counts', {}).get('executable_script_count', 0)}`",
+        f"- documentation/reference files: `{inventory.get('script_inventory', {}).get('counts', {}).get('documentation_count', 0)}`",
+        f"- configuration files: `{inventory.get('script_inventory', {}).get('counts', {}).get('configuration_count', 0)}`",
+        f"- unknown relevant files: `{inventory.get('script_inventory', {}).get('counts', {}).get('unknown_relevant_count', 0)}`",
+        f"- model artifact files: `{inventory.get('model_inventory', {}).get('summary', {}).get('artifact_file_count', 0)}`",
+        f"- unique logical models: `{inventory.get('model_inventory', {}).get('summary', {}).get('unique_logical_model_count', 0)}`",
         f"- case file ids requested: `{len(inventory.get('case_study', {}).get('requested_file_ids', []))}`",
         "",
         "## IG Folder Index",
@@ -1717,6 +2016,7 @@ def render_markdown(inventory: dict[str, Any]) -> str:
                 {
                     "path": row.get("path"),
                     "kind": row.get("kind"),
+                    "category": row.get("category"),
                     "workflow_role": row.get("workflow_role"),
                     "workflow_stage": row.get("workflow_stage"),
                     "status": row.get("status"),
@@ -1728,7 +2028,7 @@ def render_markdown(inventory: dict[str, Any]) -> str:
                 }
                 for row in script_rows
             ],
-            ["path", "kind", "workflow_role", "workflow_stage", "status", "provider", "model", "db_writes", "safe_to_rerun", "belongs_in_incremental_workflow"],
+            ["path", "kind", "category", "workflow_role", "workflow_stage", "status", "provider", "model", "db_writes", "safe_to_rerun", "belongs_in_incremental_workflow"],
         )
     )
 
@@ -1738,12 +2038,29 @@ def render_markdown(inventory: dict[str, Any]) -> str:
         lines.append(f"- status: `{model_inventory.get('status')}`")
     for warning in model_inventory.get("warnings", []) or []:
         lines.append(f"- warning: {warning}")
+    summary = model_inventory.get("summary", {})
+    lines.extend(
+        [
+            f"- unique_logical_models: `{summary.get('unique_logical_model_count')}`",
+            f"- artifact_files: `{summary.get('artifact_file_count')}`",
+            f"- weight_files: `{summary.get('weight_file_count')}`",
+            f"- config_files: `{summary.get('config_file_count')}`",
+            f"- preprocessor_files: `{summary.get('preprocessor_file_count')}`",
+            f"- duplicate_copy_groups: `{summary.get('duplicate_copy_group_count')}`",
+        ]
+    )
+    if summary.get("duplicate_copy_groups"):
+        lines.extend(["", "#### Duplicate Copy Groups", ""])
+        lines.extend(_markdown_rows(summary.get("duplicate_copy_groups", []), ["logical_model", "artifact_role", "artifact_count", "paths"]))
     lines.extend(
         _markdown_rows(
             inventory.get("model_inventory", {}).get("entries", []),
             ["path", "kind", "provider", "model", "bytes", "modified_at", "notes"],
         )
     )
+
+    lines.extend(["", "## Capability Inventory", ""])
+    lines.extend(_markdown_rows(inventory.get("capability_inventory", []), ["capability", "producer_found", "database_storage_found", "production_coverage", "current_usability", "workflow_decision"]))
 
     lines.extend(["", "## Database Artifact Contracts", ""])
     lines.extend(
@@ -1836,48 +2153,28 @@ def render_markdown(inventory: dict[str, Any]) -> str:
 
     lines.extend(["## New-File Gap Case Study", ""])
     case = inventory.get("case_study", {})
-    rows = case.get("rows", [])
-    if rows:
-        case_rows = []
-        for row in rows:
-            present = row.get("artifact_presence", {}) or {}
-            case_rows.append(
-                {
-                    "file_id": row.get("file_id"),
-                    "root_name": row.get("root_name"),
-                    "relative_path": row.get("relative_path"),
-                    "search_processing_status": row.get("search_processing_status"),
-                    "exact_hash": _format_yes_no(present.get("exact_hash")),
-                    "face": _format_yes_no(present.get("face_embeddings")),
-                    "siglip": _format_yes_no(present.get("siglip_embeddings")),
-                    "dino": _format_yes_no(present.get("dino_embeddings")),
-                    "identity_links": _format_yes_no(present.get("identity_links")),
-                    "image_tags": _format_yes_no(present.get("image_tags")),
-                    "watermark": _format_yes_no(present.get("watermark_annotations")),
-                    "pose_summary": _format_yes_no(present.get("pose_summary")),
-                    "pose_regions": _format_yes_no(present.get("pose_regions")),
-                }
-            )
-        lines.extend(
-            _markdown_rows(
-                case_rows,
-                [
-                    "file_id",
-                    "root_name",
-                    "relative_path",
-                    "search_processing_status",
-                    "exact_hash",
-                    "face",
-                    "siglip",
-                    "dino",
-                    "identity_links",
-                    "image_tags",
-                    "watermark",
-                    "pose_summary",
-                    "pose_regions",
-                ],
-            )
-        )
+    matrix = case.get("artifact_gap_matrix", [])
+    if matrix:
+        lines.extend(_markdown_rows(matrix, [
+            "file_id",
+            "relative_path",
+            "exact_hash_state",
+            "metadata_exif_state",
+            "face_detection_state",
+            "face_embedding_state",
+            "siglip_state",
+            "dino_state",
+            "body_crop_state",
+            "tag_state",
+            "identity_link_state",
+            "watermark_state",
+            "nsfw_state",
+            "blur_state",
+            "quality_state",
+            "aesthetic_state",
+            "pose_summary_state",
+            "legacy_processing_status",
+        ]))
     else:
         lines.append("- none")
 
@@ -1904,8 +2201,11 @@ def render_markdown(inventory: dict[str, Any]) -> str:
         lines.extend(["", "### Gap Counts", ""])
         lines.extend(_markdown_rows(gap.get("search_processing_status_counts", []), ["search_processing_status", "row_count"]))
 
-    lines.extend(["", "## Working / Unknown / Deprecated Stages", ""])
-    lines.extend(_markdown_rows(inventory.get("stage_table", []), ["stage", "status", "safe_to_rerun", "source_image_writes", "notes"]))
+    lines.extend(["", "## Implementation And Workflow Decisions", ""])
+    lines.extend(_markdown_rows(
+        inventory.get("stage_table", []),
+        ["stage", "implementation_status", "production_population", "current_runnability", "output_quality", "workflow_decision", "notes"],
+    ))
 
     lines.extend(["", "## Proposed Incremental Sequence", ""])
     lines.extend(f"- {step}" for step in inventory.get("proposed_incremental_sequence", []))
@@ -1921,8 +2221,8 @@ def render_markdown(inventory: dict[str, Any]) -> str:
             "- This inventory is read-only. It does not run models or write production SQLite.",
             "- All production paths are redacted in the committed report.",
             "- The IG folder index is an external ExifTool export; it is not authoritative SQLite truth.",
-            "- `missing_pose_summary` is a derived gap state, not proof that other artifact families are complete.",
-            "- Pose experiments that relied on stick-figure or line-segment artifacts remain deferred.",
+            "- `missing_pose_summary` is a legacy view-precedence artifact and must not schedule a pose job.",
+            "- RTMW / YOLO pose rows and exports are historical evidence only; they are deferred/quarantined from the future workflow.",
         ]
     )
     return "\n".join(lines) + "\n"

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -27,12 +28,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--db-path", help="Explicit SQLite database path. Overrides --profile and is still opened read-only.")
     parser.add_argument(
         "--scripts-root",
-        default=r"G:\Programs\scripts",
-        help="Root directory containing the local scripts and workflow tree to inventory.",
+        help="Root directory containing the local scripts and workflow tree to inventory. Defaults to LIBRARY_MANAGER_SCRIPTS_ROOT when set.",
     )
-    parser.add_argument("--pose-pipeline-root", help="Optional pose-pipeline checkout or model root to inventory.")
-    parser.add_argument("--hf-cache-root", help="Optional Hugging Face cache root to inventory.")
-    parser.add_argument("--ig-folder-index", help="Optional IG folder index JSON path to summarize alongside the production SQLite inventory.")
+    parser.add_argument("--pose-pipeline-root", help="Optional pose-pipeline checkout or model root to inventory. Defaults to LIBRARY_MANAGER_POSE_PIPELINE_ROOT when set.")
+    parser.add_argument("--hf-cache-root", help="Optional Hugging Face cache root to inventory. Defaults to LIBRARY_MANAGER_HF_CACHE_ROOT when set.")
+    parser.add_argument("--ig-folder-index", help="Optional IG folder index JSON path to summarize alongside the production SQLite inventory. Defaults to LIBRARY_MANAGER_IG_FOLDER_INDEX when set.")
     parser.add_argument(
         "--case-file-id",
         action="append",
@@ -72,15 +72,28 @@ def _expand_case_file_ids(args: argparse.Namespace) -> list[int]:
     return list(dict.fromkeys(ids))
 
 
+def _resolve_optional_path(value: str | None, env_name: str) -> str | None:
+    if value:
+        return value
+    env_value = os.environ.get(env_name)
+    return env_value if env_value else None
+
+
 def _summary_payload(inventory: dict[str, object], report_path: Path) -> dict[str, object]:
+    script_inventory = inventory.get("script_inventory") if isinstance(inventory.get("script_inventory"), dict) else {}
+    model_inventory = inventory.get("model_inventory") if isinstance(inventory.get("model_inventory"), dict) else {}
+    summary = model_inventory.get("summary") if isinstance(model_inventory, dict) else {}
     return {
         "inventory_type": inventory.get("inventory_type"),
         "generated_at": inventory.get("generated_at"),
         "database": inventory.get("database"),
         "paths": inventory.get("paths"),
         "report_path": str(report_path),
-        "script_count": len((inventory.get("script_inventory") or {}).get("entries", [])) if isinstance(inventory.get("script_inventory"), dict) else None,
-        "model_artifact_count": len((inventory.get("model_inventory") or {}).get("entries", [])) if isinstance(inventory.get("model_inventory"), dict) else None,
+        "script_count": script_inventory.get("counts", {}).get("total_count") if isinstance(script_inventory, dict) else None,
+        "executable_script_count": script_inventory.get("counts", {}).get("executable_script_count") if isinstance(script_inventory, dict) else None,
+        "documentation_count": script_inventory.get("counts", {}).get("documentation_count") if isinstance(script_inventory, dict) else None,
+        "model_artifact_count": summary.get("artifact_file_count") if isinstance(summary, dict) else None,
+        "unique_logical_model_count": summary.get("unique_logical_model_count") if isinstance(summary, dict) else None,
         "case_file_count": len((inventory.get("case_study") or {}).get("requested_file_ids", [])) if isinstance(inventory.get("case_study"), dict) else None,
         "hash_status": ((inventory.get("production_coverage") or {}).get("exact_hashes") or {}).get("status") if isinstance(inventory.get("production_coverage"), dict) else None,
         "gap_status": (inventory.get("processing_gap_logic") or {}).get("status") if isinstance(inventory.get("processing_gap_logic"), dict) else None,
@@ -93,14 +106,18 @@ def main(argv: list[str] | None = None) -> int:
     db_path = Path(args.db_path) if args.db_path else (
         config.database.production_path if args.profile == "production" else config.database.fixture_path
     )
+    scripts_root = _resolve_optional_path(args.scripts_root, "LIBRARY_MANAGER_SCRIPTS_ROOT")
+    pose_pipeline_root = _resolve_optional_path(args.pose_pipeline_root, "LIBRARY_MANAGER_POSE_PIPELINE_ROOT")
+    hf_cache_root = _resolve_optional_path(args.hf_cache_root, "LIBRARY_MANAGER_HF_CACHE_ROOT")
+    ig_folder_index = _resolve_optional_path(args.ig_folder_index, "LIBRARY_MANAGER_IG_FOLDER_INDEX")
     db = ReadOnlySQLite(db_path, query_timeout_ms=120_000)
     inventory = collect_inventory(
         db,
         repo_root=REPO_ROOT,
-        scripts_root=args.scripts_root,
-        pose_pipeline_root=args.pose_pipeline_root,
-        hf_cache_root=args.hf_cache_root,
-        ig_folder_index_path=args.ig_folder_index,
+        scripts_root=scripts_root,
+        pose_pipeline_root=pose_pipeline_root,
+        hf_cache_root=hf_cache_root,
+        ig_folder_index_path=ig_folder_index,
         case_file_ids=_expand_case_file_ids(args),
     )
     output_path = Path(args.output)
