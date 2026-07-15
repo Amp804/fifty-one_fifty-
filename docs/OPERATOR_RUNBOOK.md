@@ -266,7 +266,10 @@ Hash persistence applies only to files already registered in SQLite. Apply requi
 ### Hash dry run
 
 ```powershell
-$fileIds = "715250,715251,715252,715253,715254,715255,715256,715257,715258,715259"
+$fileIds = Read-Host "Enter the exact comma-separated file IDs from the registration result"
+if ($fileIds -notmatch '^\d+(,\d+)*$') {
+    throw "File IDs must be an exact comma-separated numeric list."
+}
 $hashOperationId = "hash_${reportName}_$(Get-Date -Format yyyyMMdd_HHmmss)"
 
 & $python tools\persist_ingestion_hashes.py `
