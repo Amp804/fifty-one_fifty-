@@ -7,6 +7,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from library_manager.db.controlled_writer import ControlledExactHashWriter, ControlledSQLiteWriter
 
@@ -286,12 +287,18 @@ class ControlledExactHashWriterTests(unittest.TestCase):
         first = writer.apply_sha256_hashes("writer_root", "batch", self.root.resolve(), [row])
         second = writer.apply_sha256_hashes("writer_root", "batch", self.root.resolve(), [row])
         self.assertEqual(first.inserted_count, 1)
+        self.assertEqual(first.inserted_file_ids, [file_id])
+        self.assertEqual(len(first.inserted_hash_ids), 1)
+        self.assertNotEqual(first.inserted_file_ids[0], first.inserted_hash_ids[0])
         self.assertEqual(first.already_present_count, 0)
         self.assertEqual(second.inserted_count, 0)
         self.assertEqual(second.already_present_count, 1)
         self.assertEqual(self._hash_row_count(file_id), 1)
         stored = self._hash_row(file_id)
         self.assertEqual(stored["content_hash"], content_hash)
+        self.assertGreaterEqual(first.lookup_ms, 0.0)
+        self.assertGreaterEqual(first.insert_ms, 0.0)
+        self.assertGreater(first.transaction_ms, 0.0)
 
     def test_conflicting_existing_hash_blocks_the_transaction(self) -> None:
         file_path = self.batch_root / "conflict.jpg"
@@ -304,7 +311,29 @@ class ControlledExactHashWriterTests(unittest.TestCase):
         result = writer.apply_sha256_hashes("writer_root", "batch", self.root.resolve(), [row])
         self.assertEqual(result.conflict_count, 1)
         self.assertEqual(result.inserted_count, 0)
+        self.assertEqual(result.inserted_file_ids, [])
+        self.assertEqual(result.inserted_hash_ids, [])
         self.assertEqual(self._hash_row_count(file_id), 1)
+
+    def test_revalidation_rolls_back_when_file_changes_after_hash_snapshot(self) -> None:
+        file_path = self.batch_root / "recheck.jpg"
+        file_path.write_bytes(b"recheck-hash-bytes")
+        file_id = self._insert_registered_file(file_path, relative_path="batch\\recheck.jpg")
+        content_hash = hashlib.sha256(file_path.read_bytes()).hexdigest()
+        row = self._hash_payload(file_id, file_path, content_hash, relative_path="batch\\recheck.jpg")
+        original = ControlledExactHashWriter._revalidate_current_file
+
+        def mutate_then_recheck(self, path, existing_row, snapshot, *, root_real=None):
+            if path == file_path:
+                path.write_bytes(b"recheck-hash-bytes-mutated")
+            return original(self, path, existing_row, snapshot, root_real=root_real)
+
+        writer = ControlledExactHashWriter(self.db_path)
+        with mock.patch.object(ControlledExactHashWriter, "_revalidate_current_file", new=mutate_then_recheck):
+            result = writer.apply_sha256_hashes("writer_root", "batch", self.root.resolve(), [row])
+        self.assertEqual(result.conflict_count, 1)
+        self.assertEqual(result.inserted_count, 0)
+        self.assertEqual(self._hash_row_count(file_id), 0)
 
     def _insert_registered_file(self, path: Path, *, relative_path: str) -> int:
         stat = path.stat()
@@ -363,6 +392,12 @@ class ControlledExactHashWriterTests(unittest.TestCase):
             "extension": path.suffix.lower(),
             "size_bytes": stat.st_size,
             "mtime_ns": stat.st_mtime_ns,
+            "hashed_root_name": "writer_root",
+            "hashed_relative_path": relative_path,
+            "hashed_path": str(path),
+            "hashed_size_bytes": stat.st_size,
+            "hashed_mtime_ns": stat.st_mtime_ns,
+            "processed_at": "2026-07-13T00:00:00Z",
             "hash_algorithm": "sha256",
             "content_hash": content_hash,
             "status": "ok",

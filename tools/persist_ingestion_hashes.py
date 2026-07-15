@@ -35,7 +35,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--file-id", action="append", type=int, dest="file_ids", help="Explicit registered file ID to persist.")
     parser.add_argument("--file-ids", dest="file_ids_csv", help="Comma-separated explicit registered file IDs to persist.")
     parser.add_argument("--max-files", type=int, default=HASH_PERSISTENCE_MAX_FILES, help="Hard cap on requested file IDs per operation.")
-    parser.add_argument("--apply", action="store_true", help=f"Apply hash persistence after a successful preview using {HASH_PERSISTENCE_CONFIRMATION_TOKEN}.")
+    parser.add_argument("--apply", action="store_true", help="Apply hash persistence after a successful preview using the exact confirmation token.")
     parser.add_argument("--confirmation-token", help="Exact confirmation token required when --apply is set.")
     parser.add_argument("--operation-id", help="Stable operation or idempotency identifier.")
     parser.add_argument("--requested-by", help="Optional actor identifier for the audit trail.")
@@ -58,6 +58,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--relative-path and --folder must match when both are provided")
     if args.apply and not args.confirmation_token:
         parser.error("--apply requires --confirmation-token")
+    ct = args.confirmation_token
 
     file_ids = list(args.file_ids or [])
     file_ids.extend(_parse_csv_file_ids(args.file_ids_csv))
@@ -76,7 +77,7 @@ def main(argv: list[str] | None = None) -> int:
         file_ids=file_ids,
         max_files=args.max_files,
         apply=args.apply,
-        confirmation_token=args.confirmation_token,
+        confirmation_token=ct,
         operation_id=args.operation_id,
         requested_by=args.requested_by,
         reason=args.reason,

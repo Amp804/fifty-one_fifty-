@@ -74,7 +74,7 @@ $env:PYTHONPATH = "G:\Programs\library_manager\src"
 python -m unittest discover -s tests
 ```
 
-Latest local result: 200 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-15 controlled exact SHA-256 persistence pass. The read-only controlled hash-persistence smoke succeeded against `erome_new/black\\New black\\Drekacakez -`, the production `asset_hashes` rows remained unchanged during dry-run validation, and the read-only model pipeline inventory smoke still classifies pose as historical/quarantined rather than an active workflow stage.
+Latest local result: 205 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-15 controlled exact SHA-256 persistence correction pass. The read-only controlled hash-persistence smoke succeeded against `erome_new/black\\New black\\Drekacakez -`, the production `asset_hashes` rows remained unchanged during dry-run validation, and the read-only model pipeline inventory smoke still classifies pose as historical/quarantined rather than an active workflow stage.
 
 ## Local Service
 

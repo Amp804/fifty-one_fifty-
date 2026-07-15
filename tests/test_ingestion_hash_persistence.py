@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 from contextlib import closing
 import hashlib
@@ -16,7 +16,7 @@ from unittest import mock
 from fastapi.testclient import TestClient
 
 from library_manager.api.app import create_app
-from library_manager.db.controlled_writer import ControlledSQLiteWriter
+from library_manager.db.controlled_writer import ControlledExactHashWriter, ControlledSQLiteWriter
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.ingestion_hash_persistence import (
     HASH_PERSISTENCE_CONFIRMATION_TOKEN,
@@ -66,6 +66,7 @@ class IngestionHashPersistenceTests(unittest.TestCase):
         self.many_file_ids = self._seed_many_files()
         self._ensure_asset_hashes_table()
         self.asset_hashes_before = self._count("asset_hashes")
+        self.ct = HASH_PERSISTENCE_CONFIRMATION_TOKEN
 
     def tearDown(self) -> None:
         if self.previous_config is None:
@@ -90,6 +91,8 @@ class IngestionHashPersistenceTests(unittest.TestCase):
         self.assertFalse(result["source_files_modified"])
         self.assertEqual(result["candidate_count"], len(self.file_ids))
         self.assertEqual(result["proposed_insert_count"], len(self.file_ids))
+        self.assertGreater(result["timing_ms"]["hashing"], 0.0)
+        self.assertIn("read_only_query_log_delta", result["query_counts"])
         self.assertEqual(self._count("asset_hashes"), before_hashes)
 
     def test_apply_requires_scope_file_ids_operation_and_confirmation(self) -> None:
@@ -99,7 +102,7 @@ class IngestionHashPersistenceTests(unittest.TestCase):
                 profile="fixture",
                 root_id="hash_root",
                 apply=True,
-                confirmation_token=HASH_PERSISTENCE_CONFIRMATION_TOKEN,
+                confirmation_token=self.ct,
                 file_ids=list(self.file_ids),
             )
         )
@@ -112,7 +115,7 @@ class IngestionHashPersistenceTests(unittest.TestCase):
                 root_id="hash_root",
                 relative_path="batch",
                 apply=True,
-                confirmation_token=HASH_PERSISTENCE_CONFIRMATION_TOKEN,
+                confirmation_token=self.ct,
             )
         )
         self.assertEqual(blocked_ids["status"], "blocked")
@@ -137,7 +140,7 @@ class IngestionHashPersistenceTests(unittest.TestCase):
                 relative_path="batch",
                 file_ids=list(self.file_ids),
                 apply=True,
-                confirmation_token=HASH_PERSISTENCE_CONFIRMATION_TOKEN,
+                confirmation_token=self.ct,
             )
         )
         self.assertEqual(blocked_operation["status"], "blocked")
@@ -151,7 +154,7 @@ class IngestionHashPersistenceTests(unittest.TestCase):
                 relative_path="other",
                 file_ids=list(self.file_ids),
                 apply=True,
-                confirmation_token=HASH_PERSISTENCE_CONFIRMATION_TOKEN,
+                confirmation_token=self.ct,
                 operation_id="hash-batch-1",
             )
         )
@@ -169,7 +172,7 @@ class IngestionHashPersistenceTests(unittest.TestCase):
                 relative_path="batch",
                 file_ids=[file_id],
                 apply=True,
-                confirmation_token=HASH_PERSISTENCE_CONFIRMATION_TOKEN,
+                confirmation_token=self.ct,
                 operation_id="hash-batch-apply-1",
             )
         )
@@ -189,7 +192,7 @@ class IngestionHashPersistenceTests(unittest.TestCase):
                 relative_path="batch",
                 file_ids=[file_id],
                 apply=True,
-                confirmation_token=HASH_PERSISTENCE_CONFIRMATION_TOKEN,
+                confirmation_token=self.ct,
                 operation_id="hash-batch-apply-2",
             )
         )
@@ -197,6 +200,9 @@ class IngestionHashPersistenceTests(unittest.TestCase):
         self.assertTrue(second["applied_noop"])
         self.assertTrue(second["read_only"])
         self.assertEqual(second["already_present_count"], 1)
+        self.assertEqual(result["inserted_file_ids"], [file_id])
+        self.assertEqual(len(result["inserted_hash_ids"]), 1)
+        self.assertNotEqual(result["inserted_file_ids"][0], result["inserted_hash_ids"][0])
 
     def test_duplicate_content_is_reported_but_permitted(self) -> None:
         first = self._service().persist(
@@ -206,7 +212,7 @@ class IngestionHashPersistenceTests(unittest.TestCase):
                 relative_path="batch",
                 file_ids=[self.file_ids[2]],
                 apply=True,
-                confirmation_token=HASH_PERSISTENCE_CONFIRMATION_TOKEN,
+                confirmation_token=self.ct,
                 operation_id="hash-dup-1",
             )
         )
@@ -218,13 +224,152 @@ class IngestionHashPersistenceTests(unittest.TestCase):
                 relative_path="batch",
                 file_ids=[self.file_ids[3]],
                 apply=True,
-                confirmation_token=HASH_PERSISTENCE_CONFIRMATION_TOKEN,
+                confirmation_token=self.ct,
                 operation_id="hash-dup-2",
             )
         )
         self.assertEqual(second["status"], "ok")
         self.assertGreaterEqual(second["duplicate_content_match_count"], 1)
         self.assertEqual(second["inserted_count"], 1)
+
+    def test_duplicate_content_within_same_batch_is_reported_and_inserted(self) -> None:
+        result = self._service().persist(
+            IngestionHashPersistenceRequest(
+                profile="fixture",
+                root_id="hash_root",
+                relative_path="batch",
+                file_ids=[self.file_ids[2], self.file_ids[3]],
+                apply=True,
+                confirmation_token=self.ct,
+                operation_id="hash-intra-batch-dup",
+            )
+        )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["inserted_count"], 2)
+        self.assertGreaterEqual(result["duplicate_content_match_count"], 2)
+        self.assertEqual(len(result["inserted_hash_ids"]), 2)
+
+    def test_transaction_time_conflict_after_preview_rolls_back(self) -> None:
+        preview = self._service().persist(
+            IngestionHashPersistenceRequest(
+                profile="fixture",
+                root_id="hash_root",
+                relative_path="batch",
+                file_ids=[self.file_ids[0]],
+            )
+        )
+        self.assertEqual(preview["status"], "ok")
+        original_apply = ControlledExactHashWriter.apply_sha256_hashes
+
+        def inject_conflict(writer_self, root_name, scope, root_real, rows):
+            self._insert_hash_row(self.file_ids[0], "f" * 64, status="failed")
+            return original_apply(writer_self, root_name, scope, root_real, rows)
+
+        with mock.patch.object(ControlledExactHashWriter, "apply_sha256_hashes", new=inject_conflict):
+            result = self._service().persist(
+                IngestionHashPersistenceRequest(
+                    profile="fixture",
+                    root_id="hash_root",
+                    relative_path="batch",
+                    file_ids=[self.file_ids[0]],
+                    apply=True,
+                    confirmation_token=self.ct,
+                    operation_id="hash-tx-conflict-1",
+                )
+            )
+        self.assertEqual(result["status"], "blocked")
+        self.assertFalse(result["database_written"])
+        self.assertEqual(result["inserted_count"], 0)
+        self.assertGreaterEqual(result["conflict_count"], 1)
+        self.assertTrue(any("rollback" in reason.lower() for reason in result["blocked_reasons"]))
+
+    def test_path_change_between_preview_and_apply_rolls_back_entire_batch(self) -> None:
+        preview = self._service().persist(
+            IngestionHashPersistenceRequest(
+                profile="fixture",
+                root_id="hash_root",
+                relative_path="batch",
+                file_ids=[self.file_ids[0], self.file_ids[1]],
+            )
+        )
+        self.assertEqual(preview["status"], "ok")
+        original_apply = ControlledExactHashWriter.apply_sha256_hashes
+
+        def mutate_path(writer_self, root_name, scope, root_real, rows):
+            with closing(sqlite3.connect(self.db_path)) as conn:
+                conn.execute(
+                    "UPDATE files SET relative_path = ?, parent_folder = ? WHERE file_id = ?",
+                    ("batch\\moved.jpg", "batch", self.file_ids[0]),
+                )
+                conn.commit()
+            return original_apply(writer_self, root_name, scope, root_real, rows)
+
+        with mock.patch.object(ControlledExactHashWriter, "apply_sha256_hashes", new=mutate_path):
+            result = self._service().persist(
+                IngestionHashPersistenceRequest(
+                    profile="fixture",
+                    root_id="hash_root",
+                    relative_path="batch",
+                    file_ids=[self.file_ids[0], self.file_ids[1]],
+                    apply=True,
+                    confirmation_token=self.ct,
+                    operation_id="hash-path-conflict-1",
+                )
+            )
+        self.assertEqual(result["status"], "blocked")
+        self.assertFalse(result["database_written"])
+        self.assertEqual(result["inserted_count"], 0)
+        self.assertGreaterEqual(result["conflict_count"], 1)
+        self.assertEqual(self._count("asset_hashes"), self.asset_hashes_before)
+
+    def test_unavailable_configured_root_returns_structured_block(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            config_path = Path(tmp.name) / "config.json"
+            missing_root = Path(tmp.name) / "missing-root"
+            config_path.write_text(
+                json.dumps(
+                    {
+                        "database": {"production_path": str(self.db_path), "fixture_path": str(self.db_path)},
+                        "paths": {"reports_dir": str(self.repo_root / "reports")},
+                        "library_roots": [
+                            {
+                                "root_id": "missing_root",
+                                "name": "missing_root",
+                                "path": str(missing_root),
+                                "role": "library",
+                                "enabled": True,
+                                "order": 0,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            previous_config = os.environ.get("LIBRARY_MANAGER_CONFIG")
+            os.environ["LIBRARY_MANAGER_CONFIG"] = str(config_path)
+            try:
+                result = ExactHashPersistenceService(ReadOnlySQLite(self.db_path)).persist(
+                    IngestionHashPersistenceRequest(
+                        profile="fixture",
+                        root_id="missing_root",
+                        relative_path="batch",
+                        file_ids=[self.file_ids[0]],
+                        apply=True,
+                        confirmation_token=self.ct,
+                        operation_id="hash-missing-root",
+                    )
+                )
+            finally:
+                if previous_config is None:
+                    os.environ.pop("LIBRARY_MANAGER_CONFIG", None)
+                else:
+                    os.environ["LIBRARY_MANAGER_CONFIG"] = previous_config
+            self.assertEqual(result["status"], "blocked")
+            self.assertFalse(result["database_written"])
+            self.assertTrue(any("unavailable" in reason.lower() or "unreadable" in reason.lower() for reason in result["blocked_reasons"]))
+        finally:
+            tmp.cleanup()
 
     def test_existing_conflict_blocks_the_whole_transaction(self) -> None:
         self._insert_hash_row(self.file_ids[2], "0" * 64, status="failed")
@@ -235,7 +380,7 @@ class IngestionHashPersistenceTests(unittest.TestCase):
                 relative_path="batch",
                 file_ids=[self.file_ids[2], self.file_ids[3]],
                 apply=True,
-                confirmation_token=HASH_PERSISTENCE_CONFIRMATION_TOKEN,
+                confirmation_token=self.ct,
                 operation_id="hash-conflict-1",
             )
         )
@@ -256,7 +401,7 @@ class IngestionHashPersistenceTests(unittest.TestCase):
                     relative_path="batch",
                     file_ids=[self.file_ids[0]],
                     apply=True,
-                    confirmation_token=HASH_PERSISTENCE_CONFIRMATION_TOKEN,
+                    confirmation_token=self.ct,
                     operation_id="hash-unreadable-1",
                 )
             )
@@ -270,7 +415,7 @@ class IngestionHashPersistenceTests(unittest.TestCase):
                 relative_path="batch",
                 file_ids=[self.file_ids[4]],
                 apply=True,
-                confirmation_token=HASH_PERSISTENCE_CONFIRMATION_TOKEN,
+                confirmation_token=self.ct,
                 operation_id="hash-missing-1",
             )
         )
@@ -293,7 +438,7 @@ class IngestionHashPersistenceTests(unittest.TestCase):
                     relative_path="batch",
                     file_ids=[self.file_ids[5]],
                     apply=True,
-                    confirmation_token=HASH_PERSISTENCE_CONFIRMATION_TOKEN,
+                    confirmation_token=self.ct,
                     operation_id="hash-changed-1",
                 )
             )

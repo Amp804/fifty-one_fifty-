@@ -87,6 +87,7 @@ HASH_INSERT_COLUMNS = [
 @dataclass(frozen=True)
 class ControlledHashWriteResult:
     inserted_file_ids: list[int]
+    inserted_hash_ids: list[int]
     inserted_rows: list[dict[str, Any]]
     inserted_count: int
     already_present_count: int
@@ -94,6 +95,8 @@ class ControlledHashWriteResult:
     conflict_rows: list[dict[str, Any]]
     lookup_queries: int
     insert_queries: int
+    lookup_ms: float
+    insert_ms: float
     transaction_ms: float
 
 
@@ -327,12 +330,13 @@ class ControlledExactHashWriter:
         rows: Sequence[dict[str, Any]],
     ) -> ControlledHashWriteResult:
         if not rows:
-            return ControlledHashWriteResult([], [], 0, 0, 0, [], 0, 0, 0.0)
+            return ControlledHashWriteResult([], [], [], 0, 0, 0, [], 0, 0, 0.0, 0.0, 0.0)
 
         start = perf_counter()
         lookup_queries = 0
         insert_queries = 0
         inserted_file_ids: list[int] = []
+        inserted_hash_ids: list[int] = []
         inserted_rows: list[dict[str, Any]] = []
         conflict_rows: list[dict[str, Any]] = []
         already_present_count = 0
@@ -341,12 +345,14 @@ class ControlledExactHashWriter:
         with closing(self._connect()) as conn:
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                lookup_start = perf_counter()
                 existing_files, file_lookup_queries = self._lookup_files_by_id(conn, [int(row["file_id"]) for row in rows])
                 existing_hashes, hash_lookup_queries = self._lookup_existing_hashes_by_file_id(
                     conn,
                     [int(row["file_id"]) for row in rows],
                 )
                 lookup_queries += file_lookup_queries + hash_lookup_queries
+                lookup_ms = round((perf_counter() - lookup_start) * 1000.0, 3)
                 for row in rows:
                     payload = dict(row)
                     file_id = int(payload["file_id"])
@@ -359,6 +365,14 @@ class ControlledExactHashWriter:
                         payload["reason"] = "The file is registered under a different root."
                         conflict_rows.append(payload)
                         continue
+                    if self._normalize_path(existing_file.get("path")) != self._normalize_path(payload.get("hashed_path")):
+                        payload["reason"] = "The file path changed between preview and transaction."
+                        conflict_rows.append(payload)
+                        continue
+                    if self._normalize_path(existing_file.get("relative_path")) != self._normalize_path(payload.get("hashed_relative_path")):
+                        payload["reason"] = "The file-relative path changed between preview and transaction."
+                        conflict_rows.append(payload)
+                        continue
                     if not self._relative_path_in_scope(existing_file.get("relative_path"), scope):
                         payload["reason"] = "The file is outside the requested root-relative scope."
                         conflict_rows.append(payload)
@@ -368,7 +382,7 @@ class ControlledExactHashWriter:
                         conflict_rows.append(payload)
                         continue
                     current_path = Path(str(existing_file.get("path") or ""))
-                    if not self._revalidate_current_file(current_path, existing_file, root_real=root_real):
+                    if not self._revalidate_current_file(current_path, existing_file, payload, root_real=root_real):
                         payload["reason"] = "The file changed or became unavailable during hash persistence recheck."
                         conflict_rows.append(payload)
                         continue
@@ -389,12 +403,14 @@ class ControlledExactHashWriter:
                         conflict_rows.append(payload)
                         continue
                     payload["status"] = "ok"
+                    payload["processed_at"] = payload.get("processed_at") or datetime.now(timezone.utc).isoformat()
                     planned_inserts.append(payload)
 
                 if conflict_rows:
                     conn.rollback()
                     return ControlledHashWriteResult(
                         inserted_file_ids=[],
+                        inserted_hash_ids=[],
                         inserted_rows=[],
                         inserted_count=0,
                         already_present_count=already_present_count,
@@ -402,15 +418,22 @@ class ControlledExactHashWriter:
                         conflict_rows=conflict_rows,
                         lookup_queries=lookup_queries,
                         insert_queries=0,
+                        lookup_ms=lookup_ms,
+                        insert_ms=0.0,
                         transaction_ms=round((perf_counter() - start) * 1000.0, 3),
                     )
 
+                insert_start = perf_counter()
                 for row in planned_inserts:
                     cursor = conn.execute(self._insert_sql(), self._row_values(row))
                     insert_queries += 1
                     if cursor.lastrowid is not None:
-                        inserted_file_ids.append(int(cursor.lastrowid))
-                    inserted_rows.append(dict(row))
+                        inserted_hash_ids.append(int(cursor.lastrowid))
+                    inserted_file_ids.append(int(row["file_id"]))
+                    inserted_row = dict(row)
+                    inserted_row["inserted_hash_id"] = int(cursor.lastrowid) if cursor.lastrowid is not None else None
+                    inserted_row["inserted_file_id"] = int(row["file_id"])
+                    inserted_rows.append(inserted_row)
                 conn.commit()
             except Exception:
                 conn.rollback()
@@ -419,13 +442,16 @@ class ControlledExactHashWriter:
         transaction_ms = round((perf_counter() - start) * 1000.0, 3)
         return ControlledHashWriteResult(
             inserted_file_ids=inserted_file_ids,
+            inserted_hash_ids=inserted_hash_ids,
             inserted_rows=inserted_rows,
-            inserted_count=len(inserted_file_ids),
+            inserted_count=len(inserted_hash_ids),
             already_present_count=already_present_count,
             conflict_count=0,
             conflict_rows=[],
             lookup_queries=lookup_queries,
             insert_queries=insert_queries,
+            lookup_ms=lookup_ms,
+            insert_ms=round((perf_counter() - insert_start) * 1000.0, 3) if planned_inserts else 0.0,
             transaction_ms=transaction_ms,
         )
 
@@ -488,6 +514,9 @@ class ControlledExactHashWriter:
                 result[int(row["file_id"])] = dict(row)
         return result, query_count
 
+    def _normalize_path(self, value: Any) -> str:
+        return str(value or "").replace("/", "\\").casefold()
+
     def _insert_sql(self) -> str:
         placeholders = ",".join("?" for _ in HASH_INSERT_COLUMNS)
         columns = ", ".join(HASH_INSERT_COLUMNS)
@@ -512,7 +541,14 @@ class ControlledExactHashWriter:
             return False
         return True
 
-    def _revalidate_current_file(self, path: Path, row: dict[str, Any], *, root_real: Path | None = None) -> bool:
+    def _revalidate_current_file(
+        self,
+        path: Path,
+        row: dict[str, Any],
+        snapshot: dict[str, Any],
+        *,
+        root_real: Path | None = None,
+    ) -> bool:
         try:
             if not path.exists() or path.is_symlink():
                 return False
@@ -526,9 +562,11 @@ class ControlledExactHashWriter:
             current_stat = path.stat()
         except OSError:
             return False
-        expected_size = row.get("size_bytes")
-        expected_mtime = row.get("mtime_ns")
-        return int(current_stat.st_size) == int(expected_size) and int(current_stat.st_mtime_ns) == int(expected_mtime)
+        expected_size = snapshot.get("hashed_size_bytes", row.get("size_bytes"))
+        expected_mtime = snapshot.get("hashed_mtime_ns", row.get("mtime_ns"))
+        if int(current_stat.st_size) != int(expected_size) or int(current_stat.st_mtime_ns) != int(expected_mtime):
+            return False
+        return int(current_stat.st_size) == int(row.get("size_bytes") or 0) and int(current_stat.st_mtime_ns) == int(row.get("mtime_ns") or 0)
 
     def _is_valid_sha256(self, content_hash: str) -> bool:
         return len(content_hash) == 64 and all(char in "0123456789abcdef" for char in content_hash.lower())
