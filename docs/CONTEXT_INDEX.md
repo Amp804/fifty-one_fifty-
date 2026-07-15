@@ -11,6 +11,7 @@ Then choose only task-specific documents from this index.
 ## Current Implementation
 
 - `docs/API_CONTRACT_DRAFT.md`: current API surface, write-safety contracts, provider and relocation endpoints.
+- `docs/OPERATOR_RUNBOOK.md`: current PowerShell commands and safety sequence for API startup, search, ingestion preflight, controlled registration, exact-hash persistence, backups, and operator handoff.
 - `docs/SEARCH_CAPABILITY_INVENTORY.md`: read-only registry for available, partial, and blocked search modes based on live SQLite schema inspection.
 - `docs/SEARCH_EXECUTION_TRACK_A.md`: read-only execution layer for the focused Track A search modes, including API, CLI, limits, and safety boundaries.
 - `docs/INGESTION_PREFLIGHT.md`: read-only filesystem ingestion preflight for approved logical roots and root-relative scopes.
