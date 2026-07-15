@@ -151,3 +151,5 @@ Invoke-RestMethod `
 ## Write Boundary
 
 Controlled file registration is implemented as a separate operation with a dry-run default and explicit confirmation token. The registration path is limited to approved logical roots and root-relative scopes, and it does not update existing rows, generate embeddings, write EXIF/XMP, or modify source files.
+
+Exact SHA-256 persistence is a further separate operation that backfills already-registered files after review; it is not part of preflight itself.

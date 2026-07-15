@@ -28,6 +28,8 @@ The service only inserts rows that are classified as `new` by the preflight laye
 
 If hashes are requested later, they remain optional and bounded. Registration does not require exact hashes to be available.
 
+Exact SHA-256 persistence is a separate controlled operation (`POST /ingestion/hashes/persist` and `tools/persist_ingestion_hashes.py`). It applies only to already-registered files and is intentionally distinct from registration so file creation and hash backfill can be reviewed independently.
+
 The registration response keeps request provenance fields (`operation_id`, `requested_by`, `reason`, `source_type`, `source_reference`) and reports the live schema guard outcome before any write transaction starts. If the `files` table is missing required columns or the `file_id` generation contract is not supported, the request is blocked explicitly rather than failing inside SQLite.
 
 ## Safety And Idempotency

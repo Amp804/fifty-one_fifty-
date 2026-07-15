@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 from contextlib import closing
+from datetime import datetime, timezone
 from dataclasses import dataclass
 from pathlib import Path
 import sqlite3
 from time import perf_counter
 from typing import Any, Sequence
+
+from library_manager.image_io.formats import is_image_extension
 
 
 WRITE_RECHECK_BATCH_SIZE = 300
@@ -62,6 +65,31 @@ class ControlledWriteResult:
     inserted_count: int
     skipped_existing_count: int
     skipped_existing_rows: list[dict[str, Any]]
+    conflict_count: int
+    conflict_rows: list[dict[str, Any]]
+    lookup_queries: int
+    insert_queries: int
+    transaction_ms: float
+
+
+HASH_INSERT_COLUMNS = [
+    "file_id",
+    "hash_algorithm",
+    "content_hash",
+    "size_bytes",
+    "source_mtime_ns",
+    "processed_at",
+    "status",
+    "error",
+]
+
+
+@dataclass(frozen=True)
+class ControlledHashWriteResult:
+    inserted_file_ids: list[int]
+    inserted_rows: list[dict[str, Any]]
+    inserted_count: int
+    already_present_count: int
     conflict_count: int
     conflict_rows: list[dict[str, Any]]
     lookup_queries: int
@@ -285,6 +313,228 @@ class ControlledSQLiteWriter:
 
     def _restore_path_key(self, value: str) -> str:
         return value.replace("/", "\\")
+
+
+class ControlledExactHashWriter:
+    def __init__(self, db_path: str | Path):
+        self.db_path = Path(db_path)
+
+    def apply_sha256_hashes(
+        self,
+        root_name: str,
+        scope: str,
+        root_real: Path,
+        rows: Sequence[dict[str, Any]],
+    ) -> ControlledHashWriteResult:
+        if not rows:
+            return ControlledHashWriteResult([], [], 0, 0, 0, [], 0, 0, 0.0)
+
+        start = perf_counter()
+        lookup_queries = 0
+        insert_queries = 0
+        inserted_file_ids: list[int] = []
+        inserted_rows: list[dict[str, Any]] = []
+        conflict_rows: list[dict[str, Any]] = []
+        already_present_count = 0
+        planned_inserts: list[dict[str, Any]] = []
+
+        with closing(self._connect()) as conn:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                existing_files, file_lookup_queries = self._lookup_files_by_id(conn, [int(row["file_id"]) for row in rows])
+                existing_hashes, hash_lookup_queries = self._lookup_existing_hashes_by_file_id(
+                    conn,
+                    [int(row["file_id"]) for row in rows],
+                )
+                lookup_queries += file_lookup_queries + hash_lookup_queries
+                for row in rows:
+                    payload = dict(row)
+                    file_id = int(payload["file_id"])
+                    existing_file = existing_files.get(file_id)
+                    if not existing_file:
+                        payload["reason"] = "The file disappeared before hash persistence could start."
+                        conflict_rows.append(payload)
+                        continue
+                    if str(existing_file.get("root_name") or "") != root_name:
+                        payload["reason"] = "The file is registered under a different root."
+                        conflict_rows.append(payload)
+                        continue
+                    if not self._relative_path_in_scope(existing_file.get("relative_path"), scope):
+                        payload["reason"] = "The file is outside the requested root-relative scope."
+                        conflict_rows.append(payload)
+                        continue
+                    if not self._is_valid_current_file(existing_file):
+                        payload["reason"] = "The registered file row is not stable enough for exact hash persistence."
+                        conflict_rows.append(payload)
+                        continue
+                    current_path = Path(str(existing_file.get("path") or ""))
+                    if not self._revalidate_current_file(current_path, existing_file, root_real=root_real):
+                        payload["reason"] = "The file changed or became unavailable during hash persistence recheck."
+                        conflict_rows.append(payload)
+                        continue
+                    existing_hash = existing_hashes.get(file_id)
+                    current_hash = str(payload.get("content_hash") or "").lower()
+                    if existing_hash:
+                        existing_content_hash = str(existing_hash.get("content_hash") or "").lower()
+                        existing_status = str(existing_hash.get("status") or "").lower()
+                        if self._is_acceptable_hash(existing_hash.get("hash_algorithm"), existing_content_hash, existing_status) and existing_content_hash == current_hash:
+                            already_present_count += 1
+                            continue
+                        payload["existing_hash_row"] = existing_hash
+                        payload["reason"] = "A SHA-256 row already occupies this file slot with different or invalid evidence."
+                        conflict_rows.append(payload)
+                        continue
+                    if not self._is_valid_sha256(current_hash):
+                        payload["reason"] = "The computed hash is not a valid SHA-256 value."
+                        conflict_rows.append(payload)
+                        continue
+                    payload["status"] = "ok"
+                    planned_inserts.append(payload)
+
+                if conflict_rows:
+                    conn.rollback()
+                    return ControlledHashWriteResult(
+                        inserted_file_ids=[],
+                        inserted_rows=[],
+                        inserted_count=0,
+                        already_present_count=already_present_count,
+                        conflict_count=len(conflict_rows),
+                        conflict_rows=conflict_rows,
+                        lookup_queries=lookup_queries,
+                        insert_queries=0,
+                        transaction_ms=round((perf_counter() - start) * 1000.0, 3),
+                    )
+
+                for row in planned_inserts:
+                    cursor = conn.execute(self._insert_sql(), self._row_values(row))
+                    insert_queries += 1
+                    if cursor.lastrowid is not None:
+                        inserted_file_ids.append(int(cursor.lastrowid))
+                    inserted_rows.append(dict(row))
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+
+        transaction_ms = round((perf_counter() - start) * 1000.0, 3)
+        return ControlledHashWriteResult(
+            inserted_file_ids=inserted_file_ids,
+            inserted_rows=inserted_rows,
+            inserted_count=len(inserted_file_ids),
+            already_present_count=already_present_count,
+            conflict_count=0,
+            conflict_rows=[],
+            lookup_queries=lookup_queries,
+            insert_queries=insert_queries,
+            transaction_ms=transaction_ms,
+        )
+
+    def _connect(self) -> sqlite3.Connection:
+        if not self.db_path.exists():
+            raise FileNotFoundError(f"SQLite database not found: {self.db_path}")
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+
+    def _lookup_files_by_id(self, conn: sqlite3.Connection, file_ids: Sequence[int]) -> tuple[dict[int, dict[str, Any]], int]:
+        result: dict[int, dict[str, Any]] = {}
+        query_count = 0
+        unique_ids = list(dict.fromkeys(int(file_id) for file_id in file_ids))
+        for start in range(0, len(unique_ids), WRITE_RECHECK_BATCH_SIZE):
+            batch = unique_ids[start : start + WRITE_RECHECK_BATCH_SIZE]
+            if not batch:
+                continue
+            placeholders = ",".join("?" for _ in batch)
+            rows = conn.execute(
+                f"""
+                SELECT file_id, root_name, relative_path, path, filename, extension, size_bytes, mtime_ns, missing, read_error
+                FROM files
+                WHERE file_id IN ({placeholders})
+                ORDER BY file_id
+                """,
+                tuple(batch),
+            ).fetchall()
+            query_count += 1
+            for row in rows:
+                result[int(row["file_id"])] = dict(row)
+        return result, query_count
+
+    def _lookup_existing_hashes_by_file_id(
+        self,
+        conn: sqlite3.Connection,
+        file_ids: Sequence[int],
+    ) -> tuple[dict[int, dict[str, Any]], int]:
+        result: dict[int, dict[str, Any]] = {}
+        query_count = 0
+        unique_ids = list(dict.fromkeys(int(file_id) for file_id in file_ids))
+        for start in range(0, len(unique_ids), WRITE_RECHECK_BATCH_SIZE):
+            batch = unique_ids[start : start + WRITE_RECHECK_BATCH_SIZE]
+            if not batch:
+                continue
+            placeholders = ",".join("?" for _ in batch)
+            rows = conn.execute(
+                f"""
+                SELECT hash_id, file_id, hash_algorithm, content_hash, size_bytes, source_mtime_ns, processed_at, status, error
+                FROM asset_hashes
+                WHERE file_id IN ({placeholders})
+                  AND hash_algorithm = 'sha256'
+                ORDER BY file_id, hash_id
+                """,
+                tuple(batch),
+            ).fetchall()
+            query_count += 1
+            for row in rows:
+                result[int(row["file_id"])] = dict(row)
+        return result, query_count
+
+    def _insert_sql(self) -> str:
+        placeholders = ",".join("?" for _ in HASH_INSERT_COLUMNS)
+        columns = ", ".join(HASH_INSERT_COLUMNS)
+        return f"INSERT INTO asset_hashes ({columns}) VALUES ({placeholders})"
+
+    def _row_values(self, row: dict[str, Any]) -> tuple[Any, ...]:
+        return tuple(row.get(column) for column in HASH_INSERT_COLUMNS)
+
+    def _relative_path_in_scope(self, relative_path: Any, scope: str) -> bool:
+        path = str(relative_path or "").replace("/", "\\").casefold()
+        scope_key = str(scope or "").replace("/", "\\").casefold()
+        if not scope_key:
+            return True
+        return path == scope_key or path.startswith(scope_key.rstrip("\\") + "\\")
+
+    def _is_valid_current_file(self, row: dict[str, Any]) -> bool:
+        if row.get("missing"):
+            return False
+        if row.get("read_error") not in (None, ""):
+            return False
+        if not is_image_extension(str(row.get("extension") or "")):
+            return False
+        return True
+
+    def _revalidate_current_file(self, path: Path, row: dict[str, Any], *, root_real: Path | None = None) -> bool:
+        try:
+            if not path.exists() or path.is_symlink():
+                return False
+            if not path.is_file():
+                return False
+            if root_real is not None:
+                try:
+                    path.resolve(strict=True).relative_to(root_real)
+                except (OSError, ValueError):
+                    return False
+            current_stat = path.stat()
+        except OSError:
+            return False
+        expected_size = row.get("size_bytes")
+        expected_mtime = row.get("mtime_ns")
+        return int(current_stat.st_size) == int(expected_size) and int(current_stat.st_mtime_ns) == int(expected_mtime)
+
+    def _is_valid_sha256(self, content_hash: str) -> bool:
+        return len(content_hash) == 64 and all(char in "0123456789abcdef" for char in content_hash.lower())
+
+    def _is_acceptable_hash(self, algorithm: Any, content_hash: str, status: str) -> bool:
+        return str(algorithm or "").lower() == "sha256" and self._is_valid_sha256(content_hash) and status in {"ok", "ready", "verified"}
 
 
 def _normalize_identity_key(value: Any) -> str:

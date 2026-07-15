@@ -1,0 +1,517 @@
+from __future__ import annotations
+
+from contextlib import closing
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+import sys
+from unittest import mock
+
+from fastapi.testclient import TestClient
+
+from library_manager.api.app import create_app
+from library_manager.db.controlled_writer import ControlledSQLiteWriter
+from library_manager.db.readonly import ReadOnlySQLite
+from library_manager.ingestion_hash_persistence import (
+    HASH_PERSISTENCE_CONFIRMATION_TOKEN,
+    ExactHashPersistenceService,
+    IngestionHashPersistenceRequest,
+)
+
+
+FIXTURE = Path(__file__).resolve().parent / "fixtures" / "synthetic_library_fixture.sqlite"
+
+
+class IngestionHashPersistenceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo_root = Path(self.tmp.name)
+        self.root = self.repo_root / "hash_root"
+        self.batch_root = self.root / "batch"
+        self.many_root = self.root / "many"
+        self.batch_root.mkdir(parents=True)
+        self.many_root.mkdir(parents=True)
+        self.db_path = self.repo_root / "fixture.sqlite"
+        shutil.copy2(FIXTURE, self.db_path)
+        self.config_path = self.repo_root / "config.json"
+        self.previous_config = os.environ.get("LIBRARY_MANAGER_CONFIG")
+        self.previous_root = os.environ.get("LIBRARY_MANAGER_SCRIPTS_ROOT")
+        os.environ["LIBRARY_MANAGER_CONFIG"] = str(self.config_path)
+        self.config_path.write_text(
+            json.dumps(
+                {
+                    "database": {"production_path": str(self.db_path), "fixture_path": str(self.db_path)},
+                    "paths": {"reports_dir": str(self.repo_root / "reports")},
+                    "library_roots": [
+                        {
+                            "root_id": "hash_root",
+                            "name": "hash_root",
+                            "path": str(self.root),
+                            "role": "library",
+                            "enabled": True,
+                            "order": 0,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.file_ids = self._seed_batch_files()
+        self.many_file_ids = self._seed_many_files()
+        self._ensure_asset_hashes_table()
+        self.asset_hashes_before = self._count("asset_hashes")
+
+    def tearDown(self) -> None:
+        if self.previous_config is None:
+            os.environ.pop("LIBRARY_MANAGER_CONFIG", None)
+        else:
+            os.environ["LIBRARY_MANAGER_CONFIG"] = self.previous_config
+        if self.previous_root is None:
+            os.environ.pop("LIBRARY_MANAGER_SCRIPTS_ROOT", None)
+        else:
+            os.environ["LIBRARY_MANAGER_SCRIPTS_ROOT"] = self.previous_root
+        self.tmp.cleanup()
+
+    def test_dry_run_finds_only_registered_files_and_writes_nothing(self) -> None:
+        before_hashes = self._count("asset_hashes")
+        result = self._service().persist(
+            IngestionHashPersistenceRequest(profile="fixture", root_id="hash_root", relative_path="batch", sample_limit=10)
+        )
+        self.assertTrue(result["dry_run"])
+        self.assertTrue(result["read_only"])
+        self.assertFalse(result["database_written"])
+        self.assertFalse(result["source_files_written"])
+        self.assertFalse(result["source_files_modified"])
+        self.assertEqual(result["candidate_count"], len(self.file_ids))
+        self.assertEqual(result["proposed_insert_count"], len(self.file_ids))
+        self.assertEqual(self._count("asset_hashes"), before_hashes)
+
+    def test_apply_requires_scope_file_ids_operation_and_confirmation(self) -> None:
+        service = self._service()
+        blocked_scope = service.persist(
+            IngestionHashPersistenceRequest(
+                profile="fixture",
+                root_id="hash_root",
+                apply=True,
+                confirmation_token=HASH_PERSISTENCE_CONFIRMATION_TOKEN,
+                file_ids=list(self.file_ids),
+            )
+        )
+        self.assertEqual(blocked_scope["status"], "blocked")
+        self.assertTrue(any("scope" in reason.lower() for reason in blocked_scope["blocked_reasons"]))
+
+        blocked_ids = service.persist(
+            IngestionHashPersistenceRequest(
+                profile="fixture",
+                root_id="hash_root",
+                relative_path="batch",
+                apply=True,
+                confirmation_token=HASH_PERSISTENCE_CONFIRMATION_TOKEN,
+            )
+        )
+        self.assertEqual(blocked_ids["status"], "blocked")
+        self.assertTrue(any("file_ids" in reason for reason in blocked_ids["blocked_reasons"]))
+
+        blocked_token = service.persist(
+            IngestionHashPersistenceRequest(
+                profile="fixture",
+                root_id="hash_root",
+                relative_path="batch",
+                file_ids=list(self.file_ids),
+                apply=True,
+            )
+        )
+        self.assertEqual(blocked_token["status"], "blocked")
+        self.assertFalse(blocked_token["confirmation_valid"])
+
+        blocked_operation = service.persist(
+            IngestionHashPersistenceRequest(
+                profile="fixture",
+                root_id="hash_root",
+                relative_path="batch",
+                file_ids=list(self.file_ids),
+                apply=True,
+                confirmation_token=HASH_PERSISTENCE_CONFIRMATION_TOKEN,
+            )
+        )
+        self.assertEqual(blocked_operation["status"], "blocked")
+        self.assertTrue(any("operation_id" in reason for reason in blocked_operation["blocked_reasons"]))
+
+    def test_apply_with_scope_mismatch_blocks_entire_batch(self) -> None:
+        result = self._service().persist(
+            IngestionHashPersistenceRequest(
+                profile="fixture",
+                root_id="hash_root",
+                relative_path="other",
+                file_ids=list(self.file_ids),
+                apply=True,
+                confirmation_token=HASH_PERSISTENCE_CONFIRMATION_TOKEN,
+                operation_id="hash-batch-1",
+            )
+        )
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["inserted_count"], 0)
+        self.assertGreaterEqual(result["conflict_count"], 0)
+        self.assertTrue(result["write_transaction_executed"] is False)
+
+    def test_apply_inserts_stable_sha256_and_is_idempotent(self) -> None:
+        file_id = self.file_ids[0]
+        result = self._service().persist(
+            IngestionHashPersistenceRequest(
+                profile="fixture",
+                root_id="hash_root",
+                relative_path="batch",
+                file_ids=[file_id],
+                apply=True,
+                confirmation_token=HASH_PERSISTENCE_CONFIRMATION_TOKEN,
+                operation_id="hash-batch-apply-1",
+            )
+        )
+        self.assertEqual(result["status"], "ok")
+        self.assertFalse(result["dry_run"])
+        self.assertFalse(result["read_only"])
+        self.assertTrue(result["database_written"])
+        self.assertEqual(result["inserted_count"], 1)
+        expected = hashlib.sha256((self.batch_root / "keep.jpg").read_bytes()).hexdigest()
+        stored = self._fetch_hash_row(file_id)
+        self.assertEqual(stored["content_hash"], expected)
+
+        second = self._service().persist(
+            IngestionHashPersistenceRequest(
+                profile="fixture",
+                root_id="hash_root",
+                relative_path="batch",
+                file_ids=[file_id],
+                apply=True,
+                confirmation_token=HASH_PERSISTENCE_CONFIRMATION_TOKEN,
+                operation_id="hash-batch-apply-2",
+            )
+        )
+        self.assertFalse(second["database_written"])
+        self.assertTrue(second["applied_noop"])
+        self.assertTrue(second["read_only"])
+        self.assertEqual(second["already_present_count"], 1)
+
+    def test_duplicate_content_is_reported_but_permitted(self) -> None:
+        first = self._service().persist(
+            IngestionHashPersistenceRequest(
+                profile="fixture",
+                root_id="hash_root",
+                relative_path="batch",
+                file_ids=[self.file_ids[2]],
+                apply=True,
+                confirmation_token=HASH_PERSISTENCE_CONFIRMATION_TOKEN,
+                operation_id="hash-dup-1",
+            )
+        )
+        self.assertEqual(first["inserted_count"], 1)
+        second = self._service().persist(
+            IngestionHashPersistenceRequest(
+                profile="fixture",
+                root_id="hash_root",
+                relative_path="batch",
+                file_ids=[self.file_ids[3]],
+                apply=True,
+                confirmation_token=HASH_PERSISTENCE_CONFIRMATION_TOKEN,
+                operation_id="hash-dup-2",
+            )
+        )
+        self.assertEqual(second["status"], "ok")
+        self.assertGreaterEqual(second["duplicate_content_match_count"], 1)
+        self.assertEqual(second["inserted_count"], 1)
+
+    def test_existing_conflict_blocks_the_whole_transaction(self) -> None:
+        self._insert_hash_row(self.file_ids[2], "0" * 64, status="failed")
+        result = self._service().persist(
+            IngestionHashPersistenceRequest(
+                profile="fixture",
+                root_id="hash_root",
+                relative_path="batch",
+                file_ids=[self.file_ids[2], self.file_ids[3]],
+                apply=True,
+                confirmation_token=HASH_PERSISTENCE_CONFIRMATION_TOKEN,
+                operation_id="hash-conflict-1",
+            )
+        )
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["inserted_count"], 0)
+        self.assertGreaterEqual(result["conflict_count"], 1)
+        self.assertFalse(result["database_written"])
+        self.assertEqual(self._count("asset_hashes"), self.asset_hashes_before + 1)
+
+    def test_missing_and_unreadable_files_block_apply(self) -> None:
+        self._mark_file_missing(self.file_ids[4])
+
+        with mock.patch("library_manager.ingestion_hash_persistence._sha256_file", side_effect=OSError("unreadable")):
+            unreadable = self._service().persist(
+                IngestionHashPersistenceRequest(
+                    profile="fixture",
+                    root_id="hash_root",
+                    relative_path="batch",
+                    file_ids=[self.file_ids[0]],
+                    apply=True,
+                    confirmation_token=HASH_PERSISTENCE_CONFIRMATION_TOKEN,
+                    operation_id="hash-unreadable-1",
+                )
+            )
+        self.assertEqual(unreadable["status"], "blocked")
+        self.assertGreaterEqual(unreadable["unreadable_count"], 1)
+
+        result = self._service().persist(
+            IngestionHashPersistenceRequest(
+                profile="fixture",
+                root_id="hash_root",
+                relative_path="batch",
+                file_ids=[self.file_ids[4]],
+                apply=True,
+                confirmation_token=HASH_PERSISTENCE_CONFIRMATION_TOKEN,
+                operation_id="hash-missing-1",
+            )
+        )
+        self.assertEqual(result["status"], "blocked")
+        self.assertGreaterEqual(result["missing_count"], 1)
+
+    def test_changed_during_hash_blocks_apply(self) -> None:
+        target = self.batch_root / "changed.jpg"
+
+        def mutate_then_hash(path: Path) -> str:
+            if path == target:
+                path.write_bytes(b"changed-during-hash")
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+
+        with mock.patch("library_manager.ingestion_hash_persistence._sha256_file", side_effect=mutate_then_hash):
+            result = self._service().persist(
+                IngestionHashPersistenceRequest(
+                    profile="fixture",
+                    root_id="hash_root",
+                    relative_path="batch",
+                    file_ids=[self.file_ids[5]],
+                    apply=True,
+                    confirmation_token=HASH_PERSISTENCE_CONFIRMATION_TOKEN,
+                    operation_id="hash-changed-1",
+                )
+            )
+        self.assertEqual(result["status"], "blocked")
+        self.assertGreaterEqual(result["unstable_count"], 1)
+
+    def test_query_counts_are_chunk_bounded(self) -> None:
+        result = self._service().persist(
+            IngestionHashPersistenceRequest(
+                profile="fixture",
+                root_id="hash_root",
+                relative_path="many",
+                sample_limit=5,
+            )
+        )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["candidate_count"], len(self.many_file_ids))
+        self.assertEqual(result["query_counts"]["hash_lookup"], 2)
+        self.assertEqual(result["query_counts"]["duplicate_lookup"], 2)
+
+    def test_windows_separator_and_case_handling(self) -> None:
+        result = self._service().persist(
+            IngestionHashPersistenceRequest(
+                profile="fixture",
+                root_id="hash_root",
+                relative_path="BATCH",
+                file_ids=[self.file_ids[0]],
+            )
+        )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["requested_root_id"], "hash_root")
+        self.assertEqual(result["resolved_root_name"], "hash_root")
+
+    def test_missing_asset_hashes_table_returns_structured_block(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            db_path = Path(tmp.name) / "no_hashes.sqlite"
+            shutil.copy2(FIXTURE, db_path)
+            service = ExactHashPersistenceService(ReadOnlySQLite(db_path))
+            result = service.persist(
+                IngestionHashPersistenceRequest(
+                    profile="fixture",
+                    root_id="hash_root",
+                    relative_path="batch",
+                    file_ids=[self.file_ids[0]],
+                    apply=False,
+                )
+            )
+            self.assertEqual(result["status"], "blocked")
+            self.assertFalse(result["schema_compatible"])
+            self.assertTrue(result["file_id_generation_supported"])
+            self.assertTrue(result["missing_required_columns"])
+        finally:
+            tmp.cleanup()
+
+    def test_api_and_cli_parse_the_same_scope_and_safety_fields(self) -> None:
+        client = TestClient(create_app())
+        response = client.post(
+            "/ingestion/hashes/persist?profile=fixture",
+            json={
+                "root_id": "hash_root",
+                "relative_path": "batch",
+                "file_ids": [self.file_ids[0]],
+                "apply": False,
+                "sample_limit": 3,
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()["data"]
+        self.assertTrue(payload["dry_run"])
+        self.assertFalse(payload["database_written"])
+        self.assertEqual(payload["requested_root_id"], "hash_root")
+        self.assertEqual(payload["relative_path"], "batch")
+
+        cli = subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).resolve().parents[1] / "tools" / "persist_ingestion_hashes.py"),
+                "--profile",
+                "fixture",
+                "--root-id",
+                "hash_root",
+                "--relative-path",
+                "batch",
+                "--file-id",
+                str(self.file_ids[0]),
+                "--summary",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            env={**os.environ, "LIBRARY_MANAGER_CONFIG": str(self.config_path)},
+        )
+        summary = json.loads(cli.stdout)
+        self.assertTrue(summary["dry_run"])
+        self.assertFalse(summary["database_written"])
+        self.assertEqual(summary["relative_path"], "batch")
+
+    def _service(self) -> ExactHashPersistenceService:
+        return ExactHashPersistenceService(ReadOnlySQLite(self.db_path))
+
+    def _seed_batch_files(self) -> list[int]:
+        writer = ControlledSQLiteWriter(self.db_path)
+        rows = [
+            self._registration_row(self.batch_root / "keep.jpg", relative_path="batch\\keep.jpg", content=b"keep-bytes"),
+            self._registration_row(self.batch_root / "keep-two.jpg", relative_path="batch\\keep-two.jpg", content=b"keep-2-bytes"),
+            self._registration_row(self.batch_root / "dup-a.jpg", relative_path="batch\\dup-a.jpg", content=b"duplicate-bytes"),
+            self._registration_row(self.batch_root / "dup-b.jpg", relative_path="batch\\dup-b.jpg", content=b"duplicate-bytes"),
+            self._registration_row(self.batch_root / "missing.jpg", relative_path="batch\\missing.jpg", content=b"missing-bytes"),
+            self._registration_row(self.batch_root / "changed.jpg", relative_path="batch\\changed.jpg", content=b"changed-bytes"),
+        ]
+        result = writer.apply_new_files("hash_root", rows)
+        return result.inserted_file_ids
+
+    def _seed_many_files(self) -> list[int]:
+        writer = ControlledSQLiteWriter(self.db_path)
+        rows = []
+        for index in range(205):
+            path = self.many_root / f"many_{index:03d}.jpg"
+            content = f"many-{index}".encode("utf-8")
+            rows.append(self._registration_row(path, relative_path=f"many\\many_{index:03d}.jpg", content=content))
+        result = writer.apply_new_files("hash_root", rows)
+        return result.inserted_file_ids
+
+    def _registration_row(self, path: Path, *, relative_path: str, content: bytes) -> dict[str, object]:
+        path.write_bytes(content)
+        stat = path.stat()
+        return {
+            "path": str(path),
+            "root_name": "hash_root",
+            "role": "library",
+            "priority": 0,
+            "phase": "unknown",
+            "relative_path": relative_path,
+            "parent_folder": relative_path.rsplit("\\", 1)[0] if "\\" in relative_path else "hash_root",
+            "top_folder": "_root",
+            "filename": path.name,
+            "stem": path.stem,
+            "extension": path.suffix.lower(),
+            "size_bytes": stat.st_size,
+            "mtime_ns": stat.st_mtime_ns,
+            "width": None,
+            "height": None,
+            "image_pixels": None,
+            "ig_timestamp_ms": None,
+            "first_seen": "2026-07-13T00:00:00Z",
+            "last_seen": "2026-07-13T00:00:00Z",
+            "last_changed": "2026-07-13T00:00:00Z",
+            "missing": 0,
+            "needs_metadata": 1,
+            "needs_face_embedding": 0,
+            "needs_image_embedding": 0,
+            "needs_tag_normalization": 1,
+            "read_error": None,
+            "face_status": None,
+            "face_count": None,
+            "primary_face_score": None,
+            "primary_face_area_ratio": None,
+            "primary_face_center_score": None,
+            "extra_face_count": None,
+            "face_processed_at": None,
+        }
+
+    def _fetch_hash_row(self, file_id: int) -> dict[str, object]:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT file_id, hash_algorithm, content_hash, status, size_bytes, source_mtime_ns FROM asset_hashes WHERE file_id = ?",
+                (file_id,),
+            ).fetchone()
+            return dict(row)
+
+    def _count(self, table: str) -> int:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            return int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+
+    def _mark_file_missing(self, file_id: int) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute("UPDATE files SET missing = 1 WHERE file_id = ?", (file_id,))
+            conn.commit()
+
+    def _ensure_asset_hashes_table(self) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS asset_hashes (
+                    hash_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    file_id INTEGER NOT NULL,
+                    hash_algorithm TEXT NOT NULL,
+                    content_hash TEXT,
+                    size_bytes INTEGER,
+                    source_mtime_ns INTEGER,
+                    processed_at TEXT,
+                    status TEXT,
+                    error TEXT
+                )
+                """
+            )
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ux_asset_hashes_file_algorithm ON asset_hashes(file_id, hash_algorithm)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_asset_hashes_lookup ON asset_hashes(hash_algorithm, content_hash, status)"
+            )
+            conn.commit()
+
+    def _insert_hash_row(self, file_id: int, content_hash: str, *, status: str) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                """
+                INSERT INTO asset_hashes (
+                    file_id, hash_algorithm, content_hash, size_bytes, source_mtime_ns, processed_at, status, error
+                ) VALUES (?, 'sha256', ?, NULL, NULL, '2026-07-13T00:00:00Z', ?, NULL)
+                """,
+                (file_id, content_hash, status),
+            )
+            conn.commit()
+
+
+if __name__ == "__main__":
+    unittest.main()

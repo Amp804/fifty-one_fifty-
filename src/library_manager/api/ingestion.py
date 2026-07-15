@@ -8,6 +8,12 @@ from library_manager.ingestion_registration import (
     ControlledFileRegistrationService,
     IngestionRegistrationRequest,
 )
+from library_manager.ingestion_hash_persistence import (
+    HASH_PERSISTENCE_MAX_FILES,
+    HASH_PERSISTENCE_SAMPLE_LIMIT,
+    ExactHashPersistenceService,
+    IngestionHashPersistenceRequest,
+)
 from library_manager.ingestion_preflight import (
     DEFAULT_LARGE_SCAN_THRESHOLD,
     DEFAULT_MAX_FILES,
@@ -96,6 +102,43 @@ class IngestionRegistrationBody(BaseModel):
         )
 
 
+class IngestionHashPersistenceBody(BaseModel):
+    root_id: str
+    relative_path: str | None = None
+    folder: str | None = None
+    recursive: bool = True
+    file_ids: list[int] = Field(default_factory=list)
+    max_files: int = Field(default=HASH_PERSISTENCE_MAX_FILES, ge=1, le=HASH_PERSISTENCE_MAX_FILES)
+    apply: bool = False
+    confirmation_token: str | None = None
+    operation_id: str | None = None
+    requested_by: str | None = None
+    reason: str | None = None
+    source_type: str | None = None
+    source_reference: str | None = None
+    sample_limit: int = Field(default=HASH_PERSISTENCE_SAMPLE_LIMIT, ge=1, le=HASH_PERSISTENCE_SAMPLE_LIMIT)
+
+    def to_domain(self, profile: str) -> IngestionHashPersistenceRequest:
+        confirmation = self.confirmation_token
+        return IngestionHashPersistenceRequest(
+            profile=profile,
+            root_id=self.root_id,
+            relative_path=self.relative_path,
+            folder=self.folder,
+            recursive=self.recursive,
+            file_ids=self.file_ids,
+            max_files=self.max_files,
+            apply=self.apply,
+            confirmation_token=confirmation,
+            operation_id=self.operation_id,
+            requested_by=self.requested_by,
+            reason=self.reason,
+            source_type=self.source_type,
+            source_reference=self.source_reference,
+            sample_limit=self.sample_limit,
+        )
+
+
 @router.post("/preflight")
 def ingestion_preflight(
     body: IngestionPreflightBody,
@@ -117,6 +160,19 @@ def ingestion_register(
     service = ControlledFileRegistrationService(get_db(profile), config=load_config())
     try:
         result = service.register(body.to_domain(profile))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return envelope(result)
+
+
+@router.post("/hashes/persist")
+def ingestion_hash_persist(
+    body: IngestionHashPersistenceBody,
+    profile: str = Query("production", pattern="^(production|fixture)$"),
+):
+    service = ExactHashPersistenceService(get_db(profile), config=load_config())
+    try:
+        result = service.persist(body.to_domain(profile))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return envelope(result)

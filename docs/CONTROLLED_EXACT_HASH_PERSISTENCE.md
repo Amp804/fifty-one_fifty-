@@ -1,0 +1,46 @@
+# Controlled Exact Hash Persistence
+
+This document describes the controlled write path that persists exact SHA-256 evidence for files that are already registered in SQLite.
+
+## Purpose
+
+Exact hashes are stored separately from file registration. Registration creates new file rows; exact-hash persistence fills in SHA-256 evidence later for approved, already-registered files. The operation is dry-run-first, scope-bound, and transactional.
+
+The writer does not move files, write EXIF/XMP, generate embeddings, score images, infer tags, or run any model jobs. It only persists exact SHA-256 evidence that can be used later for duplicate detection, change detection, processing-gap planning, and relocation verification.
+
+## Safety
+
+Applying changes requires:
+
+1. `apply=true` or `--apply`
+2. the exact confirmation token `PERSIST_EXACT_HASHES_OK`
+3. a nonempty `operation_id`
+4. an approved logical root
+5. a nonempty root-relative scope
+6. explicit `file_ids`
+
+Dry run is the default. Dry-run requests may inspect eligible registered files in scope and report proposed inserts, but they do not write SQLite. Apply requests are blocked if any requested file is outside scope, missing, unreadable, unstable during hashing, unsupported, or already occupied by conflicting hash evidence.
+
+## Hash Contract
+
+- only SHA-256 is persisted in this PR;
+- hashes are computed with streaming reads;
+- file size and timestamps are rechecked before and after hashing;
+- the write path inserts only missing valid rows;
+- existing valid rows are never overwritten;
+- duplicate content across different file IDs is reported but not treated as a conflict by itself.
+
+The production `asset_hashes` schema currently stores SHA-256 evidence with `status='ok'` for valid rows. That value is treated as the active stored-hash convention in this PR.
+
+## API And CLI
+
+- `POST /ingestion/hashes/persist`
+- `tools/persist_ingestion_hashes.py`
+
+Responses keep request provenance fields (`operation_id`, `requested_by`, `reason`, `source_type`, `source_reference`), report `dry_run` versus apply no-op versus committed writes, and include bounded sample rows plus timing/query diagnostics.
+
+If the exact-hash table is missing or incompatible, the request is blocked structurally and does not crash into an uncaught SQLite exception.
+
+## Smoke Testing
+
+Production smoke tests should remain dry-run only. A known existing scope such as `erome_new/black\\New black\\Drekacakez -` can be used to confirm the current hash gap without modifying production SQLite.

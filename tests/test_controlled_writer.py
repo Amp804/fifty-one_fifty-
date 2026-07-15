@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 from contextlib import closing
+import hashlib
 import shutil
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 
-from library_manager.db.controlled_writer import ControlledSQLiteWriter
+from library_manager.db.controlled_writer import ControlledExactHashWriter, ControlledSQLiteWriter
 
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "synthetic_library_fixture.sqlite"
@@ -21,6 +22,8 @@ class ControlledSQLiteWriterTests(unittest.TestCase):
         self.root.mkdir()
         self.db_path = self.repo_root / "fixture.sqlite"
         shutil.copy2(FIXTURE, self.db_path)
+        self._ensure_asset_hashes_table()
+        self._ensure_asset_hashes_table()
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -204,6 +207,241 @@ class ControlledSQLiteWriterTests(unittest.TestCase):
                     0,
                     1,
                 ),
+            )
+            conn.commit()
+
+    def _ensure_asset_hashes_table(self) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS asset_hashes (
+                    hash_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    file_id INTEGER NOT NULL,
+                    hash_algorithm TEXT NOT NULL,
+                    content_hash TEXT,
+                    size_bytes INTEGER,
+                    source_mtime_ns INTEGER,
+                    processed_at TEXT,
+                    status TEXT,
+                    error TEXT
+                )
+                """
+            )
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ux_asset_hashes_file_algorithm ON asset_hashes(file_id, hash_algorithm)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_asset_hashes_lookup ON asset_hashes(hash_algorithm, content_hash, status)"
+            )
+            conn.commit()
+
+    def _ensure_asset_hashes_table(self) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS asset_hashes (
+                    hash_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    file_id INTEGER NOT NULL,
+                    hash_algorithm TEXT NOT NULL,
+                    content_hash TEXT,
+                    size_bytes INTEGER,
+                    source_mtime_ns INTEGER,
+                    processed_at TEXT,
+                    status TEXT,
+                    error TEXT
+                )
+                """
+            )
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ux_asset_hashes_file_algorithm ON asset_hashes(file_id, hash_algorithm)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_asset_hashes_lookup ON asset_hashes(hash_algorithm, content_hash, status)"
+            )
+            conn.commit()
+
+
+class ControlledExactHashWriterTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo_root = Path(self.tmp.name)
+        self.root = self.repo_root / "writer_root"
+        self.batch_root = self.root / "batch"
+        self.batch_root.mkdir(parents=True)
+        self.db_path = self.repo_root / "fixture.sqlite"
+        shutil.copy2(FIXTURE, self.db_path)
+        self._ensure_asset_hashes_table()
+        self._ensure_asset_hashes_table()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_streaming_sha256_persistence_is_idempotent(self) -> None:
+        file_path = self.batch_root / "stream.jpg"
+        file_path.write_bytes(b"streaming-hash-bytes")
+        file_id = self._insert_registered_file(file_path, relative_path="batch\\stream.jpg")
+        content_hash = hashlib.sha256(file_path.read_bytes()).hexdigest()
+        writer = ControlledExactHashWriter(self.db_path)
+        row = self._hash_payload(file_id, file_path, content_hash, relative_path="batch\\stream.jpg")
+        first = writer.apply_sha256_hashes("writer_root", "batch", self.root.resolve(), [row])
+        second = writer.apply_sha256_hashes("writer_root", "batch", self.root.resolve(), [row])
+        self.assertEqual(first.inserted_count, 1)
+        self.assertEqual(first.already_present_count, 0)
+        self.assertEqual(second.inserted_count, 0)
+        self.assertEqual(second.already_present_count, 1)
+        self.assertEqual(self._hash_row_count(file_id), 1)
+        stored = self._hash_row(file_id)
+        self.assertEqual(stored["content_hash"], content_hash)
+
+    def test_conflicting_existing_hash_blocks_the_transaction(self) -> None:
+        file_path = self.batch_root / "conflict.jpg"
+        file_path.write_bytes(b"conflicting-hash-bytes")
+        file_id = self._insert_registered_file(file_path, relative_path="batch\\conflict.jpg")
+        content_hash = hashlib.sha256(file_path.read_bytes()).hexdigest()
+        self._insert_hash_row(file_id, "f" * 64, status="failed")
+        writer = ControlledExactHashWriter(self.db_path)
+        row = self._hash_payload(file_id, file_path, content_hash, relative_path="batch\\conflict.jpg")
+        result = writer.apply_sha256_hashes("writer_root", "batch", self.root.resolve(), [row])
+        self.assertEqual(result.conflict_count, 1)
+        self.assertEqual(result.inserted_count, 0)
+        self.assertEqual(self._hash_row_count(file_id), 1)
+
+    def _insert_registered_file(self, path: Path, *, relative_path: str) -> int:
+        stat = path.stat()
+        writer = ControlledSQLiteWriter(self.db_path)
+        result = writer.apply_new_files(
+            "writer_root",
+            [self._registration_row(path, relative_path=relative_path, size_bytes=stat.st_size, mtime_ns=stat.st_mtime_ns)],
+        )
+        return result.inserted_file_ids[0]
+
+    def _registration_row(self, path: Path, *, relative_path: str, size_bytes: int, mtime_ns: int) -> dict[str, object]:
+        return {
+            "path": str(path),
+            "root_name": "writer_root",
+            "role": "library",
+            "priority": 0,
+            "phase": "unknown",
+            "relative_path": relative_path,
+            "parent_folder": relative_path.rsplit("\\", 1)[0] if "\\" in relative_path else "writer_root",
+            "top_folder": "_root",
+            "filename": path.name,
+            "stem": path.stem,
+            "extension": path.suffix.lower(),
+            "size_bytes": size_bytes,
+            "mtime_ns": mtime_ns,
+            "width": None,
+            "height": None,
+            "image_pixels": None,
+            "ig_timestamp_ms": None,
+            "first_seen": "2026-07-13T00:00:00Z",
+            "last_seen": "2026-07-13T00:00:00Z",
+            "last_changed": "2026-07-13T00:00:00Z",
+            "missing": 0,
+            "needs_metadata": 1,
+            "needs_face_embedding": 0,
+            "needs_image_embedding": 0,
+            "needs_tag_normalization": 1,
+            "read_error": None,
+            "face_status": None,
+            "face_count": None,
+            "primary_face_score": None,
+            "primary_face_area_ratio": None,
+            "primary_face_center_score": None,
+            "extra_face_count": None,
+            "face_processed_at": None,
+        }
+
+    def _hash_payload(self, file_id: int, path: Path, content_hash: str, *, relative_path: str) -> dict[str, object]:
+        stat = path.stat()
+        return {
+            "file_id": file_id,
+            "root_name": "writer_root",
+            "relative_path": relative_path,
+            "path": str(path),
+            "filename": path.name,
+            "extension": path.suffix.lower(),
+            "size_bytes": stat.st_size,
+            "mtime_ns": stat.st_mtime_ns,
+            "hash_algorithm": "sha256",
+            "content_hash": content_hash,
+            "status": "ok",
+        }
+
+    def _insert_hash_row(self, file_id: int, content_hash: str, *, status: str) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                """
+                INSERT INTO asset_hashes (
+                    file_id, hash_algorithm, content_hash, size_bytes, source_mtime_ns, processed_at, status, error
+                ) VALUES (?, 'sha256', ?, NULL, NULL, '2026-07-13T00:00:00Z', ?, NULL)
+                """,
+                (file_id, content_hash, status),
+            )
+            conn.commit()
+
+    def _hash_row_count(self, file_id: int) -> int:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            return int(
+                conn.execute("SELECT COUNT(*) FROM asset_hashes WHERE file_id = ? AND hash_algorithm = 'sha256'", (file_id,)).fetchone()[0]
+            )
+
+    def _hash_row(self, file_id: int) -> dict[str, object]:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT file_id, hash_algorithm, content_hash, status, size_bytes, source_mtime_ns FROM asset_hashes WHERE file_id = ?",
+                (file_id,),
+            ).fetchone()
+            return dict(row)
+
+    def _ensure_asset_hashes_table(self) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS asset_hashes (
+                    hash_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    file_id INTEGER NOT NULL,
+                    hash_algorithm TEXT NOT NULL,
+                    content_hash TEXT,
+                    size_bytes INTEGER,
+                    source_mtime_ns INTEGER,
+                    processed_at TEXT,
+                    status TEXT,
+                    error TEXT
+                )
+                """
+            )
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ux_asset_hashes_file_algorithm ON asset_hashes(file_id, hash_algorithm)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_asset_hashes_lookup ON asset_hashes(hash_algorithm, content_hash, status)"
+            )
+            conn.commit()
+
+    def _ensure_asset_hashes_table(self) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS asset_hashes (
+                    hash_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    file_id INTEGER NOT NULL,
+                    hash_algorithm TEXT NOT NULL,
+                    content_hash TEXT,
+                    size_bytes INTEGER,
+                    source_mtime_ns INTEGER,
+                    processed_at TEXT,
+                    status TEXT,
+                    error TEXT
+                )
+                """
+            )
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ux_asset_hashes_file_algorithm ON asset_hashes(file_id, hash_algorithm)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_asset_hashes_lookup ON asset_hashes(hash_algorithm, content_hash, status)"
             )
             conn.commit()
 

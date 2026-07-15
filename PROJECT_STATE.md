@@ -22,6 +22,7 @@ Implemented:
 - batched read-only ingestion preflight lookups with separate filesystem, path, filename/size, hash, and missing-file phase timings plus query counters;
 - batched ingestion preflight path and filename/size lookups now use root-scoped `IN` queries per chunk instead of per-row joins;
 - controlled file-registration previews and apply transactions for approved roots, with dry-run default behavior and explicit confirmation gating before any production SQLite writes;
+- controlled exact SHA-256 persistence for already-registered files, with dry-run-first scope checks, idempotent inserts, and no source-file modifications;
 - deterministic exact-cosine face search over existing Buffalo-L embeddings;
 - read-only compatible-face search using configurable exact-cosine similarity bands;
 - batched exact face-search filter evidence retrieval without per-candidate duplicate-family lookups;
@@ -73,7 +74,7 @@ $env:PYTHONPATH = "G:\Programs\library_manager\src"
 python -m unittest discover -s tests
 ```
 
-Latest local result: 186 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-14 model pipeline inventory correction pass. Small read-only production preflights succeeded against `ig/120901_` and `ig/1jaelaa`, the revised lookup queries report actual query-log deltas, and the read-only model pipeline inventory smoke succeeded against the production database and local script/model roots with pose classified as historical/quarantined rather than an active workflow stage.
+Latest local result: 200 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-15 controlled exact SHA-256 persistence pass. The read-only controlled hash-persistence smoke succeeded against `erome_new/black\\New black\\Drekacakez -`, the production `asset_hashes` rows remained unchanged during dry-run validation, and the read-only model pipeline inventory smoke still classifies pose as historical/quarantined rather than an active workflow stage.
 
 ## Local Service
 
