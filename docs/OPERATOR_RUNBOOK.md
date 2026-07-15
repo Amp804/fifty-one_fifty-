@@ -1,0 +1,392 @@
+# Library Manager Operator Runbook
+
+This runbook contains the currently supported operator workflows for the local image library. It is intended for the owner and for future agents that need to reconstruct the exact safe command sequence without relying on chat history.
+
+The repository and live SQLite schema are the sources of truth. Before using a write command, verify the current branch, current documentation, configured roots, live database path, and dry-run output.
+
+## Safety boundary
+
+- SQLite is authoritative.
+- The API and normal search paths are read-only unless a specifically documented controlled writer is invoked.
+- Never edit production SQLite with an ad hoc SQL client.
+- Never move, rename, delete, or rewrite source images through these commands.
+- Always use the most specific configured logical root.
+- Preflight and dry-run results must be reviewed before any apply command.
+- Stop the local API before a controlled CLI write so no other request can race the operation.
+- Back up SQLite before a controlled production write.
+- Do not guess file IDs, root IDs, relative paths, counts, or confirmation values.
+- Generated reports belong under the ignored `reports/` tree.
+- New registrations do not automatically have embeddings, scores, normalized tags, EXIF extraction, or identity assignments.
+- Pose output is historical/quarantined and is not an active processing requirement.
+
+## Future-agent startup
+
+Future agents should begin by reading, in order:
+
+1. `AGENTS.md`
+2. `PROJECT_STATE.md`
+3. `docs/CONTEXT_INDEX.md`
+4. `docs/OPERATOR_RUNBOOK.md`
+5. the task-specific implementation document
+
+They must also inspect `git status`, recent `git log`, the current tool implementation, and the live database/schema before proposing a write.
+
+## Current workstation values
+
+These are operational values for the current workstation. They are not permanent asset identity and must be rechecked after any drive or environment change.
+
+```powershell
+$repo = "G:\Programs\library_manager"
+$python = "G:\Programs\stable-diffusion-webui-forge\venv\Scripts\python.exe"
+$database = "G:\Programs\scripts\library_index\library_index.sqlite"
+$env:PYTHONPATH = "$repo\src"
+```
+
+Current configured roots:
+
+| root ID | purpose | current physical path |
+| --- | --- | --- |
+| `working_sets` | broad working-set root | `G:\photo_data\working_sets` |
+| `ig` | Instagram identity registry | `G:\photo_data\working_sets\ig` |
+| `decided_good` | decided good images | `G:\photo_data\working_sets\new_set\decided\good` |
+| `decided_people` | decided people images | `G:\photo_data\working_sets\new_set\decided\people` |
+| `erome2` | sorted EroMe stage | `G:\photo_data\working_sets\new_set\2 erome 2` |
+| `erome_new` | incoming EroMe stage | `G:\photo_data\working_sets\new_set\1 erome new` |
+
+Use the most specific root. For example, use `erome_new` for a folder beneath Erome New instead of registering it under `working_sets`.
+
+## Update the local repository
+
+```powershell
+cd G:\Programs\library_manager
+git switch main
+git pull --ff-only origin main
+git log -1 --oneline
+git status
+```
+
+The unrelated local `docs/future.txt` may appear as untracked. Leave it untouched unless it is deliberately handled in a separate task.
+
+## Start and inspect the local API
+
+Run the server in one PowerShell window:
+
+```powershell
+cd G:\Programs\library_manager
+$env:PYTHONPATH = "G:\Programs\library_manager\src"
+G:\Programs\stable-diffusion-webui-forge\venv\Scripts\python.exe -m library_manager.api.app
+```
+
+Use a second PowerShell window for requests:
+
+```powershell
+Invoke-RestMethod "http://127.0.0.1:8000/health"
+Start-Process "http://127.0.0.1:8000/docs"
+Invoke-RestMethod "http://127.0.0.1:8000/roots"
+```
+
+`GET /` and `/favicon.ico` currently return 404. That is expected. Stop the server with `Ctrl+C` before running a controlled write through a CLI tool.
+
+## Search now
+
+Search uses only evidence already present in SQLite. New files can participate in path/root metadata operations after registration, but embedding-dependent searches require the relevant embeddings to exist.
+
+Run an estimate before a filtered search:
+
+```powershell
+cd G:\Programs\library_manager
+$env:PYTHONPATH = "G:\Programs\library_manager\src"
+$python = "G:\Programs\stable-diffusion-webui-forge\venv\Scripts\python.exe"
+
+& $python tools\run_search_capability.py `
+  body_crop_candidate_search `
+  --profile production `
+  --root-id ig `
+  --path-filter "120901_" `
+  --estimate-only `
+  --limit 10 `
+  --summary
+```
+
+If the estimate is acceptable, create a local HTML review report:
+
+```powershell
+& $python tools\run_search_capability.py `
+  body_crop_candidate_search `
+  --profile production `
+  --root-id ig `
+  --path-filter "120901_" `
+  --limit 10 `
+  --distinct-files `
+  --output reports\search\ig_120901_body_crops.html `
+  --output-format html `
+  --include-thumbnails `
+  --include-review-controls `
+  --open-report `
+  --summary
+```
+
+If a filtered candidate pool exceeds the threshold, narrow the root/path/folder criteria. Use `--allow-large-search` only after reviewing the estimate. Tag filters only work where tags have already been indexed; they do not extract or invent tags.
+
+API search example:
+
+```powershell
+Invoke-RestMethod `
+  -Method Get `
+  -Uri "http://127.0.0.1:8000/search/execute/body_crop_candidate_search?profile=production&root_id=ig&path_filter=120901_&estimate_only=true&limit=10"
+```
+
+## Add new images
+
+The supported sequence is:
+
+1. Copy new files into an existing configured root.
+2. Run read-only ingestion preflight.
+3. Review the report.
+4. Run controlled registration dry-run.
+5. Back up SQLite.
+6. Run controlled registration apply only when the dry run is clean.
+7. Rerun the dry run to prove idempotency.
+8. Persist exact SHA-256 evidence for the newly assigned file IDs.
+9. Plan embeddings, scores, EXIF, and metadata later from actual processing gaps.
+
+Do not move, replace, or delete already-registered files yet. The complete lifecycle and relocation reconciliation writers are not implemented.
+
+### Read-only ingestion preflight
+
+Set the batch values explicitly:
+
+```powershell
+$rootId = "erome_new"
+$relativePath = "black\New black\Example folder"
+$sourceType = "erome"
+$reportName = "example_folder"
+```
+
+Run the cheap preflight first:
+
+```powershell
+& $python tools\preflight_ingestion.py `
+  --profile production `
+  --root-id $rootId `
+  --relative-path $relativePath `
+  --source-type $sourceType `
+  --output "reports\ingestion\${reportName}_preflight.md" `
+  --output-format md `
+  --summary
+```
+
+For a small reviewed batch, exact duplicate evidence may be checked with bounded hashing:
+
+```powershell
+& $python tools\preflight_ingestion.py `
+  --profile production `
+  --root-id $rootId `
+  --relative-path $relativePath `
+  --source-type $sourceType `
+  --compute-hashes `
+  --output "reports\ingestion\${reportName}_hash_preflight.md" `
+  --output-format md `
+  --summary
+```
+
+Do not continue if the result is blocked, capped, incomplete, missing files unexpectedly, unreadable, conflicting, or different from the intended scope.
+
+### Registration dry run
+
+```powershell
+$operationId = "register_${reportName}_$(Get-Date -Format yyyyMMdd_HHmmss)"
+
+& $python tools\register_ingestion.py `
+  --profile production `
+  --root-id $rootId `
+  --relative-path $relativePath `
+  --source-type $sourceType `
+  --compute-hashes `
+  --operation-id $operationId `
+  --requested-by "local_owner" `
+  --reason "Register reviewed incoming image batch" `
+  --output "reports\registration\${reportName}_registration_dry_run.md" `
+  --output-format md `
+  --summary
+```
+
+The expected dry-run safety fields are `dry_run=true`, `database_written=false`, a complete discovery, no conflicts, and the intended `proposed_insert_count`.
+
+### Consistent SQLite backup
+
+Stop the API first. Then create a consistent SQLite backup using SQLite's backup API:
+
+```powershell
+$backupDirectory = "G:\Programs\scripts\library_index\backups"
+$timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
+New-Item -ItemType Directory -Force -Path $backupDirectory | Out-Null
+$backup = Join-Path $backupDirectory "library_index_before_${operationId}_${timestamp}.sqlite"
+
+& $python -c `
+  'import sqlite3,sys; from pathlib import Path; src=sqlite3.connect(Path(sys.argv[1]).resolve().as_uri()+"?mode=ro",uri=True); dst=sqlite3.connect(sys.argv[2]); src.backup(dst); dst.close(); src.close()' `
+  $database $backup
+
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path $backup)) {
+    throw "SQLite backup failed. Do not apply registration."
+}
+
+Write-Host "Backup created: $backup"
+```
+
+### Registration apply
+
+Only run this after checking the dry-run report and backup:
+
+```powershell
+& $python tools\register_ingestion.py `
+  --profile production `
+  --root-id $rootId `
+  --relative-path $relativePath `
+  --source-type $sourceType `
+  --compute-hashes `
+  --operation-id $operationId `
+  --requested-by "local_owner" `
+  --reason "Register reviewed incoming image batch" `
+  --apply `
+  --confirmation-token "REGISTER_NEW_OK" `
+  --output "reports\registration\${reportName}_registration_apply.json" `
+  --output-format json `
+  --summary
+```
+
+The apply must report no conflicts and an `inserted_count` equal to the reviewed proposal. Rerun the registration dry run afterward; it should propose zero new inserts.
+
+The JSON apply report is retained because it can provide exact inserted file IDs for the next controlled operation. Markdown remains preferred for human review. For batches larger than the response sample limit, split the intake into smaller root-relative scopes or retrieve the complete exact ID set through a reviewed database query. Never infer IDs from a range unless the database result proves the range.
+
+## Persist exact SHA-256 evidence
+
+Hash persistence applies only to files already registered in SQLite. Apply requires an approved root, nonempty root-relative scope, explicit file IDs, operation ID, apply flag, and exact confirmation value.
+
+### Hash dry run
+
+```powershell
+$fileIds = "715250,715251,715252,715253,715254,715255,715256,715257,715258,715259"
+$hashOperationId = "hash_${reportName}_$(Get-Date -Format yyyyMMdd_HHmmss)"
+
+& $python tools\persist_ingestion_hashes.py `
+  --profile production `
+  --root-id $rootId `
+  --relative-path $relativePath `
+  --file-ids $fileIds `
+  --operation-id $hashOperationId `
+  --requested-by "local_owner" `
+  --reason "Persist reviewed exact hashes" `
+  --output "reports\hash_persistence\${reportName}_hash_dry_run.md" `
+  --output-format md `
+  --summary
+```
+
+Before apply, require:
+
+- every requested ID is eligible or already has the same valid hash;
+- no missing, unreadable, unstable, unsupported, or out-of-scope files;
+- no conflicting existing hash rows;
+- `database_written=false` during dry run.
+
+### Hash apply
+
+```powershell
+& $python tools\persist_ingestion_hashes.py `
+  --profile production `
+  --root-id $rootId `
+  --relative-path $relativePath `
+  --file-ids $fileIds `
+  --operation-id $hashOperationId `
+  --requested-by "local_owner" `
+  --reason "Persist reviewed exact hashes" `
+  --apply `
+  --confirmation-token "PERSIST_EXACT_HASHES_OK" `
+  --output "reports\hash_persistence\${reportName}_hash_apply.md" `
+  --output-format md `
+  --summary
+```
+
+Rerun the hash dry run. A completed batch should report zero proposed inserts, all requested hashes already present, no conflicts, and `database_written=false`.
+
+## Known Drekacakez batch
+
+As last verified before PR #20 was merged:
+
+- root ID: `erome_new`
+- relative path: `black\New black\Drekacakez -`
+- registered file IDs: `715250` through `715259`
+- registered files: 10
+- persisted SHA-256 rows for these IDs: 0
+- dry-run conflicts: 0
+
+This is historical operator evidence, not a substitute for a fresh dry run. Before apply, verify that the live state is still ten candidates, ten matching requested IDs, ten proposed inserts or ten already-present rows, and zero conflicts.
+
+```powershell
+cd G:\Programs\library_manager
+$env:PYTHONPATH = "G:\Programs\library_manager\src"
+$python = "G:\Programs\stable-diffusion-webui-forge\venv\Scripts\python.exe"
+$rootId = "erome_new"
+$relativePath = "black\New black\Drekacakez -"
+$fileIds = "715250,715251,715252,715253,715254,715255,715256,715257,715258,715259"
+$hashOperationId = "hash_drekacakez_$(Get-Date -Format yyyyMMdd_HHmmss)"
+
+& $python tools\persist_ingestion_hashes.py `
+  --profile production `
+  --root-id $rootId `
+  --relative-path $relativePath `
+  --file-ids $fileIds `
+  --operation-id $hashOperationId `
+  --output reports\hash_persistence\drekacakez_hash_dry_run.md `
+  --output-format md `
+  --summary
+```
+
+Do not paste the apply flag onto this command automatically. Review the new Markdown report, stop the API, create a fresh SQLite backup, and then use the documented hash-apply command.
+
+## What registration does not do
+
+Registration and exact hashing do not provide:
+
+- face embeddings;
+- body/image embeddings;
+- SigLIP or DINO evidence;
+- blur, quality, aesthetic, or NSFW scores;
+- EXIF extraction;
+- normalized folder manifests or inherited tags;
+- identity or style assignment;
+- lifecycle events for replaced/deleted source files;
+- relocation reconciliation.
+
+Those stages must be planned from actual missing artifact evidence. Do not mark every model as pending blindly, and do not schedule pose processing from the legacy `missing_pose_summary` label.
+
+## Drive relocation warning
+
+Do not move the registered image library merely by changing drive letters or editing absolute paths. The intended sequence is:
+
+1. fill critical exact-hash gaps;
+2. create a relocation preflight and proposed root mapping;
+3. copy rather than delete/move;
+4. verify counts, relative paths, sizes, and hashes;
+5. pause registration during final synchronization;
+6. update machine-local root configuration;
+7. run a reviewed transactional path reconciliation that preserves file IDs;
+8. retain the original copy until all smoke checks pass.
+
+## Stop and request review when
+
+Stop without applying if any of these occur:
+
+- the scope is broader than intended;
+- the root cannot be resolved;
+- discovery is capped or incomplete;
+- counts differ from the reviewed dry run;
+- any file is missing, unreadable, unstable, or outside scope;
+- a hash or path conflict appears;
+- the schema guard is incompatible;
+- the backup fails;
+- the API or another writer is still active;
+- an apply reports a rollback or partial state that was not expected;
+- physical library locations have changed.
+
+When reporting a problem, include the command, branch/SHA, report path, status, counts, blocked reasons, query/timing summary, and confirmation that no source files were modified.
