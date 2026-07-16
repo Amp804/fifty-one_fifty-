@@ -23,6 +23,7 @@ Then choose only task-specific documents from this index.
 - `docs/PHASE_2_IMPLEMENTATION_REPORT.md`: most recent implementation summary, validation, benchmark and safety results.
 - `docs/PROVIDER_ARCHITECTURE.md`: provider-neutral local/cloud model adapter rules.
 - `docs/RELOCATION_ARCHITECTURE.md`: relocation-safe contracts and fixture behavior.
+- `docs/RELOCATION_PREFLIGHT.md`: read-only relocation inventory, proposed destination mapping, and destination validation commands.
 - `docs/FIFTYONE_PHASE_2.md`: read-only FiftyOne plugin scaffold status.
 - `docs/BUILD_AND_DISTRIBUTION.md`: GitHub Actions CI, portable Windows artifact, and packaging safety.
 - `docs/ROOT_CONFIGURATION.md`: external local config and stable logical root operations.

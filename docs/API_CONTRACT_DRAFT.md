@@ -167,6 +167,14 @@ The registration response also preserves request provenance fields (`operation_i
 
 Relocation endpoints are read/proposal-only in Phase 2. They regenerate absolute paths from a proposed root path and existing relative paths, but do not apply relocation, update production rows, copy files, move files, or create rollback state.
 
+`GET /roots/{root_id}/relocation-readiness` inventories the selected logical root, reports overlap relationships, and summarizes hash and source evidence needed for relocation planning. The inventory distinguishes complete counts from sampled lower bounds so source checks, collision risks, and destination checks cannot be mistaken for full-library truths when a scope is only partially inspected.
+
+`POST /roots/{root_id}/relocation/preview` accepts a proposed destination mapping and returns proposed paths, collision risks, and bounded source samples. Exact destination-path collisions and Windows case-only collisions are reported separately. Plan-only inventory does not require the destination to exist.
+
+`POST /roots/{root_id}/relocation/validate-destination` validates an already-copied destination path without writing. Full verification is gated by an explicit threshold and confirmation flag; sampled validation is reported as incomplete rather than complete. This validation contract is single-root only in PR #22 so the copied destination can be mapped back to one logical root without silently appending multiple roots into one target tree.
+
+`verify_all_hashes` is only valid when `verify_hashes=true`. Requests that ask for full hash validation without enabling hash comparison are rejected as blocked before destination validation work begins.
+
 ### People, Duplicates, And Datasets
 
 - `GET /people`

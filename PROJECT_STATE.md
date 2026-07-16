@@ -23,6 +23,7 @@ Implemented:
 - batched ingestion preflight path and filename/size lookups now use root-scoped `IN` queries per chunk instead of per-row joins;
 - controlled file-registration previews and apply transactions for approved roots, with dry-run default behavior and explicit confirmation gating before any production SQLite writes;
 - controlled exact SHA-256 persistence for already-registered files, with dry-run-first scope checks, idempotent inserts, and no source-file modifications;
+- read-only relocation preflight inventory and destination validation for logical roots, proposed mappings, overlap/collision analysis, and bounded source/destination samples, with explicit complete-versus-sampled reporting and separate exact-path versus Windows case-only collisions;
 - deterministic exact-cosine face search over existing Buffalo-L embeddings;
 - read-only compatible-face search using configurable exact-cosine similarity bands;
 - batched exact face-search filter evidence retrieval without per-candidate duplicate-family lookups;
@@ -54,6 +55,7 @@ Not implemented:
 
 - Folder/global identity annotation belongs on a future folder/feed/identity page rather than normal search result reports. Any browser-side folder/global tags, aliases, NSFW flags, and notes must remain proposals until a reviewed importer and approved write contract exist.
 - Search criteria preflight should grow into a clearer estimate-and-confirm workflow for large searches. The user wants existing metadata/path/tag/root criteria such as `nsfw`, `asian`, `full-body`, root/folder, and exclude-tags filters to narrow candidate pools before expensive scans, with a preflight estimate mode that reports candidate count before the scan runs. Large candidate sets should require explicit confirmation such as `--allow-large-search` or a narrower query. Race/ethnicity filters must use existing user-provided metadata, tags, path, and folder data only, not pixel-based inference.
+- Saved scan profiles, saved search presets, and downloadable-app first-run settings remain deferred. They should stay machine-local, configurable, and separate from production metadata so future UI work can remember root/scope choices without hard-coded paths.
 - Controlled file registration is read/write only for the approved registration operation. It should remain explicit, transactional, idempotent, and auditable, and it must not expand into embeddings, scores, tag extraction, EXIF extraction, or other model work in the same request.
 - Metadata / lifecycle schema work should stay read-only until the current inventory is used to settle the draft folder-manifest and table/view contract. The existing production evidence for tags, aliases, roots, relocation, and lifecycle is incomplete, so new write paths should not be designed against assumptions.
 
@@ -74,7 +76,7 @@ $env:PYTHONPATH = "G:\Programs\library_manager\src"
 python -m unittest discover -s tests
 ```
 
-Latest local result: 205 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-15 controlled exact SHA-256 persistence correction pass. The read-only controlled hash-persistence smoke succeeded against `erome_new/black\\New black\\Drekacakez -`, the production `asset_hashes` rows remained unchanged during dry-run validation, and the read-only model pipeline inventory smoke still classifies pose as historical/quarantined rather than an active workflow stage. After PR #20 merged, the owner ran the gated production apply for registered file IDs `715250` through `715259`: 10 SHA-256 rows were inserted with zero conflicts, the final idempotency check passed, and exact-hash coverage reached 715,259 of 715,259 registered files. The local apply report is `reports\\hash_persistence\\drekacakez_20260715_220711_apply.md`.
+Latest local result: 224 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-16 relocation-preflight and controlled exact-hash persistence follow-up passes. The read-only controlled hash-persistence smoke succeeded against `erome_new/black\\New black\\Drekacakez -`, the production `asset_hashes` rows remained unchanged during dry-run validation, the read-only model pipeline inventory smoke still classifies pose as historical/quarantined rather than an active workflow stage, and the new relocation preflight smoke completed read-only against `decided_people` with an ignored Markdown report under `reports\\relocation\\decided_people_plan.md`. After PR #20 merged, the owner ran the gated production apply for registered file IDs `715250` through `715259`: 10 SHA-256 rows were inserted with zero conflicts, the final idempotency check passed, and exact-hash coverage reached 715,259 of 715,259 registered files. The local apply report is `reports\\hash_persistence\\drekacakez_20260715_220711_apply.md`.
 
 ## Local Service
 
