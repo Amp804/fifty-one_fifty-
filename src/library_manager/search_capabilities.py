@@ -11,6 +11,50 @@ STATUS_AVAILABLE = "available"
 STATUS_PARTIAL = "partially_available"
 STATUS_BLOCKED = "blocked"
 
+COMMON_SEARCH_CRITERIA = (
+    "root_id",
+    "root_ids",
+    "path_filter",
+    "folder_filter",
+    "include_tags",
+    "include_all_tags",
+    "include_any_tags",
+    "exclude_tags",
+    "estimate_only",
+    "large_search_threshold",
+    "allow_large_search",
+)
+
+SEARCH_HARD_CAPS = {
+    "limit": 100,
+    "candidate_limit": 10_000,
+    "large_search_threshold_default": 50_000,
+}
+
+EXECUTABLE_SEARCH_IDS = frozenset(
+    {
+        "global_image_similarity_search",
+        "outfit_similarity_search",
+        "setting_similarity_search",
+        "pose_similarity_search",
+        "body_framing_search",
+        "person_bbox_search",
+        "full_body_candidate_search",
+        "body_crop_candidate_search",
+        "watermark_filter",
+        "label_propagation_queue",
+    }
+)
+
+SIMILARITY_SEARCH_IDS = frozenset(
+    {
+        "global_image_similarity_search",
+        "outfit_similarity_search",
+        "setting_similarity_search",
+        "pose_similarity_search",
+    }
+)
+
 
 @dataclass(frozen=True)
 class ObjectRequirement:
@@ -72,6 +116,7 @@ def search_capability_registry(db: ReadOnlySQLite) -> dict[str, Any]:
     return {
         "db_path": inventory.db_path,
         "query_only": inventory.query_only,
+        "request_contract": search_request_contract(),
         "schema": schema_snapshot(inventory),
         "summary": {
             "capability_count": len(capabilities),
@@ -179,6 +224,7 @@ def evaluate_capability(spec: CapabilitySpec, inventory: SchemaInventory) -> dic
         "safety_notes": list(spec.safety_notes),
         "example_api_usage": spec.example_api_usage,
         "example_query": spec.example_query,
+        "request_contract": capability_request_contract(spec),
         "recommended_next_data_run": spec.recommended_next_data_run if missing_requirements or status == STATUS_PARTIAL else None,
     }
 
@@ -206,6 +252,106 @@ def referenced_objects() -> set[str]:
             names.update(req.name for req in group)
         names.update(req.name for req in spec.optional_fields)
     return names
+
+
+SIMILARITY_REQUEST_OPTIONS = (
+    "anchor_file_id",
+    "anchor_path",
+    "candidate_limit",
+    "min_similarity",
+    "max_similarity",
+    "diversify_by_folder",
+    "diversify_by_person",
+    "unassigned_only",
+    "require_file_exists",
+    "include_missing_files",
+)
+
+BODY_REGION_REQUEST_OPTIONS = (
+    "region_type",
+    "region_types",
+    "exclude_truncated",
+    "usable_for_embedding_only",
+    "min_crop_width",
+    "min_crop_height",
+    "distinct_files",
+    "diversify_by_folder",
+    "diversify_by_person",
+)
+
+QUALITY_REQUEST_OPTIONS = (
+    "min_score",
+    "max_score",
+)
+
+LABEL_QUEUE_REQUEST_OPTIONS = (
+    "seed_tag",
+    "candidate_limit",
+    "min_similarity",
+    "diversify_by_folder",
+    "diversify_by_person",
+    "unassigned_only",
+)
+
+COMMON_FILTER_REQUEST_OPTIONS = (
+    "root_id",
+    "root_ids",
+    "path_filter",
+    "folder_filter",
+    "include_tags",
+    "include_all_tags",
+    "include_any_tags",
+    "exclude_tags",
+    "estimate_only",
+    "large_search_threshold",
+    "allow_large_search",
+)
+
+MODE_REQUEST_OPTIONS: dict[str, tuple[str, ...]] = {
+    "global_image_similarity_search": SIMILARITY_REQUEST_OPTIONS,
+    "outfit_similarity_search": SIMILARITY_REQUEST_OPTIONS,
+    "setting_similarity_search": SIMILARITY_REQUEST_OPTIONS,
+    "pose_similarity_search": SIMILARITY_REQUEST_OPTIONS,
+    "body_framing_search": QUALITY_REQUEST_OPTIONS,
+    "person_bbox_search": (),
+    "full_body_candidate_search": QUALITY_REQUEST_OPTIONS,
+    "body_crop_candidate_search": BODY_REGION_REQUEST_OPTIONS,
+    "watermark_filter": QUALITY_REQUEST_OPTIONS,
+    "label_propagation_queue": LABEL_QUEUE_REQUEST_OPTIONS,
+}
+
+
+def search_request_contract() -> dict[str, Any]:
+    return {
+        "common_criteria": list(COMMON_FILTER_REQUEST_OPTIONS),
+        "hard_caps": dict(SEARCH_HARD_CAPS),
+        "large_search_preflight": {
+            "estimate_only_supported": True,
+            "effective_default_large_search_threshold": SEARCH_HARD_CAPS["large_search_threshold_default"],
+            "allow_large_search_is_explicit": True,
+            "candidate_limit_is_separate": True,
+        },
+        "read_only": True,
+        "database_written": False,
+        "criteria_notes": [
+            "Race, ethnicity, age, identity, NSFW, watermark, and style filters are metadata/path/tag/model-evidence only; no pixel inference is performed here.",
+        ],
+    }
+
+
+def capability_request_contract(spec: CapabilitySpec) -> dict[str, Any]:
+    mode_options = tuple(dict.fromkeys((*COMMON_FILTER_REQUEST_OPTIONS, *MODE_REQUEST_OPTIONS.get(spec.id, ()))))
+    return {
+        "supported_criteria": list(COMMON_FILTER_REQUEST_OPTIONS),
+        "mode_specific_options": list(MODE_REQUEST_OPTIONS.get(spec.id, ())),
+        "request_options": list(mode_options),
+        "required_anchor_inputs": ["anchor_file_id", "anchor_path"] if spec.id in SIMILARITY_SEARCH_IDS else [],
+        "can_estimate_without_scoring": spec.id in EXECUTABLE_SEARCH_IDS,
+        "supports_large_search_preflight": spec.id in EXECUTABLE_SEARCH_IDS,
+        "requires_candidate_limit": spec.id in SIMILARITY_SEARCH_IDS or spec.id == "label_propagation_queue",
+        "hard_caps": dict(SEARCH_HARD_CAPS),
+        "read_only": True,
+    }
 
 
 def _evaluate_requirements(

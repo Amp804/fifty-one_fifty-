@@ -9,11 +9,16 @@ This layer does not generate embeddings, scores, labels, captions, crops, sideca
 ## API
 
 ```text
+GET /search/capabilities
+GET /search/capabilities/{search_id}
 GET /search/execute/{search_id}
+POST /search/execute
 GET /search/review/{search_id}.html
 ```
 
-Both endpoints use the standard API envelope except the `.html` endpoint, which returns a metadata-only review table. The HTML review output shows paths, IDs, scores, thresholds, and reasons. It does not serve, copy, move, delete, rewrite, or modify source images.
+`GET /search/capabilities` returns a deterministic capability registry with common request criteria, mode-specific request options, hard caps, and read-only safety notes. `GET /search/execute/{search_id}` and `POST /search/execute` use the same search executor and the same normalization rules. The POST body accepts `search_id` or `search_mode`, `profile`, root/path/folder/tag criteria, anchor inputs, limits, and the existing Track A mode options.
+
+Both execution endpoints use the standard API envelope except the `.html` endpoint, which returns a metadata-only review table. The HTML review output shows paths, IDs, scores, thresholds, and reasons. It does not serve, copy, move, delete, rewrite, or modify source images.
 
 `GET /search/execute/{search_id}?export_manifest=true` returns the same read-only search data as an exportable JSON manifest payload inside the API envelope. The API does not write report files server-side.
 
@@ -124,6 +129,38 @@ allow_large_search
 ```
 
 These filters narrow candidate pools using existing metadata, root, folder, path, and tag evidence only. They do not run FTS, ANN/cache, or pixel-based race/ethnicity inference, and they do not write labels or other database truth. `estimate_only` returns candidate-count sizing data before expensive scans. Preflight protection is engaged when root, path, folder, or tag criteria are supplied, when `estimate_only` is set, or when `large_search_threshold` is explicitly supplied; the effective default threshold remains 50000, but legacy searches with no new criteria and no explicit threshold continue to run without threshold gating. If the post-filter candidate count exceeds the active threshold, the CLI/API blocks the run unless `allow_large_search` is explicitly set. `candidate_limit` remains a separate hard cap for expensive scans and may still truncate scanning after filtering.
+
+PowerShell API workflow:
+
+```powershell
+Invoke-RestMethod "http://127.0.0.1:8000/health"
+Invoke-RestMethod "http://127.0.0.1:8000/search/capabilities?profile=fixture"
+
+Invoke-RestMethod `
+  -Method Post `
+  -Uri "http://127.0.0.1:8000/search/execute" `
+  -ContentType "application/json" `
+  -Body (@{
+    profile = "fixture"
+    search_mode = "body_crop_candidate_search"
+    root_ids = @("ig")
+    estimate_only = $true
+    limit = 10
+  } | ConvertTo-Json -Depth 6)
+
+Invoke-RestMethod `
+  -Method Post `
+  -Uri "http://127.0.0.1:8000/search/execute" `
+  -ContentType "application/json" `
+  -Body (@{
+    profile = "fixture"
+    search_mode = "body_crop_candidate_search"
+    root_ids = @("ig")
+    limit = 5
+  } | ConvertTo-Json -Depth 6)
+```
+
+Write an HTML report only when explicitly requested with `tools\run_search_capability.py --output ... --output-format html`.
 
 ## Implemented Modes
 

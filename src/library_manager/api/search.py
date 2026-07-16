@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+from dataclasses import asdict
+from typing import Any
+
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, Field
 
 from library_manager.search_export import build_search_manifest, search_result_to_html
 from library_manager.search_execution import SearchExecutionOptions, execute_search
@@ -12,6 +16,92 @@ from .envelope import envelope
 
 
 router = APIRouter(prefix="/search", tags=["search"])
+
+
+class SearchExecuteBody(BaseModel):
+    search_id: str | None = None
+    search_mode: str | None = None
+    profile: str = Field(default="production", pattern="^(production|fixture)$")
+    anchor_file_id: int | None = None
+    anchor_path: str | None = None
+    root_id: str | None = None
+    root_ids: list[str] = Field(default_factory=list)
+    path_filter: str | None = None
+    folder_filter: str | None = None
+    include_tags: list[str] = Field(default_factory=list)
+    include_all_tags: list[str] = Field(default_factory=list)
+    include_any_tags: list[str] = Field(default_factory=list)
+    exclude_tags: list[str] = Field(default_factory=list)
+    limit: int = Field(default=25, ge=1, le=100)
+    offset: int = Field(default=0, ge=0)
+    candidate_limit: int | None = Field(default=None, ge=1, le=10_000)
+    min_similarity: float | None = Field(default=None, ge=-1.0, le=1.0)
+    max_similarity: float | None = Field(default=None, ge=-1.0, le=1.0)
+    min_score: float | None = None
+    max_score: float | None = None
+    require_file_exists: bool = False
+    include_missing_files: bool = False
+    diversify_by_folder: bool = False
+    diversify_by_person: bool = False
+    unassigned_only: bool = False
+    seed_tag: str | None = None
+    distinct_files: bool = False
+    region_type: str | None = None
+    region_types: list[str] = Field(default_factory=list)
+    exclude_truncated: bool = False
+    usable_for_embedding_only: bool = False
+    min_crop_width: int | None = Field(default=None, ge=0)
+    min_crop_height: int | None = Field(default=None, ge=0)
+    estimate_only: bool = False
+    large_search_threshold: int | None = Field(default=None, ge=0)
+    allow_large_search: bool = False
+    export_manifest: bool = False
+
+    def resolved_search_id(self) -> str:
+        search_id = (self.search_id or self.search_mode or "").strip()
+        if self.search_id and self.search_mode and self.search_id != self.search_mode:
+            raise ValueError("search_id and search_mode must match when both are supplied")
+        if not search_id:
+            raise ValueError("search_id or search_mode is required")
+        return search_id
+
+    def to_options(self) -> SearchExecutionOptions:
+        return _options(
+            search_id=self.resolved_search_id(),
+            anchor_file_id=self.anchor_file_id,
+            anchor_path=self.anchor_path,
+            root_id=self.root_id,
+            root_ids=self.root_ids,
+            path_filter=self.path_filter,
+            folder_filter=self.folder_filter,
+            include_tags=self.include_tags,
+            include_all_tags=self.include_all_tags,
+            include_any_tags=self.include_any_tags,
+            exclude_tags=self.exclude_tags,
+            limit=self.limit,
+            offset=self.offset,
+            candidate_limit=self.candidate_limit,
+            min_similarity=self.min_similarity,
+            max_similarity=self.max_similarity,
+            min_score=self.min_score,
+            max_score=self.max_score,
+            require_file_exists=self.require_file_exists,
+            include_missing_files=self.include_missing_files,
+            diversify_by_folder=self.diversify_by_folder,
+            diversify_by_person=self.diversify_by_person,
+            unassigned_only=self.unassigned_only,
+            seed_tag=self.seed_tag,
+            distinct_files=self.distinct_files,
+            region_type=self.region_type,
+            region_types=self.region_types,
+            exclude_truncated=self.exclude_truncated,
+            usable_for_embedding_only=self.usable_for_embedding_only,
+            min_crop_width=self.min_crop_width,
+            min_crop_height=self.min_crop_height,
+            estimate_only=self.estimate_only,
+            large_search_threshold=self.large_search_threshold,
+            allow_large_search=self.allow_large_search,
+        )
 
 
 @router.get("/capabilities")
@@ -106,6 +196,25 @@ def execute(
         ),
     )
     return envelope(build_search_manifest(result) if export_manifest else result)
+
+
+@router.post("/execute")
+def execute_post(body: SearchExecuteBody):
+    validation_errors = _validate_search_execute_body(body)
+    if validation_errors:
+        return envelope(_blocked_search_request(body, validation_errors), errors=[{"code": "invalid_request", "message": reason} for reason in validation_errors])
+
+    search_id = body.resolved_search_id()
+    db = get_db(body.profile)
+    capability = get_search_capability(db, search_id)
+    if capability is None:
+        return envelope(
+            _blocked_search_request(body, [f"Unknown search capability: {search_id}"]),
+            errors=[{"code": "unknown_search_mode", "message": f"Unknown search capability: {search_id}"}],
+        )
+
+    result = execute_search(db, body.to_options())
+    return envelope(build_search_manifest(result) if body.export_manifest else result)
 
 
 @router.get("/review/{search_id}.html", response_class=HTMLResponse)
@@ -265,3 +374,96 @@ def _options(
         large_search_threshold=large_search_threshold,
         allow_large_search=allow_large_search,
     )
+
+
+def _validate_search_execute_body(body: SearchExecuteBody) -> list[str]:
+    errors: list[str] = []
+    search_id = (body.search_id or "").strip()
+    search_mode = (body.search_mode or "").strip()
+    if not search_id and not search_mode:
+        errors.append("search_id or search_mode is required")
+    if search_id and search_mode and search_id != search_mode:
+        errors.append("search_id and search_mode must match when both are supplied")
+    return errors
+
+
+def _blocked_search_request(body: SearchExecuteBody, reasons: list[str]) -> dict[str, Any]:
+    search_id = (body.search_id or body.search_mode or "unknown_search").strip() or "unknown_search"
+    normalized = _options(
+        search_id=search_id,
+        anchor_file_id=body.anchor_file_id,
+        anchor_path=body.anchor_path,
+        root_id=body.root_id,
+        root_ids=body.root_ids,
+        path_filter=body.path_filter,
+        folder_filter=body.folder_filter,
+        include_tags=body.include_tags,
+        include_all_tags=body.include_all_tags,
+        include_any_tags=body.include_any_tags,
+        exclude_tags=body.exclude_tags,
+        limit=body.limit,
+        offset=body.offset,
+        candidate_limit=body.candidate_limit,
+        min_similarity=body.min_similarity,
+        max_similarity=body.max_similarity,
+        min_score=body.min_score,
+        max_score=body.max_score,
+        require_file_exists=body.require_file_exists,
+        include_missing_files=body.include_missing_files,
+        diversify_by_folder=body.diversify_by_folder,
+        diversify_by_person=body.diversify_by_person,
+        unassigned_only=body.unassigned_only,
+        seed_tag=body.seed_tag,
+        distinct_files=body.distinct_files,
+        region_type=body.region_type,
+        region_types=body.region_types,
+        exclude_truncated=body.exclude_truncated,
+        usable_for_embedding_only=body.usable_for_embedding_only,
+        min_crop_width=body.min_crop_width,
+        min_crop_height=body.min_crop_height,
+        estimate_only=body.estimate_only,
+        large_search_threshold=body.large_search_threshold,
+        allow_large_search=body.allow_large_search,
+    ).normalized()
+    parameters = asdict(normalized)
+    parameters["root_ids"] = list(normalized.root_ids)
+    parameters["include_tags"] = list(normalized.include_tags)
+    parameters["include_all_tags"] = list(normalized.include_all_tags)
+    parameters["include_any_tags"] = list(normalized.include_any_tags)
+    parameters["exclude_tags"] = list(normalized.exclude_tags)
+    parameters["region_types"] = list(normalized.region_types)
+    criteria = {
+        "root_ids": list(normalized.root_ids),
+        "path_filter": normalized.path_filter,
+        "folder_filter": normalized.folder_filter,
+        "include_tags": list(normalized.include_tags),
+        "include_all_tags": list(normalized.include_all_tags),
+        "include_any_tags": list(normalized.include_any_tags),
+        "exclude_tags": list(normalized.exclude_tags),
+        "estimate_only": bool(normalized.estimate_only),
+        "large_search_threshold": normalized.large_search_threshold,
+        "allow_large_search": bool(normalized.allow_large_search),
+    }
+    return {
+        "search_id": search_id,
+        "status": "blocked",
+        "capability_status": "unknown",
+        "method": None,
+        "read_only": True,
+        "database_written": False,
+        "writes_to": [],
+        "limit": normalized.limit,
+        "offset": normalized.offset,
+        "candidate_limit": normalized.candidate_limit,
+        "scanned": 0,
+        "returned": 0,
+        "would_run": False,
+        "would_exceed_threshold": False,
+        "parameters": parameters,
+        "criteria": criteria,
+        "results": [],
+        "blocked_reasons": reasons,
+        "warnings": [],
+        "suggestions": [],
+        "timing_ms": {"total": 0.0},
+    }

@@ -101,6 +101,186 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertEqual(data["results"][0]["file_id"], 103)
         self.assertGreater(data["results"][0]["similarity"], data["results"][1]["similarity"])
 
+    def test_capabilities_endpoint_exposes_deterministic_request_contract(self) -> None:
+        client = TestClient(create_app())
+        response = client.get("/search/capabilities?profile=fixture")
+        self.assertEqual(response.status_code, 200)
+        data = response.json()["data"]
+        self.assertIn("request_contract", data)
+        self.assertEqual(data["request_contract"]["common_criteria"], [
+            "root_id",
+            "root_ids",
+            "path_filter",
+            "folder_filter",
+            "include_tags",
+            "include_all_tags",
+            "include_any_tags",
+            "exclude_tags",
+            "estimate_only",
+            "large_search_threshold",
+            "allow_large_search",
+        ])
+        self.assertEqual(data["request_contract"]["hard_caps"]["limit"], 100)
+        self.assertEqual(data["request_contract"]["hard_caps"]["candidate_limit"], 10_000)
+        similarity = next(item for item in data["capabilities"] if item["id"] == "global_image_similarity_search")
+        self.assertTrue(similarity["request_contract"]["can_estimate_without_scoring"])
+        self.assertEqual(similarity["request_contract"]["required_anchor_inputs"], ["anchor_file_id", "anchor_path"])
+        self.assertIn("anchor_file_id", similarity["request_contract"]["request_options"])
+        self.assertIn("include_tags", similarity["request_contract"]["request_options"])
+        self.assertTrue(similarity["request_contract"]["read_only"])
+
+    def test_post_and_get_search_requests_normalize_to_the_same_parameters(self) -> None:
+        self._seed_search_criteria_fixture()
+        client = TestClient(create_app())
+        params = [
+            ("profile", "fixture"),
+            ("limit", "10"),
+            ("estimate_only", "true"),
+            ("root_ids", "decided"),
+            ("include_any_tags", "favorite"),
+            ("include_any_tags", "black"),
+            ("path_filter", "portrait"),
+        ]
+        get_response = client.get("/search/execute/body_crop_candidate_search", params=params)
+        self.assertEqual(get_response.status_code, 200)
+        post_response = client.post(
+            "/search/execute",
+            json={
+                "profile": "fixture",
+                "search_mode": "body_crop_candidate_search",
+                "limit": 10,
+                "estimate_only": True,
+                "root_ids": ["decided"],
+                "include_any_tags": ["favorite", "black"],
+                "path_filter": "portrait",
+            },
+        )
+        self.assertEqual(post_response.status_code, 200)
+        get_data = get_response.json()["data"]
+        post_payload = post_response.json()
+        post_data = post_payload["data"]
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            code = run_search_cli(
+                [
+                    "body_crop_candidate_search",
+                    "--profile",
+                    "fixture",
+                    "--limit",
+                    "10",
+                    "--estimate-only",
+                    "--root-id",
+                    "decided",
+                    "--include-any-tags",
+                    "favorite,black",
+                    "--path-filter",
+                    "portrait",
+                    "--summary",
+                ]
+            )
+        self.assertEqual(code, 0)
+        cli_data = json.loads(stdout.getvalue())
+        self.assertTrue(post_payload["ok"])
+        self.assertEqual(post_data["status"], "ok")
+        self.assertEqual(post_data["parameters"], get_data["parameters"])
+        self.assertEqual(post_data["criteria"], get_data["criteria"])
+        self.assertEqual(cli_data["criteria"], post_data["criteria"])
+        self.assertEqual(cli_data["would_run"], post_data["would_run"])
+        self.assertIn("timing_ms", post_data)
+        self.assertGreaterEqual(post_data["timing_ms"]["total"], 0.0)
+        self.assertTrue(post_data["read_only"])
+        self.assertFalse(post_data["database_written"])
+        self.assertIn("request_id", post_payload)
+
+    def test_post_estimate_only_does_not_execute_expensive_scoring(self) -> None:
+        self._seed_search_criteria_fixture()
+        client = TestClient(create_app())
+        with mock.patch("library_manager.search_execution.cosine_similarity", side_effect=AssertionError("scoring should not run")):
+            response = client.post(
+                "/search/execute",
+                json={
+                    "profile": "fixture",
+                    "search_mode": "global_image_similarity_search",
+                    "anchor_file_id": 101,
+                    "candidate_limit": 10,
+                    "estimate_only": True,
+                    "include_any_tags": ["portrait"],
+                },
+            )
+        self.assertEqual(response.status_code, 200)
+        data = response.json()["data"]
+        self.assertEqual(data["status"], "ok")
+        self.assertEqual(data["candidate_count_estimate"], 1)
+        self.assertEqual(data["returned"], 0)
+        self.assertEqual(data["scanned"], 0)
+        self.assertTrue(data["read_only"])
+        self.assertFalse(data["database_written"])
+
+    def test_post_large_search_remains_blocked_until_explicitly_allowed(self) -> None:
+        self._seed_large_tag_pool()
+        client = TestClient(create_app())
+        response = client.post(
+            "/search/execute",
+            json={
+                "profile": "fixture",
+                "search_mode": "body_crop_candidate_search",
+                "root_ids": ["ig"],
+                "limit": 10,
+                "large_search_threshold": 1,
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        data = response.json()["data"]
+        self.assertEqual(data["status"], "blocked")
+        self.assertTrue(data["would_exceed_threshold"])
+        self.assertFalse(data["would_run"])
+        self.assertTrue(any("large_search_threshold" in reason for reason in data["blocked_reasons"]))
+
+    def test_post_allow_large_search_permits_bounded_execution(self) -> None:
+        self._seed_large_tag_pool()
+        client = TestClient(create_app())
+        response = client.post(
+            "/search/execute",
+            json={
+                "profile": "fixture",
+                "search_mode": "body_crop_candidate_search",
+                "root_ids": ["ig"],
+                "limit": 5,
+                "large_search_threshold": 1,
+                "allow_large_search": True,
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        data = response.json()["data"]
+        self.assertEqual(data["status"], "ok")
+        self.assertFalse(data["database_written"])
+        self.assertTrue(data["read_only"])
+        self.assertGreater(data["returned"], 0)
+
+    def test_invalid_post_requests_do_not_execute_scoring(self) -> None:
+        client = TestClient(create_app())
+        with mock.patch("library_manager.api.search.execute_search", side_effect=AssertionError("execute_search should not run")):
+            response = client.post("/search/execute", json={"profile": "fixture", "limit": 5})
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertFalse(payload["ok"])
+        data = payload["data"]
+        self.assertEqual(data["status"], "blocked")
+        self.assertTrue(any("search_id or search_mode is required" in reason for reason in data["blocked_reasons"]))
+        self.assertTrue(any(error["code"] == "invalid_request" for error in payload["errors"]))
+
+    def test_unknown_post_search_mode_returns_clear_error(self) -> None:
+        client = TestClient(create_app())
+        response = client.post(
+            "/search/execute",
+            json={"profile": "fixture", "search_mode": "not_real", "limit": 5},
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["data"]["status"], "blocked")
+        self.assertTrue(any(error["code"] == "unknown_search_mode" for error in payload["errors"]))
+
     def test_blocked_response_when_schema_or_runtime_data_is_missing(self) -> None:
         stock = execute_search(
             ReadOnlySQLite(FIXTURE),
