@@ -248,7 +248,7 @@ def _estimated(
 
 def execute_search(db: ReadOnlySQLite, options: SearchExecutionOptions) -> dict[str, Any]:
     started_at = perf_counter()
-    result = _execute_search_impl(db, options)
+    result = _ensure_response_defaults(_execute_search_impl(db, options))
     timing_ms = dict(result.get("timing_ms") or {})
     timing_ms["total"] = (perf_counter() - started_at) * 1000.0
     result["timing_ms"] = timing_ms
@@ -1218,6 +1218,8 @@ def _complete(
         "criteria": _search_criteria(opts),
         "results": results,
         "blocked_reasons": [],
+        "warnings": [],
+        "suggestions": [],
     }
 
 
@@ -1241,6 +1243,8 @@ def _blocked(opts: SearchExecutionOptions, capability: dict[str, Any] | None, re
         "criteria": _search_criteria(opts),
         "results": [],
         "blocked_reasons": list(reasons),
+        "warnings": [],
+        "suggestions": [],
         "capability": capability,
     }
 
@@ -1249,6 +1253,13 @@ def _public_options(opts: SearchExecutionOptions) -> dict[str, Any]:
     payload = asdict(opts)
     payload["root_ids"] = list(opts.root_ids)
     return payload
+
+
+def _ensure_response_defaults(result: dict[str, Any]) -> dict[str, Any]:
+    result.setdefault("warnings", [])
+    result.setdefault("suggestions", [])
+    result.setdefault("blocked_reasons", [])
+    return result
 
 
 def _body_metadata(row: dict[str, Any]) -> dict[str, Any]:

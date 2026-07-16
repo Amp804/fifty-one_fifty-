@@ -98,6 +98,8 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertEqual(data["status"], "ok")
         self.assertFalse(data["database_written"])
         self.assertEqual(data["method"], "read_only_exact_cosine_global_image")
+        self.assertEqual(data["warnings"], [])
+        self.assertEqual(data["suggestions"], [])
         self.assertEqual(data["results"][0]["file_id"], 103)
         self.assertGreater(data["results"][0]["similarity"], data["results"][1]["similarity"])
 
@@ -188,6 +190,8 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertEqual(cli_data["would_run"], post_data["would_run"])
         self.assertIn("timing_ms", post_data)
         self.assertGreaterEqual(post_data["timing_ms"]["total"], 0.0)
+        self.assertEqual(post_data["warnings"], [])
+        self.assertEqual(post_data["suggestions"], [])
         self.assertTrue(post_data["read_only"])
         self.assertFalse(post_data["database_written"])
         self.assertIn("request_id", post_payload)
@@ -215,6 +219,8 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertEqual(data["scanned"], 0)
         self.assertTrue(data["read_only"])
         self.assertFalse(data["database_written"])
+        self.assertEqual(data["warnings"], [])
+        self.assertEqual(data["suggestions"], [])
 
     def test_post_large_search_remains_blocked_until_explicitly_allowed(self) -> None:
         self._seed_large_tag_pool()
@@ -234,6 +240,8 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertEqual(data["status"], "blocked")
         self.assertTrue(data["would_exceed_threshold"])
         self.assertFalse(data["would_run"])
+        self.assertEqual(data["warnings"], [])
+        self.assertEqual(data["suggestions"], [])
         self.assertTrue(any("large_search_threshold" in reason for reason in data["blocked_reasons"]))
 
     def test_post_allow_large_search_permits_bounded_execution(self) -> None:
@@ -256,6 +264,45 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertFalse(data["database_written"])
         self.assertTrue(data["read_only"])
         self.assertGreater(data["returned"], 0)
+        self.assertEqual(data["warnings"], [])
+        self.assertEqual(data["suggestions"], [])
+
+    def test_unsupported_mode_specific_post_fields_block_before_execute_search(self) -> None:
+        client = TestClient(create_app())
+        with mock.patch("library_manager.api.search.execute_search", side_effect=AssertionError("execute_search should not run")):
+            response = client.post(
+                "/search/execute",
+                json={
+                    "profile": "fixture",
+                    "search_mode": "body_crop_candidate_search",
+                    "anchor_file_id": 101,
+                    "limit": 5,
+                },
+            )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["data"]["status"], "blocked")
+        self.assertTrue(any(error["code"] == "unsupported_request_option" for error in payload["errors"]))
+        self.assertTrue(any("anchor_file_id" in reason for reason in payload["data"]["blocked_reasons"]))
+
+    def test_unknown_extra_post_fields_are_rejected_structurally(self) -> None:
+        client = TestClient(create_app())
+        with mock.patch("library_manager.api.search.execute_search", side_effect=AssertionError("execute_search should not run")):
+            response = client.post(
+                "/search/execute",
+                json={
+                    "profile": "fixture",
+                    "search_mode": "body_crop_candidate_search",
+                    "limit": 5,
+                    "bogus_field": True,
+                },
+            )
+        self.assertEqual(response.status_code, 422)
+        payload = response.json()
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["data"]["status"], "blocked")
+        self.assertTrue(any(error["code"] == "invalid_request" for error in payload["errors"]))
 
     def test_invalid_post_requests_do_not_execute_scoring(self) -> None:
         client = TestClient(create_app())

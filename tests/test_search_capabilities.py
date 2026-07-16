@@ -32,10 +32,16 @@ class SearchCapabilityInventoryTests(unittest.TestCase):
         data = payload["data"]
         self.assertTrue(data["query_only"])
         self.assertGreaterEqual(data["summary"]["capability_count"], 70)
+        self.assertEqual(data["registry_capability_count"], data["summary"]["capability_count"])
+        self.assertEqual(data["execution_mode_count"], len(data["execution_modes"]))
+        self.assertEqual(data["summary"]["execution_mode_count"], data["execution_mode_count"])
+        self.assertIn("pose_similarity_search", {item["id"] for item in data["capabilities"]})
+        self.assertNotIn("pose_similarity_search", data["execution_modes"])
         ids = {item["id"] for item in data["capabilities"]}
         self.assertIn("same_identity_search", ids)
         self.assertIn("compatible_face_search", ids)
         self.assertIn("blur_score_filter", ids)
+        self.assertIn("global_image_similarity_search", data["execution_modes"])
 
     def test_detail_endpoint_returns_single_capability(self) -> None:
         client = TestClient(create_app())
@@ -44,6 +50,9 @@ class SearchCapabilityInventoryTests(unittest.TestCase):
         data = response.json()["data"]
         self.assertEqual(data["id"], "compatible_face_search")
         self.assertEqual(data["status"], "available")
+        self.assertFalse(data["execution_supported"])
+        self.assertEqual(data["execution_state"], "not_implemented")
+        self.assertEqual(data["request_contract"]["anchor_input"], {"required": False, "one_of": []})
         missing = client.get("/search/capabilities/not_real?profile=fixture")
         self.assertEqual(missing.status_code, 404)
 
@@ -61,12 +70,24 @@ class SearchCapabilityInventoryTests(unittest.TestCase):
             self.assertEqual(items[search_id]["status"], "blocked")
             self.assertTrue(items[search_id]["missing_requirements"])
         self.assertTrue(any("image_quality_scores" in item for item in items["blur_score_filter"]["missing_requirements"]))
+        self.assertFalse(items["pose_similarity_search"]["execution_supported"])
+        self.assertEqual(items["pose_similarity_search"]["execution_state"], "deferred")
+        self.assertFalse(items["pose_similarity_search"]["request_contract"]["can_estimate_without_scoring"])
+        self.assertFalse(items["pose_similarity_search"]["request_contract"]["supports_large_search_preflight"])
+        self.assertIn("pose similarity", items["pose_similarity_search"]["execution_reason"].lower())
 
     def test_tag_audit_capabilities_reflect_missing_fixture_schema(self) -> None:
         items = self._capabilities_by_id()
         self.assertEqual(items["tag_gap_candidates"]["status"], "available")
         self.assertEqual(items["tag_audit_proposal_search"]["status"], "blocked")
         self.assertTrue(any("tag_audit_runs" in item for item in items["tag_audit_proposal_search"]["missing_requirements"]))
+
+    def test_similarity_anchor_input_is_explicitly_one_of(self) -> None:
+        items = self._capabilities_by_id()
+        similarity = items["global_image_similarity_search"]["request_contract"]
+        self.assertEqual(similarity["anchor_input"], {"required": True, "one_of": ["anchor_file_id", "anchor_path"]})
+        self.assertIn("anchor_file_id", similarity["request_options"])
+        self.assertIn("anchor_path", similarity["request_options"])
 
     def test_inventory_uses_read_only_queries(self) -> None:
         before = self.db.fetch_one("SELECT COUNT(*) AS n FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")["n"]

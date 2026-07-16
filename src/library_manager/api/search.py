@@ -5,7 +5,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from library_manager.search_export import build_search_manifest, search_result_to_html
 from library_manager.search_execution import SearchExecutionOptions, execute_search
@@ -19,6 +19,8 @@ router = APIRouter(prefix="/search", tags=["search"])
 
 
 class SearchExecuteBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     search_id: str | None = None
     search_mode: str | None = None
     profile: str = Field(default="production", pattern="^(production|fixture)$")
@@ -202,7 +204,10 @@ def execute(
 def execute_post(body: SearchExecuteBody):
     validation_errors = _validate_search_execute_body(body)
     if validation_errors:
-        return envelope(_blocked_search_request(body, validation_errors), errors=[{"code": "invalid_request", "message": reason} for reason in validation_errors])
+        return envelope(
+            _blocked_search_request(body, [error["message"] for error in validation_errors]),
+            errors=[{"code": error["code"], "message": error["message"]} for error in validation_errors],
+        )
 
     search_id = body.resolved_search_id()
     db = get_db(body.profile)
@@ -211,6 +216,13 @@ def execute_post(body: SearchExecuteBody):
         return envelope(
             _blocked_search_request(body, [f"Unknown search capability: {search_id}"]),
             errors=[{"code": "unknown_search_mode", "message": f"Unknown search capability: {search_id}"}],
+        )
+
+    validation_errors = _validate_search_execute_body(body, capability)
+    if validation_errors:
+        return envelope(
+            _blocked_search_request(body, [error["message"] for error in validation_errors]),
+            errors=validation_errors,
         )
 
     result = execute_search(db, body.to_options())
@@ -376,14 +388,25 @@ def _options(
     )
 
 
-def _validate_search_execute_body(body: SearchExecuteBody) -> list[str]:
-    errors: list[str] = []
+def _validate_search_execute_body(body: SearchExecuteBody, capability: dict[str, Any] | None = None) -> list[dict[str, str]]:
+    errors: list[dict[str, str]] = []
     search_id = (body.search_id or "").strip()
     search_mode = (body.search_mode or "").strip()
     if not search_id and not search_mode:
-        errors.append("search_id or search_mode is required")
+        errors.append({"code": "invalid_request", "message": "search_id or search_mode is required"})
     if search_id and search_mode and search_id != search_mode:
-        errors.append("search_id and search_mode must match when both are supplied")
+        errors.append({"code": "invalid_request", "message": "search_id and search_mode must match when both are supplied"})
+    if capability is not None:
+        allowed = set(capability.get("request_contract", {}).get("request_options") or ())
+        allowed.update({"search_id", "search_mode", "profile", "export_manifest"})
+        unsupported = sorted(field for field in body.model_fields_set if field not in allowed)
+        if unsupported:
+            errors.append(
+                {
+                    "code": "unsupported_request_option",
+                    "message": f"Unsupported request option(s) for {search_id or search_mode or 'unknown_search'}: {', '.join(unsupported)}",
+                }
+            )
     return errors
 
 
