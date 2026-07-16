@@ -317,7 +317,15 @@ class RelocationService:
         query_counts["destination_total"] = 0
         total_files = int(file_stats["registered_file_count"])
         full_validation_blocked = bool(destination_path and verify_all_hashes and total_files > large_validation_threshold and not allow_large_validation)
-        if destination_path:
+        invalid_hash_validation_combo = bool(verify_all_hashes and not verify_hashes)
+        if invalid_hash_validation_combo:
+            destination_stats = {
+                **destination_stats,
+                "blocked_reasons": [
+                    "verify_all_hashes requires verify_hashes. Pass verify_hashes=true or --verify-hashes before requesting full hash validation."
+                ],
+            }
+        elif destination_path:
             if full_validation_blocked:
                 destination_stats = {
                     **destination_stats,

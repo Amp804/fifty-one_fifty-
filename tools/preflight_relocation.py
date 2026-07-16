@@ -56,6 +56,8 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.output_format and not args.output:
         raise SystemExit("--output-format requires --output")
+    if args.verify_all_hashes and not args.verify_hashes:
+        raise SystemExit("--verify-all-hashes requires --verify-hashes")
     if args.mode == "validate_destination" and not args.destination_path:
         raise SystemExit("--mode validate_destination requires --destination-path")
 

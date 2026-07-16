@@ -201,6 +201,44 @@ class RelocationPreflightTests(unittest.TestCase):
         self.assertEqual(inventory["destination_hash_checked_count"], 0)
         self.assertTrue(any("large_validation_threshold" in reason for reason in inventory["blocked_reasons"]))
 
+    def test_verify_all_hashes_without_verify_hashes_is_blocked_before_destination_validation(self) -> None:
+        destination = self.repo_root / "copied"
+        shutil.copytree(self.ig_root, destination / "ig", dirs_exist_ok=True)
+        with mock.patch.object(self.service, "_destination_validation", side_effect=AssertionError("destination validation should not run")):
+            inventory = self.service.inventory(
+                root_ids=["ig"],
+                proposed_root_paths={"ig": str(destination / "ig")},
+                destination_path=str(destination / "ig"),
+                verify_all_hashes=True,
+                allow_large_validation=True,
+            )
+        self.assertEqual(inventory["status"], "blocked")
+        self.assertTrue(inventory["destination_validation_requested"])
+        self.assertFalse(inventory["destination_validation_complete"])
+        self.assertEqual(inventory["destination_hash_checked_count"], 0)
+        self.assertEqual(inventory["query_counts"]["destination_database_lookup"], 0)
+        self.assertEqual(inventory["query_counts"]["destination_filesystem_checks"], 0)
+        self.assertEqual(inventory["query_counts"]["destination_hashing"], 0)
+        self.assertTrue(any("requires verify_hashes" in reason for reason in inventory["blocked_reasons"]))
+
+    def test_cli_rejects_verify_all_hashes_without_verify_hashes(self) -> None:
+        with self.assertRaisesRegex(SystemExit, "--verify-all-hashes requires --verify-hashes"):
+            preflight_cli(
+                [
+                    "--profile",
+                    "fixture",
+                    "--root-id",
+                    "ig",
+                    "--map-root",
+                    f"ig={self.repo_root / 'copied' / 'ig'}",
+                    "--mode",
+                    "validate_destination",
+                    "--destination-path",
+                    str(self.repo_root / "copied" / "ig"),
+                    "--verify-all-hashes",
+                ]
+            )
+
     def test_cli_and_api_parse_equivalent_validation_fields(self) -> None:
         destination = self.repo_root / "copied"
         shutil.copytree(self.ig_root, destination / "ig", dirs_exist_ok=True)

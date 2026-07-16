@@ -43,6 +43,8 @@ Destination validation runs only when an explicit destination path is supplied. 
 
 Validation is clearly marked as sampled, capped, incomplete, or blocked when a large full check would exceed the configured threshold.
 
+`verify_all_hashes` is a full-validation mode and it requires `verify_hashes`. Requests that set `verify_all_hashes=true` without `verify_hashes=true` are blocked before destination validation work begins.
+
 Single-root destination validation is the supported contract in this PR. Multi-root plan inventories are still allowed, but destination validation for a copied tree must target one logical root at a time.
 
 ## CLI

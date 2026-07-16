@@ -173,6 +173,8 @@ Relocation endpoints are read/proposal-only in Phase 2. They regenerate absolute
 
 `POST /roots/{root_id}/relocation/validate-destination` validates an already-copied destination path without writing. Full verification is gated by an explicit threshold and confirmation flag; sampled validation is reported as incomplete rather than complete. This validation contract is single-root only in PR #22 so the copied destination can be mapped back to one logical root without silently appending multiple roots into one target tree.
 
+`verify_all_hashes` is only valid when `verify_hashes=true`. Requests that ask for full hash validation without enabling hash comparison are rejected as blocked before destination validation work begins.
+
 ### People, Duplicates, And Datasets
 
 - `GET /people`
