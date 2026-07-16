@@ -136,6 +136,41 @@ Invoke-RestMethod `
   -Uri "http://127.0.0.1:8000/search/execute/body_crop_candidate_search?profile=production&root_id=ig&path_filter=120901_&estimate_only=true&limit=10"
 ```
 
+## Relocation preflight
+
+Use relocation preflight to inventory roots and preview destination mappings before any copy or move:
+
+```powershell
+cd G:\Programs\library_manager
+$env:PYTHONPATH = "G:\Programs\library_manager\src"
+$python = "G:\Programs\stable-diffusion-webui-forge\venv\Scripts\python.exe"
+
+& $python tools\preflight_relocation.py `
+  --profile production `
+  --root-id ig `
+  --map-root ig=H:\image_library\ig `
+  --mode plan `
+  --output reports\relocation\ig_plan.md `
+  --summary
+```
+
+Use validation only when a copied destination already exists:
+
+```powershell
+& $python tools\preflight_relocation.py `
+  --profile production `
+  --root-id ig `
+  --map-root ig=H:\image_library\ig `
+  --mode validate_destination `
+  --destination-path H:\image_library\ig `
+  --verify-hashes `
+  --hash-sample-limit 25 `
+  --output reports\relocation\ig_validate.md `
+  --summary
+```
+
+Do not infer destination paths implicitly. Saved scan profiles, saved search presets, and UI settings are deferred to a later PR and should remain machine-local.
+
 ## Add new images
 
 The supported sequence is:
