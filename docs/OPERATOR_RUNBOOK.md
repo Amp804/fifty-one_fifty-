@@ -223,9 +223,18 @@ $timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
 New-Item -ItemType Directory -Force -Path $backupDirectory | Out-Null
 $backup = Join-Path $backupDirectory "library_index_before_${operationId}_${timestamp}.sqlite"
 
-& $python -c `
-  'import sqlite3,sys; from pathlib import Path; src=sqlite3.connect(Path(sys.argv[1]).resolve().as_uri()+"?mode=ro",uri=True); dst=sqlite3.connect(sys.argv[2]); src.backup(dst); dst.close(); src.close()' `
-  $database $backup
+$backupProgram = @'
+import sqlite3
+import sys
+from pathlib import Path
+
+source_uri = Path(sys.argv[1]).resolve().as_uri() + "?mode=ro"
+with sqlite3.connect(source_uri, uri=True) as source:
+    with sqlite3.connect(sys.argv[2]) as destination:
+        source.backup(destination)
+'@
+
+$backupProgram | & $python - $database $backup
 
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $backup)) {
     throw "SQLite backup failed. Do not apply registration."
