@@ -24,8 +24,9 @@ Plan-only mode accepts optional logical-root mappings and reports:
 - relative-path coverage;
 - valid, invalid, missing, and orphan hash evidence;
 - overlap relationships between logical roots;
-- proposed absolute paths and collision risks;
-- bounded source-file evidence checks.
+- proposed absolute paths and collision risks, with exact-path collisions separated from Windows case-only collisions;
+- collision and source-assessment completeness flags so sampled counts are never mistaken for complete totals;
+- bounded source-file evidence checks with sampled counts when the scope is not fully assessed.
 
 The destination path does not need to exist in plan-only mode.
 
@@ -33,13 +34,16 @@ The destination path does not need to exist in plan-only mode.
 
 Destination validation runs only when an explicit destination path is supplied. It checks:
 
-- containment;
+- lexical containment before filesystem access;
 - file presence;
 - relative-path reconstruction;
 - file size;
-- optional bounded SHA-256 validation.
+- optional bounded or full SHA-256 validation;
+- sampled versus complete destination-assessment state.
 
 Validation is clearly marked as sampled, capped, incomplete, or blocked when a large full check would exceed the configured threshold.
+
+Single-root destination validation is the supported contract in this PR. Multi-root plan inventories are still allowed, but destination validation for a copied tree must target one logical root at a time.
 
 ## CLI
 

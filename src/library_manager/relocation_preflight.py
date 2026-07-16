@@ -254,7 +254,7 @@ class RelocationService:
         query_counts["hash_inventory"] = hash_stats.pop("query_count", 0)
 
         phase_start = self._now()
-        overlap_relationships = self._overlap_relationships()
+        overlap_relationships = self._overlap_relationships(selected_roots or None)
         phase_timings["overlap_analysis"] = self._elapsed_ms(phase_start)
         query_counts["overlap_analysis"] = 0
 
@@ -272,44 +272,93 @@ class RelocationService:
         source_stats = self._source_checks(selected_roots, filesystem_check_limit)
         phase_timings["source_files_checks"] = self._elapsed_ms(phase_start)
         query_counts["source_files_checks"] = source_stats.pop("query_count", 0)
+        validation_roots = []
+        for root in selected_roots:
+            root_key = str(root.get("root_id") or root.get("root_name") or "")
+            validation_roots.append({**root, **file_stats["per_root"].get(root_key, {}), **hash_stats["per_root"].get(root_key, {})})
 
         destination_stats = {
             "destination_exists": None,
             "destination_validation_requested": bool(destination_path),
             "destination_validation_complete": False,
+            "destination_assessment_complete": False,
+            "destination_assessment_is_sampled": False,
             "destination_checked_count": 0,
-            "destination_missing_count": 0,
-            "destination_size_mismatch_count": 0,
+            "destination_missing_count": None,
+            "destination_size_mismatch_count": None,
+            "destination_unreadable_count": None,
             "destination_hash_checked_count": 0,
-            "destination_hash_match_count": 0,
-            "destination_hash_mismatch_count": 0,
+            "destination_hash_match_count": None,
+            "destination_hash_mismatch_count": None,
+            "destination_hash_unavailable_count": None,
             "validation_is_sampled": False,
             "processing_capped": False,
             "sample_rows": [],
+            "sampled_missing_count": 0,
+            "sampled_size_mismatch_count": 0,
+            "sampled_unreadable_count": 0,
+            "sampled_hash_checked_count": 0,
+            "sampled_hash_match_count": 0,
+            "sampled_hash_mismatch_count": 0,
+            "sampled_hash_unavailable_count": 0,
             "query_count": 0,
+            "destination_database_lookup_queries": 0,
+            "destination_filesystem_checks_queries": 0,
+            "destination_hash_lookup_queries": 0,
         }
+        phase_timings["destination_database_lookup"] = 0.0
+        phase_timings["destination_filesystem_checks"] = 0.0
+        phase_timings["destination_hashing"] = 0.0
+        phase_timings["destination_files_checks"] = 0.0
+        query_counts["destination_database_lookup"] = 0
+        query_counts["destination_filesystem_checks"] = 0
+        query_counts["destination_hashing"] = 0
+        query_counts["destination_files_checks"] = 0
+        query_counts["destination_total"] = 0
+        total_files = int(file_stats["registered_file_count"])
+        full_validation_blocked = bool(destination_path and verify_all_hashes and total_files > large_validation_threshold and not allow_large_validation)
         if destination_path:
-            phase_start = self._now()
-            destination_stats = self._destination_validation(
-                selected_roots,
-                destination_path,
-                filesystem_check_limit=filesystem_check_limit,
-                hash_sample_limit=hash_sample_limit,
-                verify_hashes=verify_hashes,
-                verify_all_hashes=verify_all_hashes,
-                large_validation_threshold=large_validation_threshold,
-                allow_large_validation=allow_large_validation,
-            )
-            phase_timings["destination_files_checks"] = self._elapsed_ms(phase_start)
-            query_counts["destination_files_checks"] = destination_stats.pop("query_count", 0)
-        else:
-            phase_timings["destination_files_checks"] = 0.0
-            query_counts["destination_files_checks"] = 0
+            if full_validation_blocked:
+                destination_stats = {
+                    **destination_stats,
+                    "blocked_reasons": [
+                        f"Full validation would exceed the large_validation_threshold of {large_validation_threshold}; pass allow_large_validation to continue."
+                    ],
+                    "destination_validation_requested": True,
+                }
+            elif mode == "validate_destination" and len(selected_roots) != 1:
+                destination_stats = {
+                    **destination_stats,
+                    "blocked_reasons": [
+                        "Destination validation accepts exactly one logical root. Use plan mode for multi-root inventories."
+                    ],
+                    "destination_validation_requested": True,
+                }
+            else:
+                phase_start = self._now()
+                destination_stats = self._destination_validation(
+                    validation_roots,
+                    destination_path,
+                    filesystem_check_limit=filesystem_check_limit,
+                    hash_sample_limit=hash_sample_limit,
+                    verify_hashes=verify_hashes,
+                    verify_all_hashes=verify_all_hashes,
+                    large_validation_threshold=large_validation_threshold,
+                    allow_large_validation=allow_large_validation,
+                )
+                phase_timings["destination_database_lookup"] = float(destination_stats.pop("destination_database_lookup_ms", 0.0))
+                phase_timings["destination_filesystem_checks"] = float(destination_stats.pop("destination_filesystem_checks_ms", 0.0))
+                phase_timings["destination_hashing"] = float(destination_stats.pop("destination_hashing_ms", 0.0))
+                phase_timings["destination_files_checks"] = phase_timings["destination_filesystem_checks"]
+                query_counts["destination_database_lookup"] = int(destination_stats.pop("destination_database_lookup_queries", 0))
+                query_counts["destination_filesystem_checks"] = int(destination_stats.pop("destination_filesystem_checks_queries", 0))
+                query_counts["destination_hashing"] = int(destination_stats.pop("destination_hash_lookup_queries", 0))
+                query_counts["destination_files_checks"] = query_counts["destination_filesystem_checks"]
+                query_counts["destination_total"] = int(destination_stats.get("query_count") or 0)
 
         total_query_count = len(self.db.query_log) - query_start
         phase_timings["total"] = sum(phase_timings.values())
 
-        total_files = int(file_stats["registered_file_count"])
         exact_hash_valid_count = int(hash_stats["exact_hash_valid_count"])
         exact_hash_invalid_count = int(hash_stats["exact_hash_invalid_count"])
         exact_hash_missing_count = max(total_files - exact_hash_valid_count, 0)
@@ -352,10 +401,8 @@ class RelocationService:
             suggestions.append("Use the most specific configured child root as the relocation unit whenever a parent contains it.")
         if destination_stats.get("destination_validation_requested") and not destination_stats.get("destination_exists"):
             blocked_reasons.append("Destination validation was requested but the destination path does not exist.")
-        if verify_all_hashes and total_files > large_validation_threshold and not allow_large_validation:
-            blocked_reasons.append(
-                f"Full validation would exceed the large_validation_threshold of {large_validation_threshold}; pass allow_large_validation to continue."
-            )
+        if destination_stats.get("blocked_reasons"):
+            blocked_reasons.extend([str(reason) for reason in destination_stats.get("blocked_reasons") or []])
         if proposed_stats["inconsistent_mapping_count"]:
             warnings.append("At least one proposed child mapping does not preserve configured nesting.")
 
@@ -381,24 +428,39 @@ class RelocationService:
             "exact_hash_invalid_count": exact_hash_invalid_count,
             "orphan_hash_rows": int(hash_stats["orphan_hash_rows"]),
             "exact_hash_algorithm_counts": hash_stats["algorithm_counts"],
-            "source_check_count": int(source_stats["source_check_count"]),
-            "source_missing_count": int(source_stats["source_missing_count"]),
-            "source_unreadable_count": int(source_stats["source_unreadable_count"]),
+            "source_assessment_complete": bool(source_stats["source_assessment_complete"]),
+            "source_assessment_is_sampled": bool(source_stats["source_assessment_is_sampled"]),
+            "source_checked_count": int(source_stats["source_checked_count"]),
+            "source_check_count": int(source_stats["source_checked_count"]),
+            "source_missing_count": source_stats["source_missing_count"],
+            "sampled_source_missing_count": int(source_stats["sampled_source_missing_count"]),
+            "source_unreadable_count": source_stats["source_unreadable_count"],
+            "sampled_source_unreadable_count": int(source_stats["sampled_source_unreadable_count"]),
             "proposed_path_count": total_files,
-            "proposed_path_collision_count": int(proposed_stats["proposed_path_collision_count"]),
-            "case_collision_count": int(proposed_stats["case_collision_count"]),
+            "collision_assessment_complete": bool(proposed_stats["collision_assessment_complete"]),
+            "collision_assessment_is_sampled": bool(proposed_stats["collision_assessment_is_sampled"]),
+            "collision_checked_count": int(proposed_stats["collision_checked_count"]),
+            "proposed_path_collision_count": proposed_stats["proposed_path_collision_count"],
+            "sampled_collision_count": proposed_stats["sampled_collision_count"],
+            "case_collision_count": proposed_stats["case_collision_count"],
+            "sampled_case_collision_count": proposed_stats["sampled_case_collision_count"],
             "containment_failure_count": int(proposed_stats["containment_failure_count"]),
             "overlapping_root_relationships": overlap_relationships,
+            "overlapping_root_relationship_scope": proposed_stats.get("overlap_scope", "global"),
             "inconsistent_mapping_count": int(proposed_stats["inconsistent_mapping_count"]),
             "destination_exists": destination_stats.get("destination_exists"),
             "destination_validation_requested": destination_stats.get("destination_validation_requested"),
             "destination_validation_complete": destination_stats.get("destination_validation_complete"),
+            "destination_assessment_complete": bool(destination_stats.get("destination_assessment_complete")),
+            "destination_assessment_is_sampled": bool(destination_stats.get("destination_assessment_is_sampled")),
             "destination_checked_count": int(destination_stats.get("destination_checked_count") or 0),
             "destination_missing_count": destination_stats.get("destination_missing_count"),
             "destination_size_mismatch_count": destination_stats.get("destination_size_mismatch_count"),
+            "destination_unreadable_count": destination_stats.get("destination_unreadable_count"),
             "destination_hash_checked_count": int(destination_stats.get("destination_hash_checked_count") or 0),
-            "destination_hash_match_count": int(destination_stats.get("destination_hash_match_count") or 0),
-            "destination_hash_mismatch_count": int(destination_stats.get("destination_hash_mismatch_count") or 0),
+            "destination_hash_match_count": destination_stats.get("destination_hash_match_count"),
+            "destination_hash_mismatch_count": destination_stats.get("destination_hash_mismatch_count"),
+            "destination_hash_unavailable_count": destination_stats.get("destination_hash_unavailable_count"),
             "validation_is_sampled": bool(destination_stats.get("validation_is_sampled")),
             "processing_capped": bool(proposed_stats["processing_capped"] or source_stats["processing_capped"] or destination_stats.get("processing_capped")),
             "query_counts": {
@@ -603,28 +665,34 @@ class RelocationService:
             "query_count": len(self.db.query_log) - query_start,
         }
 
-    def _overlap_relationships(self) -> list[dict[str, Any]]:
+    def _overlap_relationships(self, roots: Sequence[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
         relationships: list[dict[str, Any]] = []
-        roots = [root for root in self.config.library_roots if root.enabled]
-        for parent in roots:
-            parent_key = normalize_path_key(parent.path)
-            for child in roots:
-                if child.root_id == parent.root_id:
+        root_items = list(roots) if roots else [row for row in self.config.library_roots if row.enabled]
+        for parent in root_items:
+            parent_root_id = str(_mapping_get(parent, "root_id") or _mapping_get(parent, "root_name") or "")
+            parent_root_name = str(_mapping_get(parent, "root_name") or parent_root_id)
+            parent_path = str(_mapping_get(parent, "configured_path") or _mapping_get(parent, "sqlite_path") or _mapping_get(parent, "path") or "")
+            parent_key = normalize_path_key(parent_path)
+            for child in root_items:
+                child_root_id = str(_mapping_get(child, "root_id") or _mapping_get(child, "root_name") or "")
+                child_root_name = str(_mapping_get(child, "root_name") or child_root_id)
+                child_path = str(_mapping_get(child, "configured_path") or _mapping_get(child, "sqlite_path") or _mapping_get(child, "path") or "")
+                if child_root_id == parent_root_id:
                     continue
-                child_key = normalize_path_key(child.path)
+                child_key = normalize_path_key(child_path)
                 if child_key == parent_key or child_key.startswith(parent_key.rstrip("\\/") + "\\"):
                     relationships.append(
                         {
-                            "parent_root_id": parent.root_id,
-                            "parent_root_name": parent.root_name,
-                            "parent_path": str(parent.path),
-                            "child_root_id": child.root_id,
-                            "child_root_name": child.root_name,
-                            "child_path": str(child.path),
+                            "parent_root_id": parent_root_id,
+                            "parent_root_name": parent_root_name,
+                            "parent_path": parent_path,
+                            "child_root_id": child_root_id,
+                            "child_root_name": child_root_name,
+                            "child_path": child_path,
                             "double_count_risk": True,
                             "nesting_preserved": True,
-                            "canonical_relocation_unit": child.root_id,
-                            "recommendation": f"Prefer {child.root_id!r} over {parent.root_id!r} when scanning this subtree.",
+                            "canonical_relocation_unit": child_root_id,
+                            "recommendation": f"Prefer {child_root_id!r} over {parent_root_id!r} when scanning this subtree.",
                         }
                     )
         return relationships
@@ -642,12 +710,18 @@ class RelocationService:
                 "proposed_path_count": 0,
                 "proposed_path_collision_count": 0,
                 "case_collision_count": 0,
+                "sampled_collision_count": None,
+                "sampled_case_collision_count": None,
                 "containment_failure_count": 0,
                 "inconsistent_mapping_count": 0,
+                "collision_assessment_complete": True,
+                "collision_assessment_is_sampled": False,
+                "collision_checked_count": 0,
                 "processing_capped": False,
                 "sample_rows": {"global": []},
                 "per_root": {},
                 "query_count": 0,
+                "overlap_scope": "global",
             }
         query_start = len(self.db.query_log)
         selected_root_ids = [str(root.get("root_id") or root.get("root_name") or "") for root in roots]
@@ -659,42 +733,52 @@ class RelocationService:
         global_samples: list[dict[str, Any]] = []
         per_root_counts: dict[str, dict[str, Any]] = defaultdict(lambda: {"proposed_path_count": 0})
         containment_failure_count = 0
+        collision_checked_count = 0
         processing_capped = False
         row_limit = max(1, min(int(sample_limit), int(filesystem_check_limit), MAX_SAMPLE_LIMIT))
-        destination_keys: list[str] = []
+        exact_counts: Counter[str] = Counter()
+        exact_examples: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        case_groups: dict[str, set[str]] = defaultdict(set)
+        case_examples: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for root_id in selected_root_ids:
-            rows = self.db.fetch_all(
+            rows = self.db.iter_all(
                 """
                 SELECT file_id, path AS absolute_path, root_name, relative_path, parent_folder, filename,
                        size_bytes, mtime_ns
                 FROM files
                 WHERE root_name = ?
                 ORDER BY file_id
-                LIMIT ?
-                """,
-                (root_id, row_limit),
-            )
-            per_root_counts[root_id]["proposed_path_count"] = len(rows)
-            processing_capped = processing_capped or len(rows) >= row_limit
-            rel_rows = self.db.fetch_all(
-                """
-                SELECT relative_path
-                FROM files
-                WHERE root_name = ?
-                  AND relative_path IS NOT NULL
-                  AND TRIM(relative_path) <> ''
-                ORDER BY relative_path
                 """,
                 (root_id,),
+                batch_size=2048,
             )
-            base = proposed_bases.get(root_id, "")
             for row in rows:
+                collision_checked_count += 1
+                per_root_counts[root_id]["proposed_path_count"] += 1
                 relative_path = str(row.get("relative_path") or "")
-                if not relative_path or relative_path.startswith("..") or PureWindowsPath(relative_path).is_absolute():
+                if not self._is_safe_relative_path(relative_path):
                     containment_failure_count += 1
+                    sample = {
+                        "file_id": row.get("file_id"),
+                        "root_id": root_id,
+                        "root_name": row.get("root_name") or root_id,
+                        "relative_path": relative_path,
+                        "absolute_path": row.get("absolute_path"),
+                        "proposed_absolute_path": None,
+                        "display_path": display_path(row.get("root_name"), relative_path, row.get("absolute_path")),
+                        "containment_safe": False,
+                    }
+                    if len(global_samples) < sample_limit:
+                        global_samples.append(sample)
+                    if len(per_root_samples[root_id]) < sample_limit:
+                        per_root_samples[root_id].append(sample)
                     continue
+                base = proposed_bases.get(root_id, "")
                 proposed_path = str(PureWindowsPath(base) / relative_path) if base else str(row.get("absolute_path") or "")
-                destination_keys.append(normalize_path_key(proposed_path))
+                exact_key = self._exact_destination_key(proposed_path)
+                case_key = self._case_destination_key(proposed_path)
+                exact_counts[exact_key] += 1
+                case_groups[case_key].add(exact_key)
                 sample = {
                     "file_id": row.get("file_id"),
                     "root_id": root_id,
@@ -703,30 +787,43 @@ class RelocationService:
                     "absolute_path": row.get("absolute_path"),
                     "proposed_absolute_path": proposed_path,
                     "display_path": display_path(row.get("root_name"), relative_path, proposed_path),
+                    "exact_path_key": exact_key,
+                    "case_path_key": case_key,
                 }
-                per_root_samples[root_id].append(sample)
                 if len(global_samples) < sample_limit:
                     global_samples.append(sample)
-        destination_counts = Counter(destination_keys)
-        collision_count = sum(1 for value in destination_counts.values() if value > 1)
+                if len(per_root_samples[root_id]) < sample_limit:
+                    per_root_samples[root_id].append(sample)
+        exact_collision_count = sum(1 for value in exact_counts.values() if value > 1)
+        case_collision_count = sum(1 for value in case_groups.values() if len(value) > 1)
         return {
             "proposed_path_count": sum(item["proposed_path_count"] for item in per_root_counts.values()),
-            "proposed_path_collision_count": collision_count,
-            "case_collision_count": collision_count,
+            "proposed_path_collision_count": exact_collision_count,
+            "sampled_collision_count": None,
+            "case_collision_count": case_collision_count,
+            "sampled_case_collision_count": None,
             "containment_failure_count": containment_failure_count,
             "inconsistent_mapping_count": self._inconsistent_mapping_count(proposed_bases),
             "processing_capped": processing_capped,
+            "collision_assessment_complete": True,
+            "collision_assessment_is_sampled": False,
+            "collision_checked_count": collision_checked_count,
             "sample_rows": {"global": global_samples, **dict(per_root_samples)},
             "per_root": per_root_counts,
             "query_count": len(self.db.query_log) - query_start,
+            "overlap_scope": "selected" if roots else "global",
         }
 
     def _source_checks(self, roots: Sequence[dict[str, Any]], filesystem_check_limit: int) -> dict[str, Any]:
         if not self.db.table_exists("files") or not roots:
             return {
-                "source_check_count": 0,
+                "source_assessment_complete": True,
+                "source_assessment_is_sampled": False,
+                "source_checked_count": 0,
                 "source_missing_count": 0,
+                "sampled_source_missing_count": 0,
                 "source_unreadable_count": 0,
+                "sampled_source_unreadable_count": 0,
                 "processing_capped": False,
                 "sample_rows": {"global": []},
                 "per_root": {},
@@ -752,9 +849,11 @@ class RelocationService:
                 ORDER BY file_id
                 LIMIT ?
                 """,
-                (root_id, row_limit),
+                (root_id, row_limit + 1),
             )
-            processing_capped = processing_capped or len(rows) >= row_limit
+            if len(rows) > row_limit:
+                processing_capped = True
+                rows = rows[:row_limit]
             for row in rows:
                 absolute_path = Path(str(row.get("absolute_path") or ""))
                 exists = absolute_path.exists()
@@ -779,9 +878,13 @@ class RelocationService:
                 if len(global_samples) < row_limit:
                     global_samples.append(sample)
         return {
-            "source_check_count": source_check_count,
-            "source_missing_count": source_missing_count,
-            "source_unreadable_count": source_unreadable_count,
+            "source_assessment_complete": not processing_capped,
+            "source_assessment_is_sampled": processing_capped,
+            "source_checked_count": source_check_count,
+            "source_missing_count": None if processing_capped else source_missing_count,
+            "sampled_source_missing_count": source_missing_count,
+            "source_unreadable_count": None if processing_capped else source_unreadable_count,
+            "sampled_source_unreadable_count": source_unreadable_count,
             "processing_capped": processing_capped,
             "sample_rows": {"global": global_samples, **per_root_samples},
             "per_root": per_root_counts,
@@ -800,24 +903,47 @@ class RelocationService:
         large_validation_threshold: int,
         allow_large_validation: bool,
     ) -> dict[str, Any]:
+        query_start = len(self.db.query_log)
         candidate_count = sum(int(root.get("registered_file_count") or 0) for root in roots)
         destination_root = Path(destination_path)
         destination_exists = destination_root.exists()
+        verify_hashes = bool(verify_hashes or verify_all_hashes)
+        row_limit = candidate_count if verify_all_hashes else max(1, min(int(filesystem_check_limit), MAX_FILESYSTEM_CHECK_LIMIT))
+        hash_sample_limit = max(1, min(int(hash_sample_limit), MAX_HASH_SAMPLE_LIMIT))
         if verify_all_hashes and candidate_count > large_validation_threshold and not allow_large_validation:
             return {
                 "destination_exists": destination_exists,
                 "destination_validation_requested": True,
                 "destination_validation_complete": False,
+                "destination_assessment_complete": False,
+                "destination_assessment_is_sampled": False,
                 "destination_checked_count": 0,
                 "destination_missing_count": None,
                 "destination_size_mismatch_count": None,
+                "destination_unreadable_count": None,
+                "destination_containment_failure_count": 0,
                 "destination_hash_checked_count": 0,
-                "destination_hash_match_count": 0,
-                "destination_hash_mismatch_count": 0,
+                "destination_hash_match_count": None,
+                "destination_hash_mismatch_count": None,
+                "destination_hash_unavailable_count": None,
                 "validation_is_sampled": False,
                 "processing_capped": True,
                 "sample_rows": [],
-                "query_count": 0,
+                "sampled_missing_count": 0,
+                "sampled_size_mismatch_count": 0,
+                "sampled_unreadable_count": 0,
+                "sampled_containment_failure_count": 0,
+                "sampled_hash_checked_count": 0,
+                "sampled_hash_match_count": 0,
+                "sampled_hash_mismatch_count": 0,
+                "sampled_hash_unavailable_count": 0,
+                "query_count": len(self.db.query_log) - query_start,
+                "destination_database_lookup_ms": 0.0,
+                "destination_filesystem_checks_ms": 0.0,
+                "destination_hashing_ms": 0.0,
+                "destination_database_lookup_queries": 0,
+                "destination_filesystem_checks_queries": 0,
+                "destination_hash_lookup_queries": 0,
                 "blocked_reasons": [
                     f"Full validation would exceed the large_validation_threshold of {large_validation_threshold}; pass allow_large_validation to continue."
                 ],
@@ -827,112 +953,285 @@ class RelocationService:
                 "destination_exists": False,
                 "destination_validation_requested": True,
                 "destination_validation_complete": False,
+                "destination_assessment_complete": False,
+                "destination_assessment_is_sampled": False,
                 "destination_checked_count": 0,
-                "destination_missing_count": 0,
-                "destination_size_mismatch_count": 0,
+                "destination_missing_count": None,
+                "destination_size_mismatch_count": None,
+                "destination_unreadable_count": None,
+                "destination_containment_failure_count": 0,
                 "destination_hash_checked_count": 0,
-                "destination_hash_match_count": 0,
-                "destination_hash_mismatch_count": 0,
+                "destination_hash_match_count": None,
+                "destination_hash_mismatch_count": None,
+                "destination_hash_unavailable_count": None,
                 "validation_is_sampled": False,
                 "processing_capped": False,
                 "sample_rows": [],
-                "query_count": 0,
+                "sampled_missing_count": 0,
+                "sampled_size_mismatch_count": 0,
+                "sampled_unreadable_count": 0,
+                "sampled_containment_failure_count": 0,
+                "sampled_hash_checked_count": 0,
+                "sampled_hash_match_count": 0,
+                "sampled_hash_mismatch_count": 0,
+                "sampled_hash_unavailable_count": 0,
+                "query_count": len(self.db.query_log) - query_start,
+                "destination_database_lookup_ms": 0.0,
+                "destination_filesystem_checks_ms": 0.0,
+                "destination_hashing_ms": 0.0,
+                "destination_database_lookup_queries": 0,
+                "destination_filesystem_checks_queries": 0,
+                "destination_hash_lookup_queries": 0,
             }
-        query_start = len(self.db.query_log)
-        row_limit = candidate_count if verify_all_hashes else max(1, min(int(filesystem_check_limit), MAX_FILESYSTEM_CHECK_LIMIT))
-        per_root_samples: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        global_samples: list[dict[str, Any]] = []
-        sample_rows: list[dict[str, Any]] = []
+
+        if len(roots) != 1:
+            return {
+                "destination_exists": destination_exists,
+                "destination_validation_requested": True,
+                "destination_validation_complete": False,
+                "destination_assessment_complete": False,
+                "destination_assessment_is_sampled": False,
+                "destination_checked_count": 0,
+                "destination_missing_count": None,
+                "destination_size_mismatch_count": None,
+                "destination_unreadable_count": None,
+                "destination_containment_failure_count": 0,
+                "destination_hash_checked_count": 0,
+                "destination_hash_match_count": None,
+                "destination_hash_mismatch_count": None,
+                "destination_hash_unavailable_count": None,
+                "validation_is_sampled": False,
+                "processing_capped": False,
+                "sample_rows": [],
+                "sampled_missing_count": 0,
+                "sampled_size_mismatch_count": 0,
+                "sampled_unreadable_count": 0,
+                "sampled_containment_failure_count": 0,
+                "sampled_hash_checked_count": 0,
+                "sampled_hash_match_count": 0,
+                "sampled_hash_mismatch_count": 0,
+                "sampled_hash_unavailable_count": 0,
+                "query_count": len(self.db.query_log) - query_start,
+                "destination_database_lookup_ms": 0.0,
+                "destination_filesystem_checks_ms": 0.0,
+                "destination_hashing_ms": 0.0,
+                "destination_database_lookup_queries": 0,
+                "destination_filesystem_checks_queries": 0,
+                "destination_hash_lookup_queries": 0,
+                "blocked_reasons": [
+                    "Destination validation accepts exactly one logical root. Use plan mode for multi-root inventories."
+                ],
+            }
+
+        root = roots[0]
+        root_id = str(root.get("root_id") or root.get("root_name") or "")
+        sample_limit = max(1, min(int(filesystem_check_limit), MAX_SAMPLE_LIMIT))
+        file_sql = """
+            SELECT file_id, path AS absolute_path, root_name, relative_path, parent_folder, filename,
+                   size_bytes, mtime_ns
+            FROM files
+            WHERE root_name = ?
+            ORDER BY file_id
+        """
+        offset = 0
+        destination_database_lookup_queries = 0
+        destination_filesystem_checks_queries = 0
+        destination_hash_lookup_queries = 0
+        destination_database_lookup_ms = 0.0
+        destination_filesystem_checks_ms = 0.0
+        destination_hashing_ms = 0.0
         destination_checked_count = 0
         destination_missing_count = 0
         destination_size_mismatch_count = 0
-        for root in roots:
-            root_id = str(root.get("root_id") or root.get("root_name") or "")
-            rows = self.db.fetch_all(
-                """
-                SELECT file_id, path AS absolute_path, root_name, relative_path, parent_folder, filename,
-                       size_bytes, mtime_ns
-                FROM files
-                WHERE root_name = ?
-                ORDER BY file_id
-                LIMIT ?
-                """,
-                (root_id, row_limit),
-            )
+        destination_unreadable_count = 0
+        destination_containment_failure_count = 0
+        hash_checked_count = 0
+        hash_match_count = 0
+        hash_mismatch_count = 0
+        hash_unavailable_count = 0
+        processing_capped = False
+        sample_rows: list[dict[str, Any]] = []
+        global_samples: list[dict[str, Any]] = []
+        per_root_samples: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        hash_budget = hash_sample_limit if verify_hashes and not verify_all_hashes else None
+        complete_rows = True
+
+        while True:
+            batch_limit = row_limit + 1 if not verify_all_hashes else max(1, min(512, row_limit))
+            phase = self._now()
+            rows = self.db.fetch_all(f"{file_sql} LIMIT ? OFFSET ?", (root_id, batch_limit, offset))
+            destination_database_lookup_ms += self._elapsed_ms(phase)
+            destination_database_lookup_queries += 1
+            if not rows:
+                break
+            if not verify_all_hashes and len(rows) > row_limit:
+                processing_capped = True
+                complete_rows = False
+                rows = rows[:row_limit]
+            if verify_all_hashes and len(rows) < batch_limit:
+                complete_rows = True
+            hash_candidates: list[dict[str, Any]] = []
             for row in rows:
                 relative_path = str(row.get("relative_path") or "")
-                destination_file = destination_root / relative_path
-                exists = destination_file.exists()
-                size_matches = exists and destination_file.is_file() and int(row.get("size_bytes") or 0) == destination_file.stat().st_size
-                if not exists:
-                    destination_missing_count += 1
-                elif not size_matches:
-                    destination_size_mismatch_count += 1
-                destination_checked_count += 1
                 sample = {
                     "file_id": row.get("file_id"),
                     "root_id": root_id,
                     "root_name": row.get("root_name") or root_id,
                     "relative_path": relative_path,
                     "source_absolute_path": row.get("absolute_path"),
-                    "destination_absolute_path": str(destination_file),
-                    "exists": exists,
-                    "size_matches": size_matches,
-                    "display_path": display_path(row.get("root_name"), relative_path, str(destination_file)),
+                    "destination_absolute_path": None,
+                    "exists": False,
+                    "readable": False,
+                    "size_matches": False,
+                    "containment_safe": False,
+                    "display_path": display_path(row.get("root_name"), relative_path, None),
                 }
-                per_root_samples[root_id].append(sample)
+                if not self._is_safe_relative_path(relative_path):
+                    destination_containment_failure_count += 1
+                    destination_unreadable_count += 1
+                    hash_unavailable_count += 1 if verify_hashes else 0
+                    sample_rows.append(sample)
+                    if len(global_samples) < sample_limit:
+                        global_samples.append(sample)
+                    if len(per_root_samples[root_id]) < sample_limit:
+                        per_root_samples[root_id].append(sample)
+                    destination_checked_count += 1
+                    continue
+
+                destination_file = destination_root / relative_path
+                fs_phase = self._now()
+                try:
+                    exists = destination_file.exists()
+                    is_regular = destination_file.is_file() if exists else False
+                    readable = bool(exists and is_regular and os.access(destination_file, os.R_OK))
+                    stat_info = destination_file.stat() if readable else None
+                except OSError:
+                    exists = False
+                    is_regular = False
+                    readable = False
+                    stat_info = None
+                destination_filesystem_checks_ms += self._elapsed_ms(fs_phase)
+                size_matches = bool(readable and stat_info and int(row.get("size_bytes") or 0) == stat_info.st_size)
+                if not exists:
+                    destination_missing_count += 1
+                elif not readable:
+                    destination_unreadable_count += 1
+                elif not size_matches:
+                    destination_size_mismatch_count += 1
+                destination_checked_count += 1
+                sample.update(
+                    {
+                        "destination_absolute_path": str(destination_file),
+                        "exists": exists,
+                        "readable": readable,
+                        "size_matches": size_matches,
+                        "containment_safe": True,
+                        "display_path": display_path(row.get("root_name"), relative_path, str(destination_file)),
+                    }
+                )
                 sample_rows.append(sample)
-                if len(global_samples) < row_limit:
+                if len(global_samples) < sample_limit:
                     global_samples.append(sample)
-        destination_hash_checked_count = 0
-        destination_hash_match_count = 0
-        destination_hash_mismatch_count = 0
-        hash_limit = 0
-        if verify_hashes and sample_rows:
-            hash_limit = len(sample_rows) if verify_all_hashes else min(int(hash_sample_limit), len(sample_rows))
-            ids = [int(row["file_id"]) for row in sample_rows[:hash_limit]]
-            placeholders = ",".join("?" for _ in ids)
-            expected_hash_rows = self.db.fetch_all(
-                f"""
-                SELECT file_id, hash_algorithm, content_hash, status
-                FROM asset_hashes
-                WHERE file_id IN ({placeholders})
-                """,
-                ids,
-            )
-            expected_by_file = {int(row["file_id"]): row for row in expected_hash_rows}
-            for sample in sample_rows[:hash_limit]:
-                expected = expected_by_file.get(int(sample["file_id"]))
-                if expected is None:
-                    destination_hash_mismatch_count += 1
-                    continue
-                expected_hash = _normalize_text(expected.get("content_hash"))
-                if not _is_valid_sha256(expected_hash):
-                    destination_hash_mismatch_count += 1
-                    continue
-                destination_hash_checked_count += 1
-                actual_hash = _sha256_file(Path(sample["destination_absolute_path"]))
-                if actual_hash.lower() == expected_hash.lower():
-                    destination_hash_match_count += 1
+                if len(per_root_samples[root_id]) < sample_limit:
+                    per_root_samples[root_id].append(sample)
+
+                if verify_hashes:
+                    if readable and size_matches:
+                        hash_candidates.append(
+                            {
+                                "file_id": row.get("file_id"),
+                                "destination_file": destination_file,
+                            }
+                        )
+                    else:
+                        hash_unavailable_count += 1
+
+            if verify_hashes and hash_candidates:
+                if hash_budget is not None and hash_budget <= 0:
+                    processing_capped = True
+                    complete_rows = False
+                    hash_unavailable_count += len(hash_candidates)
                 else:
-                    destination_hash_mismatch_count += 1
-        destination_validation_complete = destination_checked_count >= candidate_count and (
-            not verify_hashes or hash_limit >= len(sample_rows)
-        )
+                    candidate_ids = [int(item["file_id"]) for item in hash_candidates]
+                    query_phase = self._now()
+                    query_before = len(self.db.query_log)
+                    expected_rows = self._expected_sha256_rows(candidate_ids)
+                    destination_database_lookup_ms += self._elapsed_ms(query_phase)
+                    query_delta = len(self.db.query_log) - query_before
+                    destination_hash_lookup_queries += query_delta
+                    destination_database_lookup_queries += query_delta
+                    for candidate in hash_candidates:
+                        if hash_budget is not None and hash_budget <= 0:
+                            processing_capped = True
+                            complete_rows = False
+                            hash_unavailable_count += 1
+                            continue
+                        expected = expected_rows.get(int(candidate["file_id"]))
+                        if expected is None:
+                            hash_unavailable_count += 1
+                            continue
+                        expected_hash = _normalize_text(expected.get("content_hash"))
+                        if not _is_valid_sha256(expected_hash):
+                            hash_unavailable_count += 1
+                            continue
+                        try:
+                            hash_phase = self._now()
+                            actual_hash = _sha256_file(Path(str(candidate["destination_file"])))
+                            destination_hashing_ms += self._elapsed_ms(hash_phase)
+                        except (FileNotFoundError, PermissionError, OSError):
+                            hash_unavailable_count += 1
+                            continue
+                        hash_checked_count += 1
+                        if hash_budget is not None:
+                            hash_budget -= 1
+                        if actual_hash.lower() == expected_hash.lower():
+                            hash_match_count += 1
+                        else:
+                            hash_mismatch_count += 1
+
+            if not verify_all_hashes:
+                break
+            offset += len(rows)
+            if len(rows) < batch_limit:
+                break
+
+        destination_assessment_complete = complete_rows and destination_checked_count == candidate_count
+        hash_validation_complete = (not verify_hashes) or verify_all_hashes
+        destination_validation_complete = destination_assessment_complete and hash_validation_complete
+
         return {
             "destination_exists": True,
             "destination_validation_requested": True,
             "destination_validation_complete": destination_validation_complete,
+            "destination_assessment_complete": destination_assessment_complete,
+            "destination_assessment_is_sampled": not destination_assessment_complete,
             "destination_checked_count": destination_checked_count,
-            "destination_missing_count": destination_missing_count,
-            "destination_size_mismatch_count": destination_size_mismatch_count,
-            "destination_hash_checked_count": destination_hash_checked_count,
-            "destination_hash_match_count": destination_hash_match_count,
-            "destination_hash_mismatch_count": destination_hash_mismatch_count,
-            "validation_is_sampled": destination_checked_count < candidate_count or (verify_hashes and hash_limit < len(sample_rows)),
-            "processing_capped": destination_checked_count < candidate_count or (verify_hashes and hash_limit < len(sample_rows)),
+            "destination_missing_count": destination_missing_count if destination_assessment_complete else None,
+            "destination_size_mismatch_count": destination_size_mismatch_count if destination_assessment_complete else None,
+            "destination_unreadable_count": destination_unreadable_count if destination_assessment_complete else None,
+            "destination_containment_failure_count": destination_containment_failure_count,
+            "destination_hash_checked_count": hash_checked_count,
+            "destination_hash_match_count": hash_match_count if destination_validation_complete else None,
+            "destination_hash_mismatch_count": hash_mismatch_count if destination_validation_complete else None,
+            "destination_hash_unavailable_count": hash_unavailable_count if destination_validation_complete else None,
+            "validation_is_sampled": not destination_validation_complete,
+            "processing_capped": processing_capped,
             "sample_rows": global_samples,
+            "sampled_missing_count": destination_missing_count,
+            "sampled_size_mismatch_count": destination_size_mismatch_count,
+            "sampled_unreadable_count": destination_unreadable_count,
+            "sampled_containment_failure_count": destination_containment_failure_count,
+            "sampled_hash_checked_count": hash_checked_count,
+            "sampled_hash_match_count": hash_match_count,
+            "sampled_hash_mismatch_count": hash_mismatch_count,
+            "sampled_hash_unavailable_count": hash_unavailable_count,
             "query_count": len(self.db.query_log) - query_start,
+            "destination_database_lookup_ms": destination_database_lookup_ms,
+            "destination_filesystem_checks_ms": destination_filesystem_checks_ms,
+            "destination_hashing_ms": destination_hashing_ms,
+            "destination_database_lookup_queries": destination_database_lookup_queries,
+            "destination_filesystem_checks_queries": destination_filesystem_checks_queries,
+            "destination_hash_lookup_queries": destination_hash_lookup_queries,
         }
 
     def _stable_id_checks(self, root_id: str) -> dict[str, Any]:
@@ -1044,6 +1343,49 @@ class RelocationService:
             f"{text} NOT GLOB '*[^0-9A-Fa-f]*' AND LOWER(COALESCE({alias}.status, '')) = 'ok'"
         )
 
+    def _is_safe_relative_path(self, relative_path: str) -> bool:
+        text = str(relative_path or "").strip()
+        if not text:
+            return False
+        path = PureWindowsPath(text)
+        if path.is_absolute() or path.drive or path.root:
+            return False
+        return all(part != ".." for part in path.parts)
+
+    def _exact_destination_key(self, value: str) -> str:
+        return os.path.normpath(str(PureWindowsPath(str(value))))
+
+    def _case_destination_key(self, value: str) -> str:
+        return normalize_path_key(value)
+
+    def _expected_sha256_rows(self, file_ids: Sequence[int]) -> dict[int, dict[str, Any]]:
+        if not file_ids or not self.db.object_exists("asset_hashes", ("table", "view")):
+            return {}
+        rows_by_file: dict[int, dict[str, Any]] = {}
+        unique_ids = [int(file_id) for file_id in dict.fromkeys(int(file_id) for file_id in file_ids)]
+        chunk_size = 250
+        for start in range(0, len(unique_ids), chunk_size):
+            chunk = unique_ids[start : start + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self.db.fetch_all(
+                f"""
+                SELECT file_id, hash_algorithm, content_hash, size_bytes, source_mtime_ns, processed_at, status, error
+                FROM asset_hashes
+                WHERE file_id IN ({placeholders})
+                  AND LOWER(hash_algorithm) = 'sha256'
+                  AND LOWER(COALESCE(status, '')) = 'ok'
+                  AND content_hash IS NOT NULL
+                  AND TRIM(content_hash) <> ''
+                  AND length(TRIM(content_hash)) = 64
+                  AND TRIM(content_hash) NOT GLOB '*[^0-9A-Fa-f]*'
+                ORDER BY file_id
+                """,
+                chunk,
+            )
+            for row in rows:
+                rows_by_file[int(row["file_id"])] = row
+        return rows_by_file
+
 
 def collect_inventory(
     db: ReadOnlySQLite,
@@ -1092,9 +1434,27 @@ def render_markdown(inventory: dict[str, Any]) -> str:
         "exact_hash_missing_count",
         "exact_hash_invalid_count",
         "proposed_path_count",
+        "collision_assessment_complete",
+        "collision_assessment_is_sampled",
         "proposed_path_collision_count",
+        "sampled_collision_count",
         "case_collision_count",
+        "sampled_case_collision_count",
         "containment_failure_count",
+        "source_assessment_complete",
+        "source_assessment_is_sampled",
+        "source_checked_count",
+        "sampled_source_missing_count",
+        "sampled_source_unreadable_count",
+        "destination_assessment_complete",
+        "destination_assessment_is_sampled",
+        "destination_checked_count",
+        "destination_missing_count",
+        "destination_size_mismatch_count",
+        "destination_unreadable_count",
+        "destination_containment_failure_count",
+        "destination_hash_checked_count",
+        "destination_hash_unavailable_count",
     ):
         if key in inventory:
             lines.append(f"- {key}: `{inventory.get(key)}`")
@@ -1173,3 +1533,9 @@ def _sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
 
 def _normalize_text(value: Any) -> str:
     return str(value).strip() if value not in (None, "") else ""
+
+
+def _mapping_get(value: Any, key: str) -> Any:
+    if isinstance(value, Mapping):
+        return value.get(key)
+    return getattr(value, key, None)

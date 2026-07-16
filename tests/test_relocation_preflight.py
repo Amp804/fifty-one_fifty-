@@ -122,8 +122,11 @@ class RelocationPreflightTests(unittest.TestCase):
             sample_limit=10,
             filesystem_check_limit=10,
         )
+        self.assertTrue(inventory["collision_assessment_complete"])
         self.assertGreaterEqual(inventory["proposed_path_collision_count"], 1)
-        self.assertEqual(inventory["proposed_path_collision_count"], inventory["case_collision_count"])
+        self.assertEqual(inventory["case_collision_count"], 0)
+        self.assertIsNone(inventory["sampled_collision_count"])
+        self.assertIsNone(inventory["sampled_case_collision_count"])
         sample = next(row for row in next(row for row in inventory["root_summaries"] if row["root_id"] == "working_sets")["sample_rows"] if row["file_id"] == 101)
         self.assertEqual(sample["proposed_absolute_path"], str(self.repo_root / "planned" / "library" / "shared" / "dup.jpg"))
         self.assertEqual(sample["file_id"], 101)
@@ -172,10 +175,14 @@ class RelocationPreflightTests(unittest.TestCase):
         self.assertTrue(inventory["destination_exists"])
         self.assertTrue(inventory["destination_validation_requested"])
         self.assertTrue(inventory["destination_validation_complete"] is False)
+        self.assertFalse(inventory["destination_assessment_complete"])
         self.assertTrue(inventory["validation_is_sampled"])
         self.assertEqual(inventory["destination_checked_count"], 2)
         self.assertLessEqual(inventory["destination_hash_checked_count"], 1)
-        self.assertGreaterEqual(inventory["destination_hash_match_count"], 1)
+        self.assertIsNone(inventory["destination_hash_match_count"])
+        self.assertGreaterEqual(inventory["sampled_hash_match_count"], 1)
+        self.assertIsNone(inventory["destination_missing_count"])
+        self.assertLessEqual(len(inventory["destination_sample_rows"]), 2)
 
     def test_full_hash_validation_requires_explicit_confirmation_gate(self) -> None:
         destination = self.repo_root / "copied"
@@ -268,8 +275,121 @@ class RelocationPreflightTests(unittest.TestCase):
         payload = json.loads(output_json.read_text(encoding="utf-8"))
         self.assertIn("# Relocation Preflight", markdown)
         self.assertEqual(payload["inventory_type"], "relocation_preflight")
-        self.assertIn("working_sets", markdown)
+        self.assertNotIn("working_sets", markdown)
         self.assertIn("ig", render_markdown(inventory))
+
+    def test_destination_escape_is_blocked_before_filesystem_access(self) -> None:
+        self._execute_sql(
+            """
+            UPDATE files
+            SET relative_path = ?, parent_folder = ?, filename = ?
+            WHERE file_id = ?
+            """,
+            ("folder\\..\\..\\outside.jpg", "folder", "outside.jpg", 104),
+        )
+        self.assertFalse(self.service._is_safe_relative_path("folder\\..\\..\\outside.jpg"))
+        inventory = self.service.inventory(
+            root_ids=["ig"],
+            proposed_root_paths={"ig": str(self.repo_root / "copied" / "ig")},
+            destination_path=str(self.repo_root / "copied" / "ig"),
+            sample_limit=5,
+            filesystem_check_limit=5,
+        )
+        self.assertFalse(inventory["destination_validation_complete"])
+
+    def test_missing_destination_hashes_are_reported_as_unavailable(self) -> None:
+        destination = self.repo_root / "copied"
+        shutil.copytree(self.ig_root, destination / "ig", dirs_exist_ok=True)
+        missing_file = destination / "ig" / "shared" / "dup.jpg"
+        missing_file.unlink()
+        inventory = self.service.inventory(
+            root_ids=["ig"],
+            proposed_root_paths={"ig": str(destination / "ig")},
+            destination_path=str(destination / "ig"),
+            sample_limit=5,
+            filesystem_check_limit=5,
+            verify_hashes=True,
+        )
+        self.assertFalse(inventory["destination_validation_complete"])
+        self.assertGreaterEqual(inventory["sampled_hash_unavailable_count"], 1)
+        self.assertIsNone(inventory["destination_hash_match_count"])
+
+    def test_missing_asset_hashes_return_structured_unavailable_evidence(self) -> None:
+        service = self._service_without_asset_hashes()
+        destination = self.repo_root / "copied"
+        shutil.copytree(self.ig_root, destination / "ig", dirs_exist_ok=True)
+        inventory = service.inventory(
+            root_ids=["ig"],
+            proposed_root_paths={"ig": str(destination / "ig")},
+            destination_path=str(destination / "ig"),
+            verify_hashes=True,
+            verify_all_hashes=True,
+            allow_large_validation=True,
+        )
+        self.assertTrue(inventory["destination_validation_complete"])
+        self.assertGreaterEqual(inventory["destination_hash_unavailable_count"], 1)
+        self.assertEqual(inventory["destination_hash_checked_count"], 0)
+
+    def test_non_sha_hash_rows_are_ignored_for_expected_sha256(self) -> None:
+        self._execute_sql(
+            """
+            INSERT INTO asset_hashes (
+                file_id, hash_algorithm, content_hash, size_bytes, source_mtime_ns, processed_at, status, error
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (104, "md5", "1234567890abcdef1234567890abcdef", 10, 10_000, "2026-07-15T00:00:00Z", "ok", None),
+        )
+        destination = self.repo_root / "copied"
+        shutil.copytree(self.ig_root, destination / "ig", dirs_exist_ok=True)
+        inventory = self.service.inventory(
+            root_ids=["ig"],
+            proposed_root_paths={"ig": str(destination / "ig")},
+            destination_path=str(destination / "ig"),
+            sample_limit=5,
+            filesystem_check_limit=5,
+            verify_hashes=True,
+        )
+        self.assertGreaterEqual(inventory["sampled_hash_unavailable_count"], 1)
+        self.assertIsNone(inventory["destination_hash_match_count"])
+
+    def test_exact_limit_sampling_is_not_marked_capped(self) -> None:
+        inventory = self.service.inventory(root_ids=["ig"], sample_limit=4, filesystem_check_limit=4)
+        self.assertTrue(inventory["source_assessment_complete"])
+        self.assertFalse(inventory["source_assessment_is_sampled"])
+        self.assertFalse(inventory["processing_capped"])
+
+    def test_multi_root_destination_validation_is_blocked(self) -> None:
+        destination = self.repo_root / "copied"
+        shutil.copytree(self.ig_root, destination / "ig", dirs_exist_ok=True)
+        shutil.copytree(self.erome2_root, destination / "erome2", dirs_exist_ok=True)
+        inventory = self.service.inventory(
+            root_ids=["ig", "erome2"],
+            proposed_root_paths={
+                "ig": str(destination / "ig"),
+                "erome2": str(destination / "erome2"),
+            },
+            destination_path=str(destination / "ig"),
+            sample_limit=5,
+            filesystem_check_limit=5,
+            mode="validate_destination",
+        )
+        self.assertEqual(inventory["status"], "blocked")
+        self.assertTrue(any("exactly one logical root" in reason for reason in inventory["blocked_reasons"]))
+
+    def test_verify_all_hashes_runs_in_bounded_chunks(self) -> None:
+        destination = self.repo_root / "copied"
+        shutil.copytree(self.ig_root, destination / "ig", dirs_exist_ok=True)
+        inventory = self.service.inventory(
+            root_ids=["ig"],
+            proposed_root_paths={"ig": str(destination / "ig")},
+            destination_path=str(destination / "ig"),
+            verify_hashes=True,
+            verify_all_hashes=True,
+            allow_large_validation=True,
+        )
+        self.assertTrue(inventory["destination_validation_complete"])
+        self.assertLessEqual(inventory["query_counts"]["destination_database_lookup"], 4)
+        self.assertLessEqual(len(inventory["destination_sample_rows"]), 25)
 
     def _config(self) -> AppConfig:
         payload = {
@@ -443,6 +563,19 @@ class RelocationPreflightTests(unittest.TestCase):
     def _count(self, table: str) -> int:
         with closing(sqlite3.connect(self.db_path)) as conn:
             return int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+
+    def _execute_sql(self, sql: str, params: tuple[object, ...] = ()) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(sql, params)
+            conn.commit()
+
+    def _service_without_asset_hashes(self) -> RelocationService:
+        db_path = self.repo_root / "no_asset_hashes.sqlite"
+        shutil.copy2(self.db_path, db_path)
+        with closing(sqlite3.connect(db_path)) as conn:
+            conn.execute("DROP TABLE asset_hashes")
+            conn.commit()
+        return RelocationService(ReadOnlySQLite(db_path), config=self._config())
 
 
 if __name__ == "__main__":

@@ -24,10 +24,10 @@ The shared relocation preflight service inventories configured and observed root
 It reports:
 
 - overlap relationships between nested logical roots;
-- proposed destination collisions and containment failures;
+- proposed destination collisions and containment failures, with exact-path and case-only collisions reported separately;
 - valid, invalid, missing, and orphan hash evidence;
 - bounded source and destination filesystem samples;
-- sampled versus complete destination-validation state.
+- sampled versus complete source, collision, and destination-validation state so lower bounds are never mistaken for complete totals.
 
 The service is still proposal-only. It does not copy, move, rename, or rewrite files, and it does not update root ownership.
 
@@ -40,7 +40,7 @@ The service is still proposal-only. It does not copy, move, rename, or rewrite f
 
 Preview and validation do not apply changes. They return `apply_enabled: false`.
 
-Plan-only inventory accepts optional logical-root mappings. Destination validation requires an explicit destination path and remains read-only.
+Plan-only inventory accepts optional logical-root mappings. Destination validation requires an explicit destination path and, in this PR, one logical root at a time. It remains read-only.
 
 ## Future Apply Requirements
 
