@@ -74,7 +74,7 @@ $env:PYTHONPATH = "G:\Programs\library_manager\src"
 python -m unittest discover -s tests
 ```
 
-Latest local result: 205 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-15 controlled exact SHA-256 persistence correction pass. The read-only controlled hash-persistence smoke succeeded against `erome_new/black\\New black\\Drekacakez -`, the production `asset_hashes` rows remained unchanged during dry-run validation, and the read-only model pipeline inventory smoke still classifies pose as historical/quarantined rather than an active workflow stage.
+Latest local result: 205 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-15 controlled exact SHA-256 persistence correction pass. The read-only controlled hash-persistence smoke succeeded against `erome_new/black\\New black\\Drekacakez -`, the production `asset_hashes` rows remained unchanged during dry-run validation, and the read-only model pipeline inventory smoke still classifies pose as historical/quarantined rather than an active workflow stage. After PR #20 merged, the owner ran the gated production apply for registered file IDs `715250` through `715259`: 10 SHA-256 rows were inserted with zero conflicts, the final idempotency check passed, and exact-hash coverage reached 715,259 of 715,259 registered files. The local apply report is `reports\\hash_persistence\\drekacakez_20260715_220711_apply.md`.
 
 ## Local Service
 
