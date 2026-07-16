@@ -323,16 +323,20 @@ Rerun the hash dry run. A completed batch should report zero proposed inserts, a
 
 ## Known Drekacakez batch
 
-As last verified before PR #20 was merged:
+This one-time batch was completed successfully on 2026-07-15:
 
 - root ID: `erome_new`
 - relative path: `black\New black\Drekacakez -`
 - registered file IDs: `715250` through `715259`
 - registered files: 10
-- persisted SHA-256 rows for these IDs: 0
-- dry-run conflicts: 0
+- persisted SHA-256 rows for these IDs: 10
+- apply result: `status=ok`, `inserted_count=10`, `database_written=true`
+- conflicts: 0
+- final idempotency verification: passed
+- production exact-hash coverage after the operation: 715,259 of 715,259 registered files
+- local apply report: `reports\hash_persistence\drekacakez_20260715_220711_apply.md`
 
-This is historical operator evidence, not a substitute for a fresh dry run. Before apply, verify that the live state is still ten candidates, ten matching requested IDs, ten proposed inserts or ten already-present rows, and zero conflicts.
+This is historical operator evidence, not a substitute for inspecting current state. The command below is now an idempotent verification command: it should report ten already-present hashes, zero proposed inserts, zero conflicts, and `database_written=false`.
 
 ```powershell
 cd G:\Programs\library_manager
@@ -354,7 +358,31 @@ $hashOperationId = "hash_drekacakez_$(Get-Date -Format yyyyMMdd_HHmmss)"
   --summary
 ```
 
-Do not paste the apply flag onto this command automatically. Review the new Markdown report, stop the API, create a fresh SQLite backup, and then use the documented hash-apply command.
+Do not add the apply flag when the verification already reports all ten hashes as present.
+
+## When the UI is running
+
+The future UI should call the same API/service contracts documented here. The UI does not replace SQLite, the controlled writers, or this runbook.
+
+Keep these commands because they provide:
+
+- a recovery path when the UI is unavailable;
+- a way to inspect raw API and CLI behavior;
+- repeatable dry runs before controlled writes;
+- exact report generation for troubleshooting;
+- a handoff contract for future agents;
+- a way to verify that the UI is sending the intended root, scope, IDs, and confirmation fields.
+
+The UI should preserve the same sequence:
+
+1. preflight or estimate;
+2. human-readable preview;
+3. explicit confirmation;
+4. controlled API apply;
+5. idempotency verification;
+6. durable report or operation evidence.
+
+The CLI remains the operator fallback. Do not remove CLI support merely because equivalent UI controls become available.
 
 ## What registration does not do
 
