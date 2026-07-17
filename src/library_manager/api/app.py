@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from fastapi import FastAPI
+from fastapi.exception_handlers import request_validation_exception_handler as fastapi_request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 import uvicorn
@@ -34,7 +35,9 @@ def create_app() -> FastAPI:
     )
 
     @app.exception_handler(RequestValidationError)
-    async def request_validation_exception_handler(_request, exc: RequestValidationError):
+    async def search_request_validation_exception_handler(request, exc: RequestValidationError):
+        if request.url.path != "/search/execute":
+            return await fastapi_request_validation_exception_handler(request, exc)
         messages = []
         for error in exc.errors():
             location = ".".join(str(part) for part in error.get("loc", ()) if part != "body")

@@ -16,7 +16,7 @@ POST /search/execute
 GET /search/review/{search_id}.html
 ```
 
-`GET /search/capabilities` returns a deterministic capability registry with common request criteria, mode-specific request options, hard caps, and read-only safety notes. The response distinguishes the larger registry from the smaller `execution_modes` list, which is the authoritative set of callable Track A search modes. Each capability includes `execution_supported`, `execution_state`, and a mode-level `request_contract`. `GET /search/execute/{search_id}` and `POST /search/execute` use the same search executor and the same normalization rules. The POST body accepts `search_id` or `search_mode`, `profile`, root/path/folder/tag criteria, anchor inputs where required, limits, and the existing Track A mode options.
+`GET /search/capabilities` returns a deterministic capability registry with common request criteria, mode-specific request options, hard caps, and read-only safety notes. The response distinguishes the larger registry from the smaller `execution_modes` list, which is the authoritative set of callable Track A search modes. Each capability includes `execution_supported`, `execution_state`, and a mode-level `request_contract`. Registry entries with `execution_supported=false` are historical, informational, or deferred records and must not be passed to the executor. `GET /search/execute/{search_id}` and `POST /search/execute` use the same search executor and the same normalization rules. The POST body accepts `search_id` or `search_mode`, `profile`, root/path/folder/tag criteria, anchor inputs where required, limits, and the existing Track A mode options.
 
 Both execution endpoints use the standard API envelope except the `.html` endpoint, which returns a metadata-only review table. The HTML review output shows paths, IDs, scores, thresholds, and reasons. It does not serve, copy, move, delete, rewrite, or modify source images.
 
@@ -171,6 +171,8 @@ Write an HTML report only when explicitly requested with `tools\run_search_capab
 `outfit_similarity_search` uses exact cosine over `region_embeddings` joined to `image_regions`, but only for person/body/outfit-style region types. It blocks rather than using face-region embeddings as outfit evidence.
 
 `pose_similarity_search` is inventoried for historical reference but is deferred as an execution mode. Track A does not synthesize similarity from pose labels, does not estimate pose similarity, does not treat pose tables as trusted completion evidence, and does not run pose jobs.
+
+Similarity-capable modes express anchor requirements as `anchor_input.required=true` plus a one-of list of accepted inputs. They require either `anchor_file_id` or `anchor_path`, not both. Unsupported mode-specific POST fields are blocked before execution so the request contract and the validator remain aligned.
 
 `body_framing_search` reads stored `pose_derived_person_metrics` scores and flags.
 

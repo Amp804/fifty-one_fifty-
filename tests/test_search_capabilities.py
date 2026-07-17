@@ -33,6 +33,20 @@ class SearchCapabilityInventoryTests(unittest.TestCase):
         self.assertTrue(data["query_only"])
         self.assertGreaterEqual(data["summary"]["capability_count"], 70)
         self.assertEqual(data["registry_capability_count"], data["summary"]["capability_count"])
+        self.assertEqual(
+            data["execution_modes"],
+            [
+                "global_image_similarity_search",
+                "outfit_similarity_search",
+                "setting_similarity_search",
+                "body_framing_search",
+                "person_bbox_search",
+                "full_body_candidate_search",
+                "body_crop_candidate_search",
+                "watermark_filter",
+                "label_propagation_queue",
+            ],
+        )
         self.assertEqual(data["execution_mode_count"], len(data["execution_modes"]))
         self.assertEqual(data["summary"]["execution_mode_count"], data["execution_mode_count"])
         self.assertIn("pose_similarity_search", {item["id"] for item in data["capabilities"]})
@@ -75,6 +89,8 @@ class SearchCapabilityInventoryTests(unittest.TestCase):
         self.assertFalse(items["pose_similarity_search"]["request_contract"]["can_estimate_without_scoring"])
         self.assertFalse(items["pose_similarity_search"]["request_contract"]["supports_large_search_preflight"])
         self.assertIn("pose similarity", items["pose_similarity_search"]["execution_reason"].lower())
+        self.assertTrue(items["watermark_filter"]["request_contract"]["can_estimate_without_scoring"])
+        self.assertTrue(items["watermark_filter"]["request_contract"]["supports_large_search_preflight"])
 
     def test_tag_audit_capabilities_reflect_missing_fixture_schema(self) -> None:
         items = self._capabilities_by_id()
@@ -88,6 +104,7 @@ class SearchCapabilityInventoryTests(unittest.TestCase):
         self.assertEqual(similarity["anchor_input"], {"required": True, "one_of": ["anchor_file_id", "anchor_path"]})
         self.assertIn("anchor_file_id", similarity["request_options"])
         self.assertIn("anchor_path", similarity["request_options"])
+        self.assertNotIn("required_anchor_inputs", similarity)
 
     def test_inventory_uses_read_only_queries(self) -> None:
         before = self.db.fetch_one("SELECT COUNT(*) AS n FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")["n"]

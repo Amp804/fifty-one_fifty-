@@ -154,7 +154,7 @@ Invoke-RestMethod `
 ```
 
 Use `GET /search/capabilities` when you want a deterministic summary of supported modes, common criteria, hard caps, and large-search preflight behavior before making a request.
-Use the response's `execution_modes` list and each mode's `request_contract` when choosing a callable search. The broader registry includes historical and deferred entries such as pose that are not active execution modes.
+Use the response's `execution_modes` list and each mode's `request_contract` when choosing a callable search. The broader registry includes historical and deferred entries such as pose that are not active execution modes, and `execution_supported=false` entries should be treated as informational only.
 
 ## Relocation preflight
 

@@ -218,6 +218,17 @@ def execute_post(body: SearchExecuteBody):
             errors=[{"code": "unknown_search_mode", "message": f"Unknown search capability: {search_id}"}],
         )
 
+    if not capability.get("execution_supported"):
+        return envelope(
+            _non_executable_search_request(body, capability),
+            errors=[
+                {
+                    "code": "search_mode_not_executable",
+                    "message": capability.get("execution_reason") or f"Search mode {search_id} is not executable in Track A",
+                }
+            ],
+        )
+
     validation_errors = _validate_search_execute_body(body, capability)
     if validation_errors:
         return envelope(
@@ -397,7 +408,8 @@ def _validate_search_execute_body(body: SearchExecuteBody, capability: dict[str,
     if search_id and search_mode and search_id != search_mode:
         errors.append({"code": "invalid_request", "message": "search_id and search_mode must match when both are supplied"})
     if capability is not None:
-        allowed = set(capability.get("request_contract", {}).get("request_options") or ())
+        request_contract = capability.get("request_contract") or {}
+        allowed = set(request_contract.get("request_options") or ())
         allowed.update({"search_id", "search_mode", "profile", "export_manifest"})
         unsupported = sorted(field for field in body.model_fields_set if field not in allowed)
         if unsupported:
@@ -405,6 +417,14 @@ def _validate_search_execute_body(body: SearchExecuteBody, capability: dict[str,
                 {
                     "code": "unsupported_request_option",
                     "message": f"Unsupported request option(s) for {search_id or search_mode or 'unknown_search'}: {', '.join(unsupported)}",
+                }
+            )
+        anchor_input = request_contract.get("anchor_input") or {}
+        if anchor_input.get("required") and not (body.anchor_file_id is not None or body.anchor_path):
+            errors.append(
+                {
+                    "code": "missing_required_anchor",
+                    "message": "anchor_file_id or anchor_path is required for this search mode",
                 }
             )
     return errors
@@ -490,3 +510,18 @@ def _blocked_search_request(body: SearchExecuteBody, reasons: list[str]) -> dict
         "suggestions": [],
         "timing_ms": {"total": 0.0},
     }
+
+
+def _non_executable_search_request(body: SearchExecuteBody, capability: dict[str, Any]) -> dict[str, Any]:
+    request_contract = capability.get("request_contract") or {}
+    search_id = (body.search_id or body.search_mode or "unknown_search").strip() or "unknown_search"
+    execution_state = capability.get("execution_state") or "not_implemented"
+    execution_reason = capability.get("execution_reason") or f"Search mode {search_id} is not executable in Track A"
+    payload = _blocked_search_request(body, [execution_reason])
+    payload["search_id"] = search_id
+    payload["execution_state"] = execution_state
+    payload["execution_reason"] = execution_reason
+    payload["would_run"] = False
+    payload["would_exceed_threshold"] = False
+    payload["request_contract"] = request_contract
+    return payload

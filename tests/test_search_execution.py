@@ -122,14 +122,35 @@ class SearchExecutionTests(unittest.TestCase):
             "large_search_threshold",
             "allow_large_search",
         ])
+        self.assertEqual(
+            data["request_contract"]["common_request_options"],
+            [
+                "root_id",
+                "root_ids",
+                "path_filter",
+                "folder_filter",
+                "include_tags",
+                "include_all_tags",
+                "include_any_tags",
+                "exclude_tags",
+                "limit",
+                "offset",
+                "estimate_only",
+                "large_search_threshold",
+                "allow_large_search",
+                "export_manifest",
+            ],
+        )
         self.assertEqual(data["request_contract"]["hard_caps"]["limit"], 100)
         self.assertEqual(data["request_contract"]["hard_caps"]["candidate_limit"], 10_000)
         similarity = next(item for item in data["capabilities"] if item["id"] == "global_image_similarity_search")
         self.assertTrue(similarity["request_contract"]["can_estimate_without_scoring"])
-        self.assertEqual(similarity["request_contract"]["required_anchor_inputs"], ["anchor_file_id", "anchor_path"])
+        self.assertEqual(similarity["request_contract"]["anchor_input"], {"required": True, "one_of": ["anchor_file_id", "anchor_path"]})
+        self.assertNotIn("required_anchor_inputs", similarity["request_contract"])
         self.assertIn("anchor_file_id", similarity["request_contract"]["request_options"])
         self.assertIn("include_tags", similarity["request_contract"]["request_options"])
         self.assertTrue(similarity["request_contract"]["read_only"])
+        self.assertTrue(data["request_contract"]["execution_modes"])
 
     def test_post_and_get_search_requests_normalize_to_the_same_parameters(self) -> None:
         self._seed_search_criteria_fixture()
@@ -244,6 +265,67 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertEqual(data["suggestions"], [])
         self.assertTrue(any("large_search_threshold" in reason for reason in data["blocked_reasons"]))
 
+    def test_non_executable_registry_capability_is_blocked_before_execute_search(self) -> None:
+        client = TestClient(create_app())
+        with mock.patch("library_manager.api.search.execute_search", side_effect=AssertionError("execute_search should not run")):
+            response = client.post(
+                "/search/execute",
+                json={
+                    "profile": "fixture",
+                    "search_mode": "pose_similarity_search",
+                    "limit": 5,
+                },
+            )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertFalse(payload["ok"])
+        data = payload["data"]
+        self.assertEqual(data["status"], "blocked")
+        self.assertEqual(data["execution_state"], "deferred")
+        self.assertFalse(data["would_run"])
+        self.assertTrue(any(error["code"] == "search_mode_not_executable" for error in payload["errors"]))
+        self.assertTrue(any("pose similarity" in reason.lower() for reason in data["blocked_reasons"]))
+
+    def test_known_not_implemented_registry_capability_is_blocked_before_execute_search(self) -> None:
+        client = TestClient(create_app())
+        with mock.patch("library_manager.api.search.execute_search", side_effect=AssertionError("execute_search should not run")):
+            response = client.post(
+                "/search/execute",
+                json={
+                    "profile": "fixture",
+                    "search_mode": "compatible_face_search",
+                    "limit": 5,
+                },
+            )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertFalse(payload["ok"])
+        data = payload["data"]
+        self.assertEqual(data["status"], "blocked")
+        self.assertEqual(data["execution_state"], "not_implemented")
+        self.assertFalse(data["would_run"])
+        self.assertTrue(any(error["code"] == "search_mode_not_executable" for error in payload["errors"]))
+
+    def test_missing_required_similarity_anchor_blocks_before_execute_search(self) -> None:
+        client = TestClient(create_app())
+        with mock.patch("library_manager.api.search.execute_search", side_effect=AssertionError("execute_search should not run")):
+            response = client.post(
+                "/search/execute",
+                json={
+                    "profile": "fixture",
+                    "search_mode": "global_image_similarity_search",
+                    "candidate_limit": 10,
+                    "limit": 5,
+                },
+            )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertFalse(payload["ok"])
+        data = payload["data"]
+        self.assertEqual(data["status"], "blocked")
+        self.assertFalse(data["would_run"])
+        self.assertTrue(any(error["code"] == "missing_required_anchor" for error in payload["errors"]))
+
     def test_post_allow_large_search_permits_bounded_execution(self) -> None:
         self._seed_large_tag_pool()
         client = TestClient(create_app())
@@ -267,15 +349,15 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertEqual(data["warnings"], [])
         self.assertEqual(data["suggestions"], [])
 
-    def test_unsupported_mode_specific_post_fields_block_before_execute_search(self) -> None:
+    def test_person_bbox_distinct_files_is_blocked_before_execute_search(self) -> None:
         client = TestClient(create_app())
         with mock.patch("library_manager.api.search.execute_search", side_effect=AssertionError("execute_search should not run")):
             response = client.post(
                 "/search/execute",
                 json={
                     "profile": "fixture",
-                    "search_mode": "body_crop_candidate_search",
-                    "anchor_file_id": 101,
+                    "search_mode": "person_bbox_search",
+                    "distinct_files": True,
                     "limit": 5,
                 },
             )
@@ -284,7 +366,61 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertFalse(payload["ok"])
         self.assertEqual(payload["data"]["status"], "blocked")
         self.assertTrue(any(error["code"] == "unsupported_request_option" for error in payload["errors"]))
-        self.assertTrue(any("anchor_file_id" in reason for reason in payload["data"]["blocked_reasons"]))
+        self.assertTrue(any("distinct_files" in reason for reason in payload["data"]["blocked_reasons"]))
+
+    def test_body_crop_distinct_files_is_accepted(self) -> None:
+        client = TestClient(create_app())
+        with mock.patch("library_manager.api.search.execute_search") as mocked_execute:
+            mocked_execute.return_value = {
+                "search_id": "body_crop_candidate_search",
+                "status": "ok",
+                "read_only": True,
+                "database_written": False,
+                "returned": 0,
+                "scanned": 0,
+                "would_run": True,
+                "would_exceed_threshold": False,
+                "criteria": {},
+                "results": [],
+                "blocked_reasons": [],
+                "warnings": [],
+                "suggestions": [],
+                "timing_ms": {"total": 0.0},
+            }
+            response = client.post(
+                "/search/execute",
+                json={
+                    "profile": "fixture",
+                    "search_mode": "body_crop_candidate_search",
+                    "distinct_files": True,
+                    "limit": 5,
+                },
+            )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertTrue(payload["ok"])
+        self.assertTrue(mocked_execute.called)
+
+    def test_global_image_similarity_region_types_are_blocked_before_execute_search(self) -> None:
+        client = TestClient(create_app())
+        with mock.patch("library_manager.api.search.execute_search", side_effect=AssertionError("execute_search should not run")):
+            response = client.post(
+                "/search/execute",
+                json={
+                    "profile": "fixture",
+                    "search_mode": "global_image_similarity_search",
+                    "anchor_file_id": 101,
+                    "candidate_limit": 10,
+                    "region_types": ["upper_body"],
+                    "limit": 5,
+                },
+            )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["data"]["status"], "blocked")
+        self.assertTrue(any(error["code"] == "unsupported_request_option" for error in payload["errors"]))
+        self.assertTrue(any("region_types" in reason for reason in payload["data"]["blocked_reasons"]))
 
     def test_unknown_extra_post_fields_are_rejected_structurally(self) -> None:
         client = TestClient(create_app())
@@ -303,6 +439,15 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertFalse(payload["ok"])
         self.assertEqual(payload["data"]["status"], "blocked")
         self.assertTrue(any(error["code"] == "invalid_request" for error in payload["errors"]))
+
+    def test_unrelated_endpoint_validation_is_not_rewritten_as_search_response(self) -> None:
+        client = TestClient(create_app())
+        response = client.post("/ingestion/preflight?profile=fixture", json={})
+        self.assertEqual(response.status_code, 422)
+        payload = response.json()
+        self.assertIn("detail", payload)
+        self.assertNotIn("would_run", payload)
+        self.assertNotIn("scanned", payload)
 
     def test_invalid_post_requests_do_not_execute_scoring(self) -> None:
         client = TestClient(create_app())

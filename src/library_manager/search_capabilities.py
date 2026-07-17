@@ -36,17 +36,6 @@ COMMON_REQUEST_OPTIONS = (
     "exclude_tags",
     "limit",
     "offset",
-    "candidate_limit",
-    "require_file_exists",
-    "include_missing_files",
-    "diversify_by_folder",
-    "diversify_by_person",
-    "unassigned_only",
-    "distinct_files",
-    "exclude_truncated",
-    "usable_for_embedding_only",
-    "min_crop_width",
-    "min_crop_height",
     "estimate_only",
     "large_search_threshold",
     "allow_large_search",
@@ -82,6 +71,7 @@ ESTIMATABLE_EXECUTION_MODES = frozenset(
         "person_bbox_search",
         "full_body_candidate_search",
         "body_crop_candidate_search",
+        "watermark_filter",
         "label_propagation_queue",
     }
 )
@@ -311,20 +301,27 @@ def referenced_objects() -> set[str]:
 SIMILARITY_REQUEST_OPTIONS = (
     "anchor_file_id",
     "anchor_path",
+    "candidate_limit",
     "min_similarity",
     "max_similarity",
+    "require_file_exists",
+    "include_missing_files",
+    "diversify_by_folder",
+    "diversify_by_person",
+    "unassigned_only",
 )
 
 BODY_REGION_REQUEST_OPTIONS = (
+    "candidate_limit",
     "region_type",
     "region_types",
+    "diversify_by_folder",
+    "diversify_by_person",
     "exclude_truncated",
     "usable_for_embedding_only",
     "min_crop_width",
     "min_crop_height",
     "distinct_files",
-    "diversify_by_folder",
-    "diversify_by_person",
 )
 
 QUALITY_REQUEST_OPTIONS = (
@@ -334,7 +331,11 @@ QUALITY_REQUEST_OPTIONS = (
 
 LABEL_QUEUE_REQUEST_OPTIONS = (
     "seed_tag",
+    "candidate_limit",
     "min_similarity",
+    "diversify_by_folder",
+    "diversify_by_person",
+    "unassigned_only",
 )
 
 COMMON_FILTER_REQUEST_OPTIONS = (
@@ -401,7 +402,6 @@ def capability_request_contract(spec: CapabilitySpec) -> dict[str, Any]:
             "required": anchor_required,
             "one_of": ["anchor_file_id", "anchor_path"] if anchor_required else [],
         },
-        "required_anchor_inputs": ["anchor_file_id", "anchor_path"] if anchor_required else [],
         "execution_supported": execution_supported,
         "execution_state": "deferred" if spec.id in DEFERRED_EXECUTION_MODES else ("available" if execution_supported else "not_implemented"),
         "execution_reason": _execution_reason(spec, STATUS_AVAILABLE if execution_supported else STATUS_BLOCKED),
