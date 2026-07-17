@@ -441,6 +441,10 @@ def _validate_origin(value: str) -> str:
         raise ValueError("CORS origins must be explicit localhost origins")
     if parsed.username or parsed.password:
         raise ValueError("CORS origins must be explicit localhost origins")
+    if parsed.params or parsed.query or parsed.fragment:
+        raise ValueError("CORS origins must be explicit localhost origins")
+    if parsed.path not in {"", "/"}:
+        raise ValueError("CORS origins must be explicit localhost origins")
     hostname = (parsed.hostname or "").lower()
     if hostname not in {"localhost", "127.0.0.1", "::1"}:
         raise ValueError("CORS origins must be explicit localhost origins")

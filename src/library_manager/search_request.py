@@ -51,12 +51,10 @@ class SearchRequestBase(BaseModel):
     min_crop_height: int | None = Field(default=None, ge=0)
 
     def resolved_search_id(self) -> str:
-        search_id = (self.search_id or self.search_mode or "").strip()
-        if self.search_id and self.search_mode and self.search_id != self.search_mode:
-            raise ValueError("search_id and search_mode must match when both are supplied")
-        if not search_id:
-            raise ValueError("search_id or search_mode is required")
-        return search_id
+        resolved, error = resolve_search_identifier(self.search_id, self.search_mode)
+        if error is not None:
+            raise ValueError(error)
+        return resolved
 
     def to_options(
         self,
@@ -127,12 +125,11 @@ class LibrarySearchExecuteSmallBody(SearchRequestBase):
 
 def validate_search_request(body: SearchRequestBase, capability: dict[str, Any] | None = None) -> list[dict[str, str]]:
     errors: list[dict[str, str]] = []
-    search_id = (body.search_id or "").strip()
-    search_mode = (body.search_mode or "").strip()
-    if not search_id and not search_mode:
-        errors.append({"code": "invalid_request", "message": "search_id or search_mode is required"})
-    if search_id and search_mode and search_id != search_mode:
-        errors.append({"code": "invalid_request", "message": "search_id and search_mode must match when both are supplied"})
+    resolved_search_id, search_error = resolve_search_identifier(body.search_id, body.search_mode)
+    search_id = _normalize_search_identifier(body.search_id) or ""
+    search_mode = _normalize_search_identifier(body.search_mode) or ""
+    if search_error is not None:
+        errors.append({"code": "invalid_request", "message": search_error})
     if capability is not None:
         request_contract = capability.get("request_contract") or {}
         allowed = set(request_contract.get("request_options") or ())
@@ -152,7 +149,7 @@ def validate_search_request(body: SearchRequestBase, capability: dict[str, Any] 
             errors.append(
                 {
                     "code": "unsupported_request_option",
-                    "message": f"Unsupported request option(s) for {search_id or search_mode or 'unknown_search'}: {', '.join(unsupported)}",
+                    "message": f"Unsupported request option(s) for {resolved_search_id or search_id or search_mode or 'unknown_search'}: {', '.join(unsupported)}",
                 }
             )
         anchor_input = request_contract.get("anchor_input") or {}
@@ -184,3 +181,21 @@ def build_search_options(
         estimate_only=estimate_only,
         large_search_threshold=large_search_threshold,
     )
+
+
+def resolve_search_identifier(search_id: str | None, search_mode: str | None) -> tuple[str | None, str | None]:
+    normalized_search_id = _normalize_search_identifier(search_id)
+    normalized_search_mode = _normalize_search_identifier(search_mode)
+    if normalized_search_id and normalized_search_mode and normalized_search_id != normalized_search_mode:
+        return None, "search_id and search_mode must match when both are supplied"
+    resolved = normalized_search_id or normalized_search_mode
+    if not resolved:
+        return None, "search_id or search_mode is required"
+    return resolved, None
+
+
+def _normalize_search_identifier(value: str | None) -> str | None:
+    if value is None:
+        return None
+    normalized = value.strip()
+    return normalized or None

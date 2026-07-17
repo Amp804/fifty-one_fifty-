@@ -461,6 +461,91 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertTrue(any("search_id or search_mode is required" in reason for reason in data["blocked_reasons"]))
         self.assertTrue(any(error["code"] == "invalid_request" for error in payload["errors"]))
 
+    def test_post_search_id_and_search_mode_whitespace_normalize_consistently(self) -> None:
+        self._seed_search_criteria_fixture()
+        client = TestClient(create_app())
+        valid_result = {
+            "search_id": "body_crop_candidate_search",
+            "status": "ok",
+            "read_only": True,
+            "database_written": False,
+            "returned": 0,
+            "scanned": 0,
+            "would_run": True,
+            "would_exceed_threshold": False,
+            "criteria": {},
+            "results": [],
+            "blocked_reasons": [],
+            "warnings": [],
+            "suggestions": [],
+            "timing_ms": {"total": 0.0},
+        }
+        for body, should_execute, expected_status in (
+            (
+                {
+                    "profile": "fixture",
+                    "search_id": "   ",
+                    "search_mode": "body_crop_candidate_search",
+                    "limit": 5,
+                },
+                True,
+                "ok",
+            ),
+            (
+                {
+                    "profile": "fixture",
+                    "search_id": "body_crop_candidate_search",
+                    "search_mode": "   ",
+                    "limit": 5,
+                },
+                True,
+                "ok",
+            ),
+            (
+                {
+                    "profile": "fixture",
+                    "search_id": " body_crop_candidate_search ",
+                    "search_mode": "body_crop_candidate_search",
+                    "limit": 5,
+                },
+                True,
+                "ok",
+            ),
+            (
+                {
+                    "profile": "fixture",
+                    "search_id": "body_crop_candidate_search",
+                    "search_mode": "global_image_similarity_search",
+                    "limit": 5,
+                },
+                False,
+                "blocked",
+            ),
+            (
+                {
+                    "profile": "fixture",
+                    "search_id": "   ",
+                    "search_mode": "   ",
+                    "limit": 5,
+                },
+                False,
+                "blocked",
+            ),
+        ):
+            with self.subTest(body=body):
+                with mock.patch("library_manager.api.search.execute_search", return_value=valid_result) as mocked_execute:
+                    response = client.post("/search/execute", json=body)
+                self.assertEqual(response.status_code, 200)
+                payload = response.json()
+                self.assertEqual(payload["data"]["status"], expected_status)
+                if should_execute:
+                    self.assertEqual(mocked_execute.call_count, 1)
+                    self.assertTrue(payload["ok"])
+                else:
+                    self.assertEqual(mocked_execute.call_count, 0)
+                    self.assertFalse(payload["ok"])
+                    self.assertTrue(any(error["code"] == "invalid_request" for error in payload["errors"]))
+
     def test_unknown_post_search_mode_returns_clear_error(self) -> None:
         client = TestClient(create_app())
         response = client.post(
