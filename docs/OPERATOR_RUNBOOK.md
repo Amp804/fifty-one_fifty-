@@ -87,6 +87,20 @@ Invoke-RestMethod "http://127.0.0.1:8000/roots"
 
 `GET /` and `/favicon.ico` currently return 404. That is expected. Stop the server with `Ctrl+C` before running a controlled write through a CLI tool.
 
+## Start the local LLM tool server
+
+The LLM-facing tool server is separate from the main API and exposes only the approved read-only search tools. It defaults to `127.0.0.1:8001` and does not expose the full application OpenAPI surface.
+
+The provider-neutral architecture decision and its reversibility notes are recorded in `docs/LLM_SEARCH_TOOL_API.md`.
+
+```powershell
+cd G:\Programs\library_manager
+$env:PYTHONPATH = "G:\Programs\library_manager\src"
+G:\Programs\stable-diffusion-webui-forge\venv\Scripts\python.exe -m library_manager.llm_tool_app
+```
+
+Use `http://127.0.0.1:8001/openapi.json` or the `/tools/library-search/*` endpoints when connecting an OpenAPI-capable local client. Keep the server bound to localhost unless a separate network and authentication review has been completed.
+
 ## Search now
 
 Search uses only evidence already present in SQLite. New files can participate in path/root metadata operations after registration, but embedding-dependent searches require the relevant embeddings to exist.
