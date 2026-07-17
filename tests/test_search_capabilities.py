@@ -92,6 +92,16 @@ class SearchCapabilityInventoryTests(unittest.TestCase):
         self.assertTrue(items["watermark_filter"]["request_contract"]["can_estimate_without_scoring"])
         self.assertTrue(items["watermark_filter"]["request_contract"]["supports_large_search_preflight"])
 
+    def test_profile_dependent_capabilities_do_not_duplicate_execution_state_inside_request_contract(self) -> None:
+        items = self._capabilities_by_id()
+        watermark = items["watermark_filter"]
+        self.assertEqual(watermark["status"], "blocked")
+        self.assertEqual(watermark["execution_state"], "profile_dependent")
+        self.assertNotIn("execution_state", watermark["request_contract"])
+        self.assertNotIn("execution_reason", watermark["request_contract"])
+        self.assertTrue(watermark["request_contract"]["can_estimate_without_scoring"])
+        self.assertTrue(watermark["request_contract"]["supports_large_search_preflight"])
+
     def test_tag_audit_capabilities_reflect_missing_fixture_schema(self) -> None:
         items = self._capabilities_by_id()
         self.assertEqual(items["tag_gap_candidates"]["status"], "available")

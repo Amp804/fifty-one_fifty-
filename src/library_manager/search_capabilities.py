@@ -403,8 +403,6 @@ def capability_request_contract(spec: CapabilitySpec) -> dict[str, Any]:
             "one_of": ["anchor_file_id", "anchor_path"] if anchor_required else [],
         },
         "execution_supported": execution_supported,
-        "execution_state": "deferred" if spec.id in DEFERRED_EXECUTION_MODES else ("available" if execution_supported else "not_implemented"),
-        "execution_reason": _execution_reason(spec, STATUS_AVAILABLE if execution_supported else STATUS_BLOCKED),
         "can_estimate_without_scoring": spec.id in ESTIMATABLE_EXECUTION_MODES,
         "supports_large_search_preflight": spec.id in EXECUTION_MODE_SET,
         "requires_candidate_limit": spec.id in SIMILARITY_EXECUTION_MODES or spec.id == "label_propagation_queue",
