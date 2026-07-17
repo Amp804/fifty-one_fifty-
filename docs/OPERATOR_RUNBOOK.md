@@ -91,6 +91,8 @@ Invoke-RestMethod "http://127.0.0.1:8000/roots"
 
 The LLM-facing tool server is separate from the main API and exposes only the approved read-only search tools. It defaults to `127.0.0.1:8001` and does not expose the full application OpenAPI surface.
 
+The provider-neutral architecture decision and its reversibility notes are recorded in `docs/LLM_SEARCH_TOOL_API.md`.
+
 ```powershell
 cd G:\Programs\library_manager
 $env:PYTHONPATH = "G:\Programs\library_manager\src"

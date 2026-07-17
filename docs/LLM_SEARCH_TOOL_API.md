@@ -103,3 +103,23 @@ These are not implemented here and are intentionally provider-neutral:
 - another OpenAPI-capable local client
 
 The tool server is the compatibility layer. The client/provider choice stays outside `library_manager`.
+
+## Architecture Decision And Reversibility
+
+`library_manager` owns the authoritative SQLite data, validation, preflight, and read-only search execution.
+
+The main operator API continues to work without any LLM in the loop. This separate tool API is just one bounded transport for the same underlying search services.
+
+OpenAPI is the first transport used here, not a provider dependency. Open WebUI is an optional replaceable client. Ollama is an optional replaceable model provider. Neither belongs in the core search service.
+
+Future clients can replace the current OpenAPI tool wrapper with another adapter, a custom UI, or an MCP bridge without rewriting the search executor itself.
+
+Replacing clients or providers must not require changes to the core search validation or search execution logic. Internet/LAN exposure, authentication, MCP transport, provider adapters, and a custom UI are intentionally separate decisions and remain outside this PR.
+
+## Unresolved And Deferred Decisions
+
+- Whether Open WebUI will remain the long-term client after testing.
+- Whether MCP support should be added later.
+- Whether non-loopback access will ever be allowed, and if so, what authentication/network controls are required.
+- Whether a future custom UI will call the same tool server or the main API directly.
+- Whether an in-app natural-language planner is ever needed, or if external clients remain the right boundary.

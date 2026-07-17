@@ -19,7 +19,6 @@ class SearchRequestBase(BaseModel):
 
     search_id: str | None = None
     search_mode: str | None = None
-    profile: str = Field(default="production", pattern="^(production|fixture)$")
     anchor_file_id: int | None = None
     anchor_path: str | None = None
     root_id: str | None = None
@@ -50,7 +49,6 @@ class SearchRequestBase(BaseModel):
     usable_for_embedding_only: bool = False
     min_crop_width: int | None = Field(default=None, ge=0)
     min_crop_height: int | None = Field(default=None, ge=0)
-    estimate_only: bool = False
 
     def resolved_search_id(self) -> str:
         search_id = (self.search_id or self.search_mode or "").strip()
@@ -60,14 +58,19 @@ class SearchRequestBase(BaseModel):
             raise ValueError("search_id or search_mode is required")
         return search_id
 
-    def to_options(self, *, allow_large_search: bool | None = None, estimate_only: bool | None = None) -> SearchExecutionOptions:
+    def to_options(
+        self,
+        *,
+        allow_large_search: bool | None = None,
+        estimate_only: bool | None = None,
+        large_search_threshold: int | None = None,
+    ) -> SearchExecutionOptions:
         roots = [*(self.root_ids or [])]
         if self.root_id:
             roots.append(self.root_id)
         regions = [*(self.region_types or [])]
         if self.region_type:
             regions.append(self.region_type)
-        resolved_allow_large_search = bool(getattr(self, "allow_large_search", False) if allow_large_search is None else allow_large_search)
         return SearchExecutionOptions(
             search_id=self.resolved_search_id(),
             anchor_file_id=self.anchor_file_id,
@@ -98,13 +101,15 @@ class SearchRequestBase(BaseModel):
             usable_for_embedding_only=self.usable_for_embedding_only,
             min_crop_width=self.min_crop_width,
             min_crop_height=self.min_crop_height,
-            estimate_only=self.estimate_only if estimate_only is None else bool(estimate_only),
-            large_search_threshold=self.large_search_threshold if hasattr(self, "large_search_threshold") else None,
-            allow_large_search=resolved_allow_large_search,
+            estimate_only=bool(getattr(self, "estimate_only", False) if estimate_only is None else estimate_only),
+            large_search_threshold=getattr(self, "large_search_threshold", None) if large_search_threshold is None else large_search_threshold,
+            allow_large_search=bool(getattr(self, "allow_large_search", False) if allow_large_search is None else allow_large_search),
         )
 
 
 class SearchExecuteBody(SearchRequestBase):
+    profile: str = Field(default="production", pattern="^(production|fixture)$")
+    estimate_only: bool = False
     large_search_threshold: int | None = Field(default=None, ge=0)
     allow_large_search: bool = False
     export_manifest: bool = False
@@ -131,7 +136,17 @@ def validate_search_request(body: SearchRequestBase, capability: dict[str, Any] 
     if capability is not None:
         request_contract = capability.get("request_contract") or {}
         allowed = set(request_contract.get("request_options") or ())
-        allowed.update({"search_id", "search_mode", "profile", "export_manifest"})
+        allowed.update(
+            {
+                "search_id",
+                "search_mode",
+                "profile",
+                "estimate_only",
+                "large_search_threshold",
+                "allow_large_search",
+                "export_manifest",
+            }
+        )
         unsupported = sorted(field for field in body.model_fields_set if field not in allowed)
         if unsupported:
             errors.append(
@@ -157,5 +172,15 @@ def clamp_large_search_threshold(value: int | None) -> int:
     return max(0, min(int(value), DEFAULT_LARGE_SEARCH_THRESHOLD))
 
 
-def build_search_options(body: SearchRequestBase, *, allow_large_search: bool = False, estimate_only: bool | None = None) -> SearchExecutionOptions:
-    return body.to_options(allow_large_search=allow_large_search, estimate_only=estimate_only)
+def build_search_options(
+    body: SearchRequestBase,
+    *,
+    allow_large_search: bool = False,
+    estimate_only: bool = False,
+    large_search_threshold: int | None = None,
+) -> SearchExecutionOptions:
+    return body.to_options(
+        allow_large_search=allow_large_search,
+        estimate_only=estimate_only,
+        large_search_threshold=large_search_threshold,
+    )

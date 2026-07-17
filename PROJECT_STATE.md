@@ -77,7 +77,11 @@ $env:PYTHONPATH = "G:\Programs\library_manager\src"
 python -m unittest discover -s tests
 ```
 
-Latest local result: 250 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-17 LLM search tool-server validation pass. The read-only controlled hash-persistence smoke succeeded against `erome_new/black\\New black\\Drekacakez -`, the production `asset_hashes` rows remained unchanged during dry-run validation, the read-only model pipeline inventory smoke still classifies pose as historical/quarantined rather than an active workflow stage, and the new relocation preflight smoke completed read-only against `decided_people` with an ignored Markdown report under `reports\\relocation\\decided_people_plan.md`. After PR #20 merged, the owner ran the gated production apply for registered file IDs `715250` through `715259`: 10 SHA-256 rows were inserted with zero conflicts, the final idempotency check passed, and exact-hash coverage reached 715,259 of 715,259 registered files. The local apply report is `reports\\hash_persistence\\drekacakez_20260715_220711_apply.md`.
+Latest local result: 253 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-17 LLM search tool-server validation pass. The read-only controlled hash-persistence smoke succeeded against `erome_new/black\\New black\\Drekacakez -`, the production `asset_hashes` rows remained unchanged during dry-run validation, the read-only model pipeline inventory smoke still classifies pose as historical/quarantined rather than an active workflow stage, and the new relocation preflight smoke completed read-only against `decided_people` with an ignored Markdown report under `reports\\relocation\\decided_people_plan.md`. After PR #20 merged, the owner ran the gated production apply for registered file IDs `715250` through `715259`: 10 SHA-256 rows were inserted with zero conflicts, the final idempotency check passed, and exact-hash coverage reached 715,259 of 715,259 registered files. The local apply report is `reports\\hash_persistence\\drekacakez_20260715_220711_apply.md`.
+
+## LLM Tool Decision
+
+See `docs/LLM_SEARCH_TOOL_API.md` for the provider-neutral, localhost-only OpenAPI tool server decision and its reversibility notes. That document records the boundary between the core search service and any future OpenWebUI, Ollama, OpenAI-compatible, MCP, or custom UI adapter.
 
 ## Local Service
 

@@ -1,18 +1,21 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import os
 from dataclasses import replace
 from typing import Any, Sequence
-
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
+from urllib.parse import urlparse
 
 import uvicorn
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
-from library_manager.config import load_config
 from library_manager.api.deps import get_db
 from library_manager.api.envelope import envelope
+from library_manager.config import load_config
 from library_manager.search_capabilities import get_search_capability, search_capability_registry, search_request_contract
 from library_manager.search_execution import execute_search
 from library_manager.search_request import (
@@ -49,6 +52,11 @@ def create_app(*, profile: str | None = None, allowed_origins: Sequence[str] | N
             allow_headers=["*"],
         )
 
+    @app.exception_handler(RequestValidationError)
+    async def request_validation_error_handler(request: Request, exc: RequestValidationError):  # noqa: ARG001
+        payload, errors = _validation_error_payload(exc)
+        return JSONResponse(status_code=200, content=envelope(payload, errors=errors))
+
     @app.get("/tools/library-search/context", operation_id="get_library_search_context")
     def library_search_context():
         return envelope(_build_context(selected_profile))
@@ -78,8 +86,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    app = create_app(profile=args.profile, allowed_origins=_normalize_origins(args.allow_origin))
-    uvicorn.run(app, host=args.host, port=args.port, reload=False, log_level=args.log_level)
+    host = _validate_host(args.host)
+    port = _validate_port(args.port)
+    profile = _resolve_profile(args.profile)
+    app = create_app(profile=profile, allowed_origins=_normalize_origins(args.allow_origin))
+    uvicorn.run(app, host=host, port=port, reload=False, log_level=args.log_level)
     return 0
 
 
@@ -104,7 +115,6 @@ def _build_context(profile: str) -> dict[str, Any]:
         }
         for root in sorted(config.library_roots, key=lambda item: item.order)
     ]
-    tag_storage = _tag_storage_summary(capabilities_by_id)
     contract = search_request_contract()
     return {
         "profile": profile,
@@ -114,7 +124,7 @@ def _build_context(profile: str) -> dict[str, Any]:
         "execution_modes": modes,
         "deferred_modes": deferred_modes,
         "configured_roots": roots,
-        "tag_storage": tag_storage,
+        "tag_storage": _tag_storage_summary(db),
         "hard_caps": contract["hard_caps"],
         "criteria_policy": contract["criteria_notes"],
         "read_only_rules": [
@@ -127,61 +137,69 @@ def _build_context(profile: str) -> dict[str, Any]:
 
 
 def _estimate_search(profile: str, body: SearchRequestBase) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    validation = _validate_tool_request(body, None)
+    if validation:
+        return _blocked_tool_payload(body, _reason_messages(validation), code=_reason_code(validation))
     search_id = body.resolved_search_id()
     db = get_db(profile)
     capability = get_search_capability(db, search_id)
-    validation = _validate_tool_request(body, capability)
-    if validation:
-        return _blocked_tool_payload(body, _reason_messages(validation), code=_reason_code(validation))
     if capability is None:
         return _blocked_tool_payload(body, [f"Unknown search capability: {search_id}"], code="unknown_search_mode")
     if not capability.get("execution_supported"):
         return _non_executable_tool_payload(body, capability)
+    validation = _validate_tool_request(body, capability)
+    if validation:
+        return _blocked_tool_payload(body, _reason_messages(validation), code=_reason_code(validation))
 
-    options = body.to_options(allow_large_search=False, estimate_only=True)
-    result = execute_search(db, options)
+    options = body.to_options(
+        allow_large_search=False,
+        estimate_only=True,
+        large_search_threshold=_coerce_threshold(body),
+    )
+    result = _normalize_tool_result(execute_search(db, options))
     return result, _result_errors(result)
 
 
 def _execute_small_search(profile: str, body: SearchRequestBase) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    validation = _validate_tool_request(body, None)
+    if validation:
+        return _blocked_tool_payload(body, _reason_messages(validation), code=_reason_code(validation))
     search_id = body.resolved_search_id()
     db = get_db(profile)
     capability = get_search_capability(db, search_id)
-    validation = _validate_tool_request(body, capability)
-    if validation:
-        return _blocked_tool_payload(body, _reason_messages(validation), code=_reason_code(validation))
     if capability is None:
         return _blocked_tool_payload(body, [f"Unknown search capability: {search_id}"], code="unknown_search_mode")
     if not capability.get("execution_supported"):
         return _non_executable_tool_payload(body, capability)
+    validation = _validate_tool_request(body, capability)
+    if validation:
+        return _blocked_tool_payload(body, _reason_messages(validation), code=_reason_code(validation))
 
-    resolved_threshold = clamp_large_search_threshold(body.large_search_threshold)
+    resolved_threshold = clamp_large_search_threshold(_coerce_threshold(body))
     preflight_options = replace(
-        body.to_options(allow_large_search=False, estimate_only=True),
+        body.to_options(allow_large_search=False, estimate_only=True, large_search_threshold=resolved_threshold),
         large_search_threshold=resolved_threshold,
         allow_large_search=False,
+        estimate_only=True,
     )
-    estimate = execute_search(db, preflight_options)
-    if estimate.get("status") != "ok":
-        return estimate, _result_errors(estimate)
-    candidate_count = estimate.get("candidate_count_estimate")
-    if candidate_count is None:
-        candidate_count = estimate.get("candidate_count")
-    if isinstance(candidate_count, int) and candidate_count > resolved_threshold:
-        payload, errors = _blocked_tool_payload(
-            body,
-            [
-                f"Estimated candidate count {candidate_count} exceeds tool threshold {resolved_threshold}.",
-                "Narrow by root, path, folder, tags, or anchor.",
-            ],
-        )
-        payload["candidate_count_estimate"] = candidate_count
-        payload["would_exceed_threshold"] = True
+    estimate = _normalize_tool_result(execute_search(db, preflight_options))
+    allowed, reasons, candidate_count = _preflight_allows_execution(estimate, resolved_threshold)
+    if not allowed:
+        payload, errors = _blocked_tool_payload(body, reasons)
+        payload["preflight"] = {
+            "status": estimate.get("status"),
+            "candidate_count_estimate": candidate_count,
+            "would_exceed_threshold": estimate.get("would_exceed_threshold"),
+            "would_run": estimate.get("would_run"),
+        }
+        if candidate_count is not None:
+            payload["candidate_count_estimate"] = candidate_count
+        if estimate.get("would_exceed_threshold") is True or (candidate_count is not None and candidate_count > resolved_threshold):
+            payload["would_exceed_threshold"] = True
         return payload, errors
 
-    execute_options = replace(preflight_options, estimate_only=False)
-    result = execute_search(db, execute_options)
-    result.setdefault("preflight", {})
+    execute_options = replace(preflight_options, estimate_only=False, allow_large_search=False, large_search_threshold=resolved_threshold)
+    result = _normalize_tool_result(execute_search(db, execute_options))
     result["preflight"] = {
         "status": estimate.get("status"),
         "candidate_count_estimate": candidate_count,
@@ -195,7 +213,12 @@ def _validate_tool_request(body: SearchRequestBase, capability: dict[str, Any] |
     return validate_search_request(body, capability)
 
 
-def _blocked_tool_payload(body: SearchRequestBase, reasons: list[str], *, code: str = "invalid_request") -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def _blocked_tool_payload(
+    body: SearchRequestBase,
+    reasons: list[str],
+    *,
+    code: str = "invalid_request",
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     search_id = (body.search_id or body.search_mode or "unknown_search").strip() or "unknown_search"
     payload = {
         "search_id": search_id,
@@ -206,24 +229,39 @@ def _blocked_tool_payload(body: SearchRequestBase, reasons: list[str], *, code: 
         "scanned": 0,
         "would_run": False,
         "would_exceed_threshold": False,
-        "criteria": {
-            "root_ids": list(body.root_ids),
-            "path_filter": body.path_filter,
-            "folder_filter": body.folder_filter,
-            "include_tags": list(body.include_tags),
-            "include_all_tags": list(body.include_all_tags),
-            "include_any_tags": list(body.include_any_tags),
-            "exclude_tags": list(body.exclude_tags),
-            "estimate_only": bool(body.estimate_only),
-            "large_search_threshold": body.large_search_threshold,
-        },
+        "criteria": _normalized_criteria(body),
         "warnings": [],
         "suggestions": _suggestions_from_reasons(reasons),
         "timing_ms": {"total": 0.0},
         "blocked_reasons": reasons,
+        "candidate_count_estimate": None,
+        "preflight": {},
     }
     errors = [{"code": code, "message": reason} for reason in reasons]
     return payload, errors
+
+
+def _validation_error_payload(exc: RequestValidationError) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    reasons = _validation_error_messages(exc)
+    return _blocked_tool_payload(SearchRequestBase(), reasons, code="invalid_request")
+
+
+def _validation_error_messages(exc: RequestValidationError) -> list[str]:
+    messages: list[str] = []
+    for item in exc.errors():
+        if isinstance(item, dict):
+            message = item.get("msg")
+            if isinstance(message, str) and message.strip():
+                messages.append(message.strip())
+    return messages or ["Invalid request body."]
+
+
+def _normalize_tool_result(result: dict[str, Any]) -> dict[str, Any]:
+    result.setdefault("warnings", [])
+    result.setdefault("suggestions", [])
+    result.setdefault("blocked_reasons", [])
+    result.setdefault("preflight", {})
+    return result
 
 
 def _reason_messages(errors: list[dict[str, Any]]) -> list[str]:
@@ -317,52 +355,146 @@ def _tool_deferred_mode(capability: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _tag_storage_summary(capabilities_by_id: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    capability = capabilities_by_id.get("tag_gap_candidates")
-    if capability is None:
+def _tag_storage_summary(db: Any) -> dict[str, Any]:
+    has_image_tags = db.table_exists("image_tags")
+    has_files = db.table_exists("files")
+    if has_image_tags:
         return {
-            "available": False,
-            "status": "unknown",
-            "reason": "Tag storage capability is not present in this profile.",
+            "available": True,
+            "status": "available",
+            "reason": "image_tags table is present in SQLite and can support stored tag criteria.",
         }
-    status = capability.get("status")
+    missing_requirements = ["image_tags"]
+    if not has_files:
+        missing_requirements.append("files")
     return {
-        "available": status == "available",
-        "status": status,
-        "reason": capability.get("execution_reason"),
+        "available": False,
+        "status": "unavailable",
+        "reason": "Tag storage is unavailable because " + ", ".join(missing_requirements) + " table(s) are missing.",
     }
 
 
 def _resolve_profile(profile: str | None) -> str:
-    return (profile or os.environ.get(PROFILE_ENV_VAR) or "production").strip() or "production"
+    value = (profile or os.environ.get(PROFILE_ENV_VAR) or "production").strip() or "production"
+    if value not in {"production", "fixture"}:
+        raise ValueError("profile must be production or fixture")
+    return value
 
 
 def _resolve_host() -> str:
-    return (os.environ.get("LIBRARY_MANAGER_LLM_TOOL_HOST") or DEFAULT_HOST).strip() or DEFAULT_HOST
+    raw = (os.environ.get("LIBRARY_MANAGER_LLM_TOOL_HOST") or DEFAULT_HOST).strip() or DEFAULT_HOST
+    return _validate_host(raw)
 
 
 def _resolve_port() -> int:
     raw = (os.environ.get("LIBRARY_MANAGER_LLM_TOOL_PORT") or str(DEFAULT_PORT)).strip()
+    return _validate_port(raw)
+
+
+def _validate_host(value: str) -> str:
+    candidate = (value or "").strip()
+    if candidate.lower() == "localhost":
+        return "localhost"
     try:
-        return max(1, int(raw))
-    except Exception:
-        return DEFAULT_PORT
+        ip = ipaddress.ip_address(candidate)
+    except ValueError as exc:
+        raise ValueError("host must be localhost, 127.0.0.1, or ::1") from exc
+    if not ip.is_loopback:
+        raise ValueError("host must be localhost, 127.0.0.1, or ::1")
+    if str(ip) not in {"127.0.0.1", "::1"}:
+        raise ValueError("host must be localhost, 127.0.0.1, or ::1")
+    return str(ip)
+
+
+def _validate_port(value: int | str) -> int:
+    try:
+        port = int(value)
+    except Exception as exc:
+        raise ValueError("port must be an integer between 1 and 65535") from exc
+    if port < 1 or port > 65535:
+        raise ValueError("port must be an integer between 1 and 65535")
+    return port
 
 
 def _resolve_allowed_origins(allowed_origins: Sequence[str] | None) -> list[str]:
     origins = list(allowed_origins or ())
     if origins:
-        return [origin.strip() for origin in origins if origin.strip()]
+        return [_validate_origin(origin.strip()) for origin in origins if origin.strip()]
     raw = (os.environ.get(ALLOWED_ORIGINS_ENV_VAR) or "").strip()
     if not raw:
         return []
-    return [origin.strip() for origin in raw.split(",") if origin.strip()]
+    return [_validate_origin(origin.strip()) for origin in raw.split(",") if origin.strip()]
 
 
 def _normalize_origins(values: Sequence[str] | None) -> list[str]:
     if not values:
         return []
-    return [origin.strip() for origin in values if origin and origin.strip()]
+    return [_validate_origin(origin.strip()) for origin in values if origin and origin.strip()]
+
+
+def _validate_origin(value: str) -> str:
+    candidate = (value or "").strip()
+    if not candidate or candidate == "*":
+        raise ValueError("CORS origins must be explicit localhost origins")
+    parsed = urlparse(candidate)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("CORS origins must be explicit localhost origins")
+    if parsed.username or parsed.password:
+        raise ValueError("CORS origins must be explicit localhost origins")
+    hostname = (parsed.hostname or "").lower()
+    if hostname not in {"localhost", "127.0.0.1", "::1"}:
+        raise ValueError("CORS origins must be explicit localhost origins")
+    return candidate
+
+
+def _coerce_threshold(body: SearchRequestBase) -> int | None:
+    return getattr(body, "large_search_threshold", None)
+
+
+def _normalized_criteria(body: SearchRequestBase) -> dict[str, Any]:
+    return {
+        "root_ids": list(body.root_ids),
+        "path_filter": body.path_filter,
+        "folder_filter": body.folder_filter,
+        "include_tags": list(body.include_tags),
+        "include_all_tags": list(body.include_all_tags),
+        "include_any_tags": list(body.include_any_tags),
+        "exclude_tags": list(body.exclude_tags),
+        "estimate_only": bool(getattr(body, "estimate_only", False)),
+        "large_search_threshold": getattr(body, "large_search_threshold", None),
+    }
+
+
+def _preflight_allows_execution(estimate: dict[str, Any], threshold: int) -> tuple[bool, list[str], int | None]:
+    status = str(estimate.get("status") or "").strip().lower()
+    candidate_count = estimate.get("candidate_count_estimate")
+    if candidate_count is None:
+        candidate_count = estimate.get("candidate_count")
+    if not isinstance(candidate_count, int):
+        candidate_count = None
+    reasons: list[str] = []
+    if status != "ok":
+        reasons.extend(_result_reasons(estimate, fallback=f"Preflight returned status {status or 'unknown'}."))
+    if estimate.get("would_run") is not True:
+        reasons.append("Preflight did not prove the request was runnable within the bounded tool contract.")
+    if estimate.get("would_exceed_threshold") is True:
+        reasons.append(f"Estimated candidate count exceeds the tool threshold of {threshold}.")
+    if candidate_count is None:
+        reasons.append("Preflight did not return a valid candidate count.")
+    elif candidate_count > threshold:
+        reasons.append(f"Estimated candidate count {candidate_count} exceeds the tool threshold {threshold}.")
+    if not reasons:
+        return True, [], candidate_count
+    if "Narrow by" not in " ".join(reasons):
+        reasons.append("Narrow by root, path, folder, tags, or anchor.")
+    return False, list(dict.fromkeys(reasons)), candidate_count
+
+
+def _result_reasons(result: dict[str, Any], *, fallback: str) -> list[str]:
+    reasons = [str(reason) for reason in result.get("blocked_reasons") or result.get("warnings") or [] if str(reason).strip()]
+    if not reasons:
+        reasons = [fallback]
+    return reasons
 
 
 app = create_app()

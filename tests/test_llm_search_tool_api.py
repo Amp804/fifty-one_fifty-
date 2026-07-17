@@ -12,8 +12,7 @@ from unittest import mock
 
 from fastapi.testclient import TestClient
 
-from library_manager.llm_tool_app import create_app
-from library_manager.search_execution import SearchExecutionOptions
+import library_manager.llm_tool_app as llm_tool_app
 
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "synthetic_library_fixture.sqlite"
@@ -92,7 +91,7 @@ class LLMSearchToolApiTests(unittest.TestCase):
             conn.commit()
 
     def test_openapi_exposes_only_approved_tool_routes(self) -> None:
-        app = create_app(profile="fixture")
+        app = llm_tool_app.create_app(profile="fixture")
         schema = app.openapi()
         self.assertEqual(
             set(schema["paths"]),
@@ -116,6 +115,16 @@ class LLMSearchToolApiTests(unittest.TestCase):
             },
         )
         self.assertEqual(len(operation_ids), 3)
+        estimate_schema = schema["components"]["schemas"]["LibrarySearchEstimateBody"]
+        execute_schema = schema["components"]["schemas"]["LibrarySearchExecuteSmallBody"]
+        self.assertNotIn("profile", estimate_schema["properties"])
+        self.assertNotIn("estimate_only", estimate_schema["properties"])
+        self.assertNotIn("allow_large_search", estimate_schema["properties"])
+        self.assertNotIn("export_manifest", estimate_schema["properties"])
+        self.assertNotIn("profile", execute_schema["properties"])
+        self.assertNotIn("estimate_only", execute_schema["properties"])
+        self.assertNotIn("allow_large_search", execute_schema["properties"])
+        self.assertNotIn("export_manifest", execute_schema["properties"])
         for path in schema["paths"]:
             self.assertFalse(path.startswith("/ingestion"))
             self.assertFalse(path.startswith("/relocation"))
@@ -123,7 +132,7 @@ class LLMSearchToolApiTests(unittest.TestCase):
             self.assertFalse(path.startswith("/search/capabilities"))
 
     def test_context_exposes_only_callable_modes_and_redacts_paths(self) -> None:
-        client = TestClient(create_app(profile="fixture"))
+        client = TestClient(llm_tool_app.create_app(profile="fixture"))
         response = client.get("/tools/library-search/context")
         self.assertEqual(response.status_code, 200)
         payload = response.json()
@@ -155,9 +164,11 @@ class LLMSearchToolApiTests(unittest.TestCase):
         self.assertNotIn("db_path", data)
         self.assertNotIn("production_database", data)
         self.assertTrue(data["tag_storage"]["available"])
+        self.assertIn("image_tags", data["tag_storage"]["reason"])
+        self.assertNotIn("not executable", data["tag_storage"]["reason"].lower())
 
     def test_estimate_forces_estimate_only_and_never_scores(self) -> None:
-        client = TestClient(create_app(profile="fixture"))
+        client = TestClient(llm_tool_app.create_app(profile="fixture"))
         with mock.patch("library_manager.search_execution.cosine_similarity", side_effect=AssertionError("scoring should not run")):
             response = client.post(
                 "/tools/library-search/estimate",
@@ -177,9 +188,10 @@ class LLMSearchToolApiTests(unittest.TestCase):
         self.assertFalse(data["database_written"])
         self.assertIn("candidate_count_estimate", data)
         self.assertTrue(data["would_run"])
+        self.assertNotIn("profile", data.get("criteria", {}))
 
     def test_execute_small_estimates_before_execution_and_caps_limits(self) -> None:
-        client = TestClient(create_app(profile="fixture"))
+        client = TestClient(llm_tool_app.create_app(profile="fixture"))
         estimate_result = {
             "status": "ok",
             "read_only": True,
@@ -241,7 +253,7 @@ class LLMSearchToolApiTests(unittest.TestCase):
         self.assertEqual(second_opts.candidate_limit, 250)
 
     def test_execute_small_caps_limit_and_candidate_limit_and_rejects_allow_large_search(self) -> None:
-        client = TestClient(create_app(profile="fixture"))
+        client = TestClient(llm_tool_app.create_app(profile="fixture"))
         response = client.post(
             "/tools/library-search/execute-small",
             json={
@@ -250,20 +262,10 @@ class LLMSearchToolApiTests(unittest.TestCase):
                 "candidate_limit": 1001,
             },
         )
-        self.assertEqual(response.status_code, 422)
-
-        response = client.post(
-            "/tools/library-search/estimate",
-            json={
-                "search_mode": "body_crop_candidate_search",
-                "limit": 5,
-                "unexpected_field": True,
-            },
-        )
-        self.assertEqual(response.status_code, 422)
-        self.assertIn("detail", response.json())
+        self.assertEqual(response.status_code, 200)
         payload = response.json()
-        self.assertIn("detail", payload)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["data"]["status"], "blocked")
 
         response = client.post(
             "/tools/library-search/execute-small",
@@ -273,27 +275,88 @@ class LLMSearchToolApiTests(unittest.TestCase):
                 "limit": 5,
             },
         )
-        self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["data"]["status"], "blocked")
+        self.assertTrue(any(error["code"] == "invalid_request" for error in payload["errors"]))
 
-    def test_execute_small_blocks_excessive_candidate_pools_and_suggests_narrowing(self) -> None:
-        client = TestClient(create_app(profile="fixture"))
-        estimate_result = {
-            "status": "blocked",
+    def test_tool_request_validation_blocks_missing_conflicting_and_blank_ids_without_exception(self) -> None:
+        client = TestClient(llm_tool_app.create_app(profile="fixture"))
+        for endpoint in ("/tools/library-search/estimate", "/tools/library-search/execute-small"):
+            for body in (
+                {"limit": 5},
+                {"search_id": "body_crop_candidate_search", "search_mode": "global_image_similarity_search", "limit": 5},
+                {"search_id": "   ", "search_mode": "   ", "limit": 5},
+            ):
+                with self.subTest(endpoint=endpoint, body=body):
+                    with mock.patch("library_manager.llm_tool_app.execute_search", side_effect=AssertionError("execute_search should not run")):
+                        response = client.post(endpoint, json=body)
+                    self.assertEqual(response.status_code, 200)
+                    payload = response.json()
+                    self.assertFalse(payload["ok"])
+                    self.assertEqual(payload["data"]["status"], "blocked")
+                    self.assertFalse(payload["data"]["would_run"])
+                    self.assertEqual(payload["data"]["returned"], 0)
+                    self.assertEqual(payload["data"]["scanned"], 0)
+                    self.assertTrue(payload["errors"])
+
+    def test_tool_schema_and_config_validation_reject_unsafe_profile_host_port_and_origin(self) -> None:
+        with self.assertRaises(ValueError):
+            llm_tool_app.create_app(profile="bad")
+        with self.assertRaises(ValueError):
+            llm_tool_app.main(["--host", "0.0.0.0", "--profile", "fixture"])
+        with self.assertRaises(ValueError):
+            llm_tool_app.main(["--host", "127.0.0.1", "--port", "70000", "--profile", "fixture"])
+        with mock.patch.dict(os.environ, {"LIBRARY_MANAGER_LLM_TOOL_HOST": "0.0.0.0"}, clear=False):
+            with self.assertRaises(ValueError):
+                llm_tool_app._resolve_host()
+        with mock.patch.dict(os.environ, {"LIBRARY_MANAGER_LLM_TOOL_PORT": "70000"}, clear=False):
+            with self.assertRaises(ValueError):
+                llm_tool_app._resolve_port()
+        self.assertEqual(llm_tool_app._validate_host("127.0.0.1"), "127.0.0.1")
+        self.assertEqual(llm_tool_app._validate_host("localhost"), "localhost")
+        self.assertEqual(llm_tool_app._validate_host("::1"), "::1")
+        for host in ("0.0.0.0", "192.168.0.2", "example.com"):
+            with self.subTest(host=host):
+                with self.assertRaises(ValueError):
+                    llm_tool_app._validate_host(host)
+        self.assertEqual(llm_tool_app._validate_origin("http://127.0.0.1:3000"), "http://127.0.0.1:3000")
+        self.assertEqual(llm_tool_app._validate_origin("http://localhost:3000"), "http://localhost:3000")
+        self.assertEqual(llm_tool_app._validate_origin("http://[::1]:3000"), "http://[::1]:3000")
+        for origin in ("*", "http://0.0.0.0:3000", "http://evil.example.com"):
+            with self.subTest(origin=origin):
+                with self.assertRaises(ValueError):
+                    llm_tool_app._validate_origin(origin)
+        self.assertEqual(
+            llm_tool_app._resolve_allowed_origins(["http://localhost:3000"]),
+            ["http://localhost:3000"],
+        )
+        self.assertEqual(
+            llm_tool_app._normalize_origins(["http://127.0.0.1:3000"]),
+            ["http://127.0.0.1:3000"],
+        )
+        with self.assertRaises(ValueError):
+            llm_tool_app._resolve_allowed_origins(["*"])
+
+    def test_execute_small_blocks_when_preflight_is_incomplete_or_contradictory(self) -> None:
+        client = TestClient(llm_tool_app.create_app(profile="fixture"))
+        incomplete_estimate = {
+            "status": "ok",
             "read_only": True,
             "database_written": False,
             "returned": 0,
             "scanned": 0,
             "would_run": False,
-            "would_exceed_threshold": True,
-            "candidate_count_estimate": 60001,
+            "would_exceed_threshold": False,
             "criteria": {},
             "results": [],
-            "blocked_reasons": ["Estimated candidate count 60001 exceeds large_search_threshold=50000."],
+            "blocked_reasons": [],
             "warnings": [],
-            "suggestions": ["Use root/path/folder/tag criteria to narrow the candidate pool."],
+            "suggestions": [],
             "timing_ms": {"total": 0.0},
         }
-        with mock.patch("library_manager.llm_tool_app.execute_search", return_value=estimate_result) as mocked_execute:
+        with mock.patch("library_manager.llm_tool_app.execute_search", return_value=incomplete_estimate) as mocked_execute:
             response = client.post(
                 "/tools/library-search/execute-small",
                 json={
@@ -305,15 +368,46 @@ class LLMSearchToolApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         payload = response.json()
         self.assertFalse(payload["ok"])
-        data = payload["data"]
-        self.assertEqual(data["status"], "blocked")
-        self.assertTrue(data["would_exceed_threshold"])
-        self.assertFalse(data["would_run"])
-        self.assertTrue(any("narrow" in suggestion.lower() for suggestion in data["suggestions"]))
+        self.assertEqual(payload["data"]["status"], "blocked")
         self.assertEqual(mocked_execute.call_count, 1)
+        self.assertFalse(payload["data"]["would_run"])
+        self.assertEqual(payload["data"]["preflight"]["would_run"], False)
+
+        contradictory_estimate = {
+            "status": "ok",
+            "read_only": True,
+            "database_written": False,
+            "returned": 0,
+            "scanned": 0,
+            "would_run": True,
+            "would_exceed_threshold": True,
+            "candidate_count_estimate": 60001,
+            "criteria": {},
+            "results": [],
+            "blocked_reasons": [],
+            "warnings": [],
+            "suggestions": [],
+            "timing_ms": {"total": 0.0},
+        }
+        with mock.patch("library_manager.llm_tool_app.execute_search", return_value=contradictory_estimate) as mocked_execute:
+            response = client.post(
+                "/tools/library-search/execute-small",
+                json={
+                    "search_mode": "body_crop_candidate_search",
+                    "limit": 5,
+                    "candidate_limit": 250,
+                },
+            )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["data"]["status"], "blocked")
+        self.assertTrue(payload["data"]["would_exceed_threshold"])
+        self.assertEqual(mocked_execute.call_count, 1)
+        self.assertFalse(payload["data"]["would_run"])
 
     def test_tool_estimate_rejects_non_executable_and_unsupported_requests(self) -> None:
-        client = TestClient(create_app(profile="fixture"))
+        client = TestClient(llm_tool_app.create_app(profile="fixture"))
         with mock.patch("library_manager.llm_tool_app.execute_search", side_effect=AssertionError("execute_search should not run")):
             response = client.post(
                 "/tools/library-search/estimate",
@@ -328,6 +422,8 @@ class LLMSearchToolApiTests(unittest.TestCase):
         self.assertEqual(payload["data"]["status"], "blocked")
         self.assertEqual(payload["data"]["execution_state"], "deferred")
         self.assertTrue(any(error["code"] == "search_mode_not_executable" for error in payload["errors"]))
+        self.assertEqual(payload["data"]["warnings"], [])
+        self.assertTrue(payload["data"]["suggestions"])
 
         with mock.patch("library_manager.llm_tool_app.execute_search", side_effect=AssertionError("execute_search should not run")):
             response = client.post(
@@ -343,6 +439,42 @@ class LLMSearchToolApiTests(unittest.TestCase):
         self.assertFalse(payload["ok"])
         self.assertEqual(payload["data"]["status"], "blocked")
         self.assertTrue(any(error["code"] == "unsupported_request_option" for error in payload["errors"]))
+
+    def test_tool_search_calls_do_not_write_to_database(self) -> None:
+        before = _count(self.db_path, "image_tags")
+        client = TestClient(llm_tool_app.create_app(profile="fixture"))
+        with mock.patch("library_manager.search_execution.cosine_similarity", side_effect=AssertionError("scoring should not run")):
+            response = client.post(
+                "/tools/library-search/estimate",
+                json={
+                    "search_mode": "global_image_similarity_search",
+                    "anchor_file_id": 101,
+                    "candidate_limit": 10,
+                    "limit": 5,
+                },
+            )
+        after = _count(self.db_path, "image_tags")
+        self.assertEqual(before, after)
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertTrue(payload["data"]["read_only"])
+        self.assertFalse(payload["data"]["database_written"])
+
+    def test_tool_validation_handler_returns_safe_envelope_for_malformed_requests(self) -> None:
+        client = TestClient(llm_tool_app.create_app(profile="fixture"))
+        response = client.post(
+            "/tools/library-search/estimate",
+            json={"search_mode": 123},
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["data"]["status"], "blocked")
+        self.assertTrue(payload["data"]["read_only"])
+        self.assertFalse(payload["data"]["database_written"])
+        self.assertEqual(payload["data"]["returned"], 0)
+        self.assertEqual(payload["data"]["scanned"], 0)
+        self.assertTrue(payload["errors"])
 
     def test_tag_storage_unavailable_remains_clear(self) -> None:
         missing_tags_db = Path(self.tmp.name) / "missing_tags.sqlite"
@@ -366,7 +498,7 @@ class LLMSearchToolApiTests(unittest.TestCase):
         previous = os.environ.get("LIBRARY_MANAGER_CONFIG")
         os.environ["LIBRARY_MANAGER_CONFIG"] = str(missing_config)
         try:
-            client = TestClient(create_app(profile="fixture"))
+            client = TestClient(llm_tool_app.create_app(profile="fixture"))
             response = client.post(
                 "/tools/library-search/estimate",
                 json={
@@ -385,26 +517,7 @@ class LLMSearchToolApiTests(unittest.TestCase):
         payload = response.json()
         self.assertFalse(payload["ok"])
         self.assertTrue(any("image_tags" in reason for reason in payload["data"]["blocked_reasons"]))
-
-    def test_tool_search_calls_do_not_write_to_database(self) -> None:
-        before = _count(self.db_path, "image_tags")
-        client = TestClient(create_app(profile="fixture"))
-        with mock.patch("library_manager.search_execution.cosine_similarity", side_effect=AssertionError("scoring should not run")):
-            response = client.post(
-                "/tools/library-search/estimate",
-                json={
-                    "search_mode": "global_image_similarity_search",
-                    "anchor_file_id": 101,
-                    "candidate_limit": 10,
-                    "limit": 5,
-                },
-            )
-        after = _count(self.db_path, "image_tags")
-        self.assertEqual(before, after)
-        self.assertEqual(response.status_code, 200)
-        payload = response.json()
-        self.assertTrue(payload["data"]["read_only"])
-        self.assertFalse(payload["data"]["database_written"])
+        self.assertNotIn("not executable", " ".join(payload["data"]["blocked_reasons"]).lower())
 
 
 def _blob(values: list[float]) -> bytes:
