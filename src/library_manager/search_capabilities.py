@@ -11,6 +11,81 @@ STATUS_AVAILABLE = "available"
 STATUS_PARTIAL = "partially_available"
 STATUS_BLOCKED = "blocked"
 
+COMMON_SEARCH_CRITERIA = (
+    "root_id",
+    "root_ids",
+    "path_filter",
+    "folder_filter",
+    "include_tags",
+    "include_all_tags",
+    "include_any_tags",
+    "exclude_tags",
+    "estimate_only",
+    "large_search_threshold",
+    "allow_large_search",
+)
+
+COMMON_REQUEST_OPTIONS = (
+    "root_id",
+    "root_ids",
+    "path_filter",
+    "folder_filter",
+    "include_tags",
+    "include_all_tags",
+    "include_any_tags",
+    "exclude_tags",
+    "limit",
+    "offset",
+    "estimate_only",
+    "large_search_threshold",
+    "allow_large_search",
+    "export_manifest",
+)
+
+SEARCH_HARD_CAPS = {
+    "limit": 100,
+    "candidate_limit": 10_000,
+    "large_search_threshold_default": 50_000,
+}
+
+EXECUTION_MODES = (
+    "global_image_similarity_search",
+    "outfit_similarity_search",
+    "setting_similarity_search",
+    "body_framing_search",
+    "person_bbox_search",
+    "full_body_candidate_search",
+    "body_crop_candidate_search",
+    "watermark_filter",
+    "label_propagation_queue",
+)
+
+EXECUTION_MODE_SET = frozenset(EXECUTION_MODES)
+
+ESTIMATABLE_EXECUTION_MODES = frozenset(
+    {
+        "global_image_similarity_search",
+        "outfit_similarity_search",
+        "setting_similarity_search",
+        "body_framing_search",
+        "person_bbox_search",
+        "full_body_candidate_search",
+        "body_crop_candidate_search",
+        "watermark_filter",
+        "label_propagation_queue",
+    }
+)
+
+SIMILARITY_EXECUTION_MODES = frozenset(
+    {
+        "global_image_similarity_search",
+        "outfit_similarity_search",
+        "setting_similarity_search",
+    }
+)
+
+DEFERRED_EXECUTION_MODES = frozenset({"pose_similarity_search"})
+
 
 @dataclass(frozen=True)
 class ObjectRequirement:
@@ -63,20 +138,31 @@ def search_capability_registry(db: ReadOnlySQLite) -> dict[str, Any]:
     capabilities = [evaluate_capability(spec, inventory) for spec in CAPABILITY_SPECS]
     by_status: dict[str, int] = {}
     by_category: dict[str, dict[str, int]] = {}
+    by_execution_state: dict[str, int] = {}
+    execution_modes = list(EXECUTION_MODES)
     for item in capabilities:
         status = item["status"]
         category = item["category"]
+        execution_state = item["execution_state"]
         by_status[status] = by_status.get(status, 0) + 1
         by_category.setdefault(category, {})
         by_category[category][status] = by_category[category].get(status, 0) + 1
+        by_execution_state[execution_state] = by_execution_state.get(execution_state, 0) + 1
     return {
         "db_path": inventory.db_path,
         "query_only": inventory.query_only,
+        "request_contract": search_request_contract(),
         "schema": schema_snapshot(inventory),
+        "registry_capability_count": len(capabilities),
+        "execution_mode_count": len(EXECUTION_MODES),
+        "execution_modes": execution_modes,
         "summary": {
             "capability_count": len(capabilities),
+            "registry_capability_count": len(capabilities),
+            "execution_mode_count": len(EXECUTION_MODES),
             "by_status": by_status,
             "by_category": by_category,
+            "by_execution_state": by_execution_state,
         },
         "capabilities": capabilities,
     }
@@ -166,6 +252,9 @@ def evaluate_capability(spec: CapabilitySpec, inventory: SchemaInventory) -> dic
         "category": spec.category,
         "description": spec.description,
         "status": status,
+        "execution_supported": spec.id in EXECUTION_MODE_SET,
+        "execution_state": _execution_state(spec.id, status),
+        "execution_reason": _execution_reason(spec, status),
         "required_tables": sorted({req.name for req in best["requirements"]}),
         "required_columns": required_columns,
         "required_indexes": list(spec.required_indexes),
@@ -179,6 +268,7 @@ def evaluate_capability(spec: CapabilitySpec, inventory: SchemaInventory) -> dic
         "safety_notes": list(spec.safety_notes),
         "example_api_usage": spec.example_api_usage,
         "example_query": spec.example_query,
+        "request_contract": capability_request_contract(spec),
         "recommended_next_data_run": spec.recommended_next_data_run if missing_requirements or status == STATUS_PARTIAL else None,
     }
 
@@ -206,6 +296,137 @@ def referenced_objects() -> set[str]:
             names.update(req.name for req in group)
         names.update(req.name for req in spec.optional_fields)
     return names
+
+
+SIMILARITY_REQUEST_OPTIONS = (
+    "anchor_file_id",
+    "anchor_path",
+    "candidate_limit",
+    "min_similarity",
+    "max_similarity",
+    "require_file_exists",
+    "include_missing_files",
+    "diversify_by_folder",
+    "diversify_by_person",
+    "unassigned_only",
+)
+
+BODY_REGION_REQUEST_OPTIONS = (
+    "candidate_limit",
+    "region_type",
+    "region_types",
+    "diversify_by_folder",
+    "diversify_by_person",
+    "exclude_truncated",
+    "usable_for_embedding_only",
+    "min_crop_width",
+    "min_crop_height",
+    "distinct_files",
+)
+
+QUALITY_REQUEST_OPTIONS = (
+    "min_score",
+    "max_score",
+)
+
+LABEL_QUEUE_REQUEST_OPTIONS = (
+    "seed_tag",
+    "candidate_limit",
+    "min_similarity",
+    "diversify_by_folder",
+    "diversify_by_person",
+    "unassigned_only",
+)
+
+COMMON_FILTER_REQUEST_OPTIONS = (
+    "root_id",
+    "root_ids",
+    "path_filter",
+    "folder_filter",
+    "include_tags",
+    "include_all_tags",
+    "include_any_tags",
+    "exclude_tags",
+    "estimate_only",
+    "large_search_threshold",
+    "allow_large_search",
+)
+
+MODE_REQUEST_OPTIONS: dict[str, tuple[str, ...]] = {
+    "global_image_similarity_search": SIMILARITY_REQUEST_OPTIONS,
+    "outfit_similarity_search": SIMILARITY_REQUEST_OPTIONS,
+    "setting_similarity_search": SIMILARITY_REQUEST_OPTIONS,
+    "pose_similarity_search": (),
+    "body_framing_search": QUALITY_REQUEST_OPTIONS,
+    "person_bbox_search": (),
+    "full_body_candidate_search": QUALITY_REQUEST_OPTIONS,
+    "body_crop_candidate_search": BODY_REGION_REQUEST_OPTIONS,
+    "watermark_filter": QUALITY_REQUEST_OPTIONS,
+    "label_propagation_queue": LABEL_QUEUE_REQUEST_OPTIONS,
+}
+
+
+def search_request_contract() -> dict[str, Any]:
+    return {
+        "registry_capability_count": len(CAPABILITY_SPECS),
+        "execution_mode_count": len(EXECUTION_MODES),
+        "execution_modes": list(EXECUTION_MODES),
+        "common_criteria": list(COMMON_FILTER_REQUEST_OPTIONS),
+        "common_request_options": list(COMMON_REQUEST_OPTIONS),
+        "hard_caps": dict(SEARCH_HARD_CAPS),
+        "large_search_preflight": {
+            "estimate_only_supported": True,
+            "effective_default_large_search_threshold": SEARCH_HARD_CAPS["large_search_threshold_default"],
+            "allow_large_search_is_explicit": True,
+            "candidate_limit_is_separate": True,
+        },
+        "read_only": True,
+        "database_written": False,
+        "criteria_notes": [
+            "Race, ethnicity, age, identity, NSFW, watermark, and style filters are metadata/path/tag/model-evidence only; no pixel inference is performed here.",
+            "Use execution_modes and each mode's request_contract to discover callable search endpoints; the broader registry includes historical, deferred, and not-implemented capabilities.",
+        ],
+    }
+
+
+def capability_request_contract(spec: CapabilitySpec) -> dict[str, Any]:
+    mode_options = tuple(dict.fromkeys((*COMMON_REQUEST_OPTIONS, *MODE_REQUEST_OPTIONS.get(spec.id, ()))))
+    anchor_required = spec.id in SIMILARITY_EXECUTION_MODES
+    execution_supported = spec.id in EXECUTION_MODE_SET
+    return {
+        "supported_criteria": list(COMMON_SEARCH_CRITERIA),
+        "common_request_options": list(COMMON_REQUEST_OPTIONS),
+        "mode_specific_options": list(MODE_REQUEST_OPTIONS.get(spec.id, ())),
+        "request_options": list(mode_options),
+        "anchor_input": {
+            "required": anchor_required,
+            "one_of": ["anchor_file_id", "anchor_path"] if anchor_required else [],
+        },
+        "execution_supported": execution_supported,
+        "can_estimate_without_scoring": spec.id in ESTIMATABLE_EXECUTION_MODES,
+        "supports_large_search_preflight": spec.id in EXECUTION_MODE_SET,
+        "requires_candidate_limit": spec.id in SIMILARITY_EXECUTION_MODES or spec.id == "label_propagation_queue",
+        "hard_caps": dict(SEARCH_HARD_CAPS),
+        "read_only": True,
+    }
+
+
+def _execution_state(search_id: str, status: str) -> str:
+    if search_id in DEFERRED_EXECUTION_MODES:
+        return "deferred"
+    if search_id in EXECUTION_MODE_SET:
+        return "available" if status == STATUS_AVAILABLE else "profile_dependent"
+    return "not_implemented"
+
+
+def _execution_reason(spec: CapabilitySpec, status: str) -> str | None:
+    if spec.id in DEFERRED_EXECUTION_MODES:
+        return "Pose similarity is historically inventoried only; Track A has no persisted pose similarity source and does not schedule pose processing."
+    if spec.id not in EXECUTION_MODE_SET:
+        return "This registry capability is historical or informational only and has no Track A execution route."
+    if status == STATUS_AVAILABLE:
+        return None
+    return spec.recommended_next_data_run or "Execution is profile-dependent and may be blocked by missing schema or data in the selected profile."
 
 
 def _evaluate_requirements(

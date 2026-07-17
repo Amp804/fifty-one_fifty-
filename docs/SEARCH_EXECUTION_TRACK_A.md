@@ -9,11 +9,16 @@ This layer does not generate embeddings, scores, labels, captions, crops, sideca
 ## API
 
 ```text
+GET /search/capabilities
+GET /search/capabilities/{search_id}
 GET /search/execute/{search_id}
+POST /search/execute
 GET /search/review/{search_id}.html
 ```
 
-Both endpoints use the standard API envelope except the `.html` endpoint, which returns a metadata-only review table. The HTML review output shows paths, IDs, scores, thresholds, and reasons. It does not serve, copy, move, delete, rewrite, or modify source images.
+`GET /search/capabilities` returns a deterministic capability registry with common request criteria, mode-specific request options, hard caps, and read-only safety notes. The response distinguishes the larger registry from the smaller `execution_modes` list, which is the authoritative set of callable Track A search modes. Each capability includes `execution_supported`, `execution_state`, and a mode-level `request_contract`. Registry entries with `execution_supported=false` are historical, informational, or deferred records and must not be passed to the executor. `GET /search/execute/{search_id}` and `POST /search/execute` use the same search executor and the same normalization rules. The POST body accepts `search_id` or `search_mode`, `profile`, root/path/folder/tag criteria, anchor inputs where required, limits, and the existing Track A mode options.
+
+Both execution endpoints use the standard API envelope except the `.html` endpoint, which returns a metadata-only review table. The HTML review output shows paths, IDs, scores, thresholds, and reasons. It does not serve, copy, move, delete, rewrite, or modify source images.
 
 `GET /search/execute/{search_id}?export_manifest=true` returns the same read-only search data as an exportable JSON manifest payload inside the API envelope. The API does not write report files server-side.
 
@@ -125,6 +130,38 @@ allow_large_search
 
 These filters narrow candidate pools using existing metadata, root, folder, path, and tag evidence only. They do not run FTS, ANN/cache, or pixel-based race/ethnicity inference, and they do not write labels or other database truth. `estimate_only` returns candidate-count sizing data before expensive scans. Preflight protection is engaged when root, path, folder, or tag criteria are supplied, when `estimate_only` is set, or when `large_search_threshold` is explicitly supplied; the effective default threshold remains 50000, but legacy searches with no new criteria and no explicit threshold continue to run without threshold gating. If the post-filter candidate count exceeds the active threshold, the CLI/API blocks the run unless `allow_large_search` is explicitly set. `candidate_limit` remains a separate hard cap for expensive scans and may still truncate scanning after filtering.
 
+PowerShell API workflow:
+
+```powershell
+Invoke-RestMethod "http://127.0.0.1:8000/health"
+Invoke-RestMethod "http://127.0.0.1:8000/search/capabilities?profile=fixture"
+
+Invoke-RestMethod `
+  -Method Post `
+  -Uri "http://127.0.0.1:8000/search/execute" `
+  -ContentType "application/json" `
+  -Body (@{
+    profile = "fixture"
+    search_mode = "body_crop_candidate_search"
+    root_ids = @("ig")
+    estimate_only = $true
+    limit = 10
+  } | ConvertTo-Json -Depth 6)
+
+Invoke-RestMethod `
+  -Method Post `
+  -Uri "http://127.0.0.1:8000/search/execute" `
+  -ContentType "application/json" `
+  -Body (@{
+    profile = "fixture"
+    search_mode = "body_crop_candidate_search"
+    root_ids = @("ig")
+    limit = 5
+  } | ConvertTo-Json -Depth 6)
+```
+
+Write an HTML report only when explicitly requested with `tools\run_search_capability.py --output ... --output-format html`.
+
 ## Implemented Modes
 
 `global_image_similarity_search` uses exact cosine over existing global image embeddings. It prefers `file_visual_embeddings` when populated, otherwise `image_embeddings`.
@@ -133,7 +170,9 @@ These filters narrow candidate pools using existing metadata, root, folder, path
 
 `outfit_similarity_search` uses exact cosine over `region_embeddings` joined to `image_regions`, but only for person/body/outfit-style region types. It blocks rather than using face-region embeddings as outfit evidence.
 
-`pose_similarity_search` returns a blocked response unless a persisted pose embedding or pose similarity source exists. Track A does not synthesize similarity from pose labels and does not run pose jobs.
+`pose_similarity_search` is inventoried for historical reference but is deferred as an execution mode. Track A does not synthesize similarity from pose labels, does not estimate pose similarity, does not treat pose tables as trusted completion evidence, and does not run pose jobs.
+
+Similarity-capable modes express anchor requirements as `anchor_input.required=true` plus a one-of list of accepted inputs. They require either `anchor_file_id` or `anchor_path`, not both. Unsupported mode-specific POST fields are blocked before execution so the request contract and the validator remain aligned.
 
 `body_framing_search` reads stored `pose_derived_person_metrics` scores and flags.
 

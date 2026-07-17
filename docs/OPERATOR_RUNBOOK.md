@@ -136,6 +136,26 @@ Invoke-RestMethod `
   -Uri "http://127.0.0.1:8000/search/execute/body_crop_candidate_search?profile=production&root_id=ig&path_filter=120901_&estimate_only=true&limit=10"
 ```
 
+Structured POST search example:
+
+```powershell
+Invoke-RestMethod `
+  -Method Post `
+  -Uri "http://127.0.0.1:8000/search/execute" `
+  -ContentType "application/json" `
+  -Body (@{
+    profile = "production"
+    search_mode = "body_crop_candidate_search"
+    root_id = "ig"
+    path_filter = "120901_"
+    estimate_only = $true
+    limit = 10
+  } | ConvertTo-Json -Depth 6)
+```
+
+Use `GET /search/capabilities` when you want a deterministic summary of supported modes, common criteria, hard caps, and large-search preflight behavior before making a request.
+Use the response's `execution_modes` list and each mode's `request_contract` when choosing a callable search. The broader registry includes historical and deferred entries such as pose that are not active execution modes, and `execution_supported=false` entries should be treated as informational only.
+
 ## Relocation preflight
 
 Use relocation preflight to inventory roots and preview destination mappings before any copy or move:

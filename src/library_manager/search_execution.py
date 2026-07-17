@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass
 import html
 import json
 from typing import Any, Sequence
+from time import perf_counter
 
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.db.repositories import display_path
@@ -246,6 +247,15 @@ def _estimated(
 
 
 def execute_search(db: ReadOnlySQLite, options: SearchExecutionOptions) -> dict[str, Any]:
+    started_at = perf_counter()
+    result = _ensure_response_defaults(_execute_search_impl(db, options))
+    timing_ms = dict(result.get("timing_ms") or {})
+    timing_ms["total"] = (perf_counter() - started_at) * 1000.0
+    result["timing_ms"] = timing_ms
+    return result
+
+
+def _execute_search_impl(db: ReadOnlySQLite, options: SearchExecutionOptions) -> dict[str, Any]:
     opts = options.normalized()
     capability = get_search_capability(db, opts.search_id)
     if capability is None:
@@ -1202,10 +1212,14 @@ def _complete(
         "candidate_limit": opts.candidate_limit,
         "scanned": scanned,
         "returned": len(results),
+        "would_run": True,
+        "would_exceed_threshold": False,
         "parameters": _public_options(opts),
         "criteria": _search_criteria(opts),
         "results": results,
         "blocked_reasons": [],
+        "warnings": [],
+        "suggestions": [],
     }
 
 
@@ -1223,10 +1237,14 @@ def _blocked(opts: SearchExecutionOptions, capability: dict[str, Any] | None, re
         "candidate_limit": opts.candidate_limit,
         "scanned": 0,
         "returned": 0,
+        "would_run": False,
+        "would_exceed_threshold": False,
         "parameters": _public_options(opts),
         "criteria": _search_criteria(opts),
         "results": [],
         "blocked_reasons": list(reasons),
+        "warnings": [],
+        "suggestions": [],
         "capability": capability,
     }
 
@@ -1235,6 +1253,13 @@ def _public_options(opts: SearchExecutionOptions) -> dict[str, Any]:
     payload = asdict(opts)
     payload["root_ids"] = list(opts.root_ids)
     return payload
+
+
+def _ensure_response_defaults(result: dict[str, Any]) -> dict[str, Any]:
+    result.setdefault("warnings", [])
+    result.setdefault("suggestions", [])
+    result.setdefault("blocked_reasons", [])
+    return result
 
 
 def _body_metadata(row: dict[str, Any]) -> dict[str, Any]:
