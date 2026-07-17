@@ -11,6 +11,7 @@ Implemented:
 - root, file, schema, processing, People evidence, duplicate, dataset, model inventory, provider, routing, relocation, and face-search endpoints;
 - read-only Search Capability Inventory endpoints for available, partial, and blocked search modes;
 - read-only Track A search execution and metadata-only review endpoints for a focused subset of existing SQLite-backed search modes;
+- provider-neutral localhost-only OpenAPI tool server exposing only the approved read-only library-search tools for LLM-capable clients;
 - read-only Track A search execution with metadata/path/tag/root prefilters plus estimate-only large-search preflight and explicit confirmation gating for supported modes;
 - read-only Track A search result export manifests/reports for JSON, CSV, and metadata-only HTML review;
 - explicit opt-in local derivative thumbnails for HTML search review reports;
@@ -76,7 +77,7 @@ $env:PYTHONPATH = "G:\Programs\library_manager\src"
 python -m unittest discover -s tests
 ```
 
-Latest local result: 240 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-17 search capability / operator-workflow validation pass. The read-only controlled hash-persistence smoke succeeded against `erome_new/black\\New black\\Drekacakez -`, the production `asset_hashes` rows remained unchanged during dry-run validation, the read-only model pipeline inventory smoke still classifies pose as historical/quarantined rather than an active workflow stage, and the new relocation preflight smoke completed read-only against `decided_people` with an ignored Markdown report under `reports\\relocation\\decided_people_plan.md`. After PR #20 merged, the owner ran the gated production apply for registered file IDs `715250` through `715259`: 10 SHA-256 rows were inserted with zero conflicts, the final idempotency check passed, and exact-hash coverage reached 715,259 of 715,259 registered files. The local apply report is `reports\\hash_persistence\\drekacakez_20260715_220711_apply.md`.
+Latest local result: 250 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-17 LLM search tool-server validation pass. The read-only controlled hash-persistence smoke succeeded against `erome_new/black\\New black\\Drekacakez -`, the production `asset_hashes` rows remained unchanged during dry-run validation, the read-only model pipeline inventory smoke still classifies pose as historical/quarantined rather than an active workflow stage, and the new relocation preflight smoke completed read-only against `decided_people` with an ignored Markdown report under `reports\\relocation\\decided_people_plan.md`. After PR #20 merged, the owner ran the gated production apply for registered file IDs `715250` through `715259`: 10 SHA-256 rows were inserted with zero conflicts, the final idempotency check passed, and exact-hash coverage reached 715,259 of 715,259 registered files. The local apply report is `reports\\hash_persistence\\drekacakez_20260715_220711_apply.md`.
 
 ## Local Service
 

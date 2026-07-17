@@ -18,6 +18,8 @@ GET /search/review/{search_id}.html
 
 `GET /search/capabilities` returns a deterministic capability registry with common request criteria, mode-specific request options, hard caps, and read-only safety notes. The response distinguishes the larger registry from the smaller `execution_modes` list, which is the authoritative set of callable Track A search modes. Each capability includes `execution_supported`, `execution_state`, and a mode-level `request_contract`. Registry entries with `execution_supported=false` are historical, informational, or deferred records and must not be passed to the executor. `GET /search/execute/{search_id}` and `POST /search/execute` use the same search executor and the same normalization rules. The POST body accepts `search_id` or `search_mode`, `profile`, root/path/folder/tag criteria, anchor inputs where required, limits, and the existing Track A mode options.
 
+The separate localhost-only LLM tool server described in `docs/LLM_SEARCH_TOOL_API.md` reuses this same execution contract. It exposes only the callable execution modes, the shared request shape, and a bounded execute-small path. It does not expose the broader registry entries as callable tools, and it does not add a second search implementation.
+
 Both execution endpoints use the standard API envelope except the `.html` endpoint, which returns a metadata-only review table. The HTML review output shows paths, IDs, scores, thresholds, and reasons. It does not serve, copy, move, delete, rewrite, or modify source images.
 
 `GET /search/execute/{search_id}?export_manifest=true` returns the same read-only search data as an exportable JSON manifest payload inside the API envelope. The API does not write report files server-side.

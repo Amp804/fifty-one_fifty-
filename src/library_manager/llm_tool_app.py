@@ -1,0 +1,372 @@
+from __future__ import annotations
+
+import argparse
+import os
+from dataclasses import replace
+from typing import Any, Sequence
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+import uvicorn
+
+from library_manager.config import load_config
+from library_manager.api.deps import get_db
+from library_manager.api.envelope import envelope
+from library_manager.search_capabilities import get_search_capability, search_capability_registry, search_request_contract
+from library_manager.search_execution import execute_search
+from library_manager.search_request import (
+    LibrarySearchEstimateBody,
+    LibrarySearchExecuteSmallBody,
+    SearchRequestBase,
+    clamp_large_search_threshold,
+    validate_search_request,
+)
+
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8001
+PROFILE_ENV_VAR = "LIBRARY_MANAGER_LLM_TOOL_PROFILE"
+ALLOWED_ORIGINS_ENV_VAR = "LIBRARY_MANAGER_LLM_TOOL_ALLOWED_ORIGINS"
+
+
+def create_app(*, profile: str | None = None, allowed_origins: Sequence[str] | None = None) -> FastAPI:
+    selected_profile = _resolve_profile(profile)
+    app = FastAPI(
+        title="Library Manager LLM Tool Server",
+        version="0.1.0",
+        description="Provider-neutral read-only OpenAPI tool server for library search clients.",
+        docs_url=None,
+        redoc_url=None,
+    )
+    origins = _resolve_allowed_origins(allowed_origins)
+    if origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=origins,
+            allow_credentials=False,
+            allow_methods=["GET", "POST", "OPTIONS"],
+            allow_headers=["*"],
+        )
+
+    @app.get("/tools/library-search/context", operation_id="get_library_search_context")
+    def library_search_context():
+        return envelope(_build_context(selected_profile))
+
+    @app.post("/tools/library-search/estimate", operation_id="estimate_library_search")
+    def estimate_library_search(body: LibrarySearchEstimateBody):
+        result, errors = _estimate_search(selected_profile, body)
+        return envelope(result, errors=errors)
+
+    @app.post("/tools/library-search/execute-small", operation_id="execute_small_library_search")
+    def execute_small_library_search(body: LibrarySearchExecuteSmallBody):
+        result, errors = _execute_small_search(selected_profile, body)
+        return envelope(result, errors=errors)
+
+    return app
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Run the local read-only LLM search tool server.")
+    parser.add_argument("--host", default=_resolve_host())
+    parser.add_argument("--port", type=int, default=_resolve_port())
+    parser.add_argument("--profile", default=_resolve_profile(None))
+    parser.add_argument("--allow-origin", action="append", default=None, help="Optional browser origin allowed by CORS. May be repeated.")
+    parser.add_argument("--log-level", default="info")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    app = create_app(profile=args.profile, allowed_origins=_normalize_origins(args.allow_origin))
+    uvicorn.run(app, host=args.host, port=args.port, reload=False, log_level=args.log_level)
+    return 0
+
+
+def _build_context(profile: str) -> dict[str, Any]:
+    db = get_db(profile)
+    registry = search_capability_registry(db)
+    capabilities_by_id = {item["id"]: item for item in registry["capabilities"]}
+    modes = [_tool_mode_info(capabilities_by_id[search_id]) for search_id in registry["execution_modes"]]
+    deferred_modes = [
+        _tool_deferred_mode(capability)
+        for capability in registry["capabilities"]
+        if capability.get("execution_state") == "deferred"
+    ]
+    config = load_config()
+    roots = [
+        {
+            "root_id": root.root_id,
+            "root_name": root.root_name,
+            "display_name": root.root_name,
+            "enabled": root.enabled,
+            "role": root.role,
+        }
+        for root in sorted(config.library_roots, key=lambda item: item.order)
+    ]
+    tag_storage = _tag_storage_summary(capabilities_by_id)
+    contract = search_request_contract()
+    return {
+        "profile": profile,
+        "read_only": True,
+        "database_written": False,
+        "execution_mode_count": len(modes),
+        "execution_modes": modes,
+        "deferred_modes": deferred_modes,
+        "configured_roots": roots,
+        "tag_storage": tag_storage,
+        "hard_caps": contract["hard_caps"],
+        "criteria_policy": contract["criteria_notes"],
+        "read_only_rules": [
+            "Use the tool server only for read-only search requests.",
+            "Do not submit allow_large_search through this tool surface.",
+            "Do not infer race, ethnicity, age, identity, NSFW, watermark, or style from pixels.",
+            "Use existing metadata, tags, paths, folders, anchors, and stored evidence only.",
+        ],
+    }
+
+
+def _estimate_search(profile: str, body: SearchRequestBase) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    search_id = body.resolved_search_id()
+    db = get_db(profile)
+    capability = get_search_capability(db, search_id)
+    validation = _validate_tool_request(body, capability)
+    if validation:
+        return _blocked_tool_payload(body, _reason_messages(validation), code=_reason_code(validation))
+    if capability is None:
+        return _blocked_tool_payload(body, [f"Unknown search capability: {search_id}"], code="unknown_search_mode")
+    if not capability.get("execution_supported"):
+        return _non_executable_tool_payload(body, capability)
+
+    options = body.to_options(allow_large_search=False, estimate_only=True)
+    result = execute_search(db, options)
+    return result, _result_errors(result)
+
+
+def _execute_small_search(profile: str, body: SearchRequestBase) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    search_id = body.resolved_search_id()
+    db = get_db(profile)
+    capability = get_search_capability(db, search_id)
+    validation = _validate_tool_request(body, capability)
+    if validation:
+        return _blocked_tool_payload(body, _reason_messages(validation), code=_reason_code(validation))
+    if capability is None:
+        return _blocked_tool_payload(body, [f"Unknown search capability: {search_id}"], code="unknown_search_mode")
+    if not capability.get("execution_supported"):
+        return _non_executable_tool_payload(body, capability)
+
+    resolved_threshold = clamp_large_search_threshold(body.large_search_threshold)
+    preflight_options = replace(
+        body.to_options(allow_large_search=False, estimate_only=True),
+        large_search_threshold=resolved_threshold,
+        allow_large_search=False,
+    )
+    estimate = execute_search(db, preflight_options)
+    if estimate.get("status") != "ok":
+        return estimate, _result_errors(estimate)
+    candidate_count = estimate.get("candidate_count_estimate")
+    if candidate_count is None:
+        candidate_count = estimate.get("candidate_count")
+    if isinstance(candidate_count, int) and candidate_count > resolved_threshold:
+        payload, errors = _blocked_tool_payload(
+            body,
+            [
+                f"Estimated candidate count {candidate_count} exceeds tool threshold {resolved_threshold}.",
+                "Narrow by root, path, folder, tags, or anchor.",
+            ],
+        )
+        payload["candidate_count_estimate"] = candidate_count
+        payload["would_exceed_threshold"] = True
+        return payload, errors
+
+    execute_options = replace(preflight_options, estimate_only=False)
+    result = execute_search(db, execute_options)
+    result.setdefault("preflight", {})
+    result["preflight"] = {
+        "status": estimate.get("status"),
+        "candidate_count_estimate": candidate_count,
+        "would_exceed_threshold": estimate.get("would_exceed_threshold"),
+        "would_run": estimate.get("would_run"),
+    }
+    return result, _result_errors(result)
+
+
+def _validate_tool_request(body: SearchRequestBase, capability: dict[str, Any] | None) -> list[dict[str, str]]:
+    return validate_search_request(body, capability)
+
+
+def _blocked_tool_payload(body: SearchRequestBase, reasons: list[str], *, code: str = "invalid_request") -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    search_id = (body.search_id or body.search_mode or "unknown_search").strip() or "unknown_search"
+    payload = {
+        "search_id": search_id,
+        "status": "blocked",
+        "read_only": True,
+        "database_written": False,
+        "returned": 0,
+        "scanned": 0,
+        "would_run": False,
+        "would_exceed_threshold": False,
+        "criteria": {
+            "root_ids": list(body.root_ids),
+            "path_filter": body.path_filter,
+            "folder_filter": body.folder_filter,
+            "include_tags": list(body.include_tags),
+            "include_all_tags": list(body.include_all_tags),
+            "include_any_tags": list(body.include_any_tags),
+            "exclude_tags": list(body.exclude_tags),
+            "estimate_only": bool(body.estimate_only),
+            "large_search_threshold": body.large_search_threshold,
+        },
+        "warnings": [],
+        "suggestions": _suggestions_from_reasons(reasons),
+        "timing_ms": {"total": 0.0},
+        "blocked_reasons": reasons,
+    }
+    errors = [{"code": code, "message": reason} for reason in reasons]
+    return payload, errors
+
+
+def _reason_messages(errors: list[dict[str, Any]]) -> list[str]:
+    messages: list[str] = []
+    for error in errors:
+        if isinstance(error, dict):
+            message = error.get("message")
+            if isinstance(message, str) and message.strip():
+                messages.append(message.strip())
+        elif isinstance(error, str) and error.strip():
+            messages.append(error.strip())
+    return messages
+
+
+def _reason_code(errors: list[dict[str, Any]]) -> str:
+    for error in errors:
+        if isinstance(error, dict):
+            code = error.get("code")
+            if isinstance(code, str) and code.strip():
+                return code.strip()
+    return "invalid_request"
+
+
+def _result_errors(result: dict[str, Any]) -> list[dict[str, Any]]:
+    status = str(result.get("status") or "").strip().lower()
+    if status == "ok":
+        return []
+    reasons = [str(reason) for reason in result.get("blocked_reasons") or result.get("warnings") or [] if str(reason).strip()]
+    if not reasons:
+        reasons = [f"Search returned status {status or 'unknown'}."]
+    code = "search_blocked" if status == "blocked" else "search_partially_available" if status == "partially_available" else "search_error"
+    return [{"code": code, "message": reason} for reason in reasons]
+
+
+def _non_executable_tool_payload(body: SearchRequestBase, capability: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    search_id = (body.search_id or body.search_mode or "unknown_search").strip() or "unknown_search"
+    execution_state = capability.get("execution_state") or "not_implemented"
+    execution_reason = capability.get("execution_reason") or f"Search mode {search_id} is not executable in Track A"
+    payload, errors = _blocked_tool_payload(body, [execution_reason], code="search_mode_not_executable")
+    payload["execution_state"] = execution_state
+    payload["execution_reason"] = execution_reason
+    return payload, errors
+
+
+def _tool_mode_info(capability: dict[str, Any]) -> dict[str, Any]:
+    request_contract = capability.get("request_contract") or {}
+    return {
+        "id": capability["id"],
+        "name": capability["name"],
+        "description": capability["description"],
+        "execution_supported": capability["execution_supported"],
+        "execution_state": capability["execution_state"],
+        "execution_reason": capability["execution_reason"],
+        "can_estimate_without_scoring": request_contract.get("can_estimate_without_scoring", False),
+        "supports_large_search_preflight": request_contract.get("supports_large_search_preflight", False),
+        "request_contract": {
+            "supported_criteria": request_contract.get("supported_criteria", []),
+            "common_request_options": request_contract.get("common_request_options", []),
+            "mode_specific_options": request_contract.get("mode_specific_options", []),
+            "request_options": request_contract.get("request_options", []),
+            "anchor_input": request_contract.get("anchor_input", {"required": False, "one_of": []}),
+            "hard_caps": request_contract.get("hard_caps", {}),
+            "read_only": request_contract.get("read_only", True),
+        },
+        "read_only": capability.get("read_only", True),
+    }
+
+
+def _suggestions_from_reasons(reasons: list[str]) -> list[str]:
+    combined = " ".join(reasons).lower()
+    suggestions: list[str] = []
+    if "anchor" in combined:
+        suggestions.append("Provide anchor_file_id or anchor_path.")
+    if any(token in combined for token in ("root", "path", "folder")):
+        suggestions.append("Narrow by root, path, or folder criteria.")
+    if any(token in combined for token in ("tag", "large_search_threshold", "candidate")):
+        suggestions.append("Narrow by tags or lower the candidate pool.")
+    if not suggestions:
+        suggestions.append("Choose a callable mode from context and narrow the search criteria.")
+    return list(dict.fromkeys(suggestions))
+
+
+def _tool_deferred_mode(capability: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": capability["id"],
+        "name": capability["name"],
+        "description": capability["description"],
+        "execution_supported": capability["execution_supported"],
+        "execution_state": capability["execution_state"],
+        "execution_reason": capability["execution_reason"],
+    }
+
+
+def _tag_storage_summary(capabilities_by_id: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    capability = capabilities_by_id.get("tag_gap_candidates")
+    if capability is None:
+        return {
+            "available": False,
+            "status": "unknown",
+            "reason": "Tag storage capability is not present in this profile.",
+        }
+    status = capability.get("status")
+    return {
+        "available": status == "available",
+        "status": status,
+        "reason": capability.get("execution_reason"),
+    }
+
+
+def _resolve_profile(profile: str | None) -> str:
+    return (profile or os.environ.get(PROFILE_ENV_VAR) or "production").strip() or "production"
+
+
+def _resolve_host() -> str:
+    return (os.environ.get("LIBRARY_MANAGER_LLM_TOOL_HOST") or DEFAULT_HOST).strip() or DEFAULT_HOST
+
+
+def _resolve_port() -> int:
+    raw = (os.environ.get("LIBRARY_MANAGER_LLM_TOOL_PORT") or str(DEFAULT_PORT)).strip()
+    try:
+        return max(1, int(raw))
+    except Exception:
+        return DEFAULT_PORT
+
+
+def _resolve_allowed_origins(allowed_origins: Sequence[str] | None) -> list[str]:
+    origins = list(allowed_origins or ())
+    if origins:
+        return [origin.strip() for origin in origins if origin.strip()]
+    raw = (os.environ.get(ALLOWED_ORIGINS_ENV_VAR) or "").strip()
+    if not raw:
+        return []
+    return [origin.strip() for origin in raw.split(",") if origin.strip()]
+
+
+def _normalize_origins(values: Sequence[str] | None) -> list[str]:
+    if not values:
+        return []
+    return [origin.strip() for origin in values if origin and origin.strip()]
+
+
+app = create_app()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
