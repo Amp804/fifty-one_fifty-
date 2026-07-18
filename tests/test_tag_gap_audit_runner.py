@@ -8,6 +8,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from fastapi.testclient import TestClient
 
@@ -15,6 +16,10 @@ from library_manager.api.app import create_app
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.tag_audit.scanner import AuditRunOptions, run_tag_gap_audit
 from library_manager.tag_audit.schema import setup_tag_audit_schema
+from library_manager.tag_audit.schema import (
+    LEGACY_WRITE_ACKNOWLEDGEMENT_ENV_VAR,
+    LEGACY_WRITE_ACKNOWLEDGEMENT_VALUE,
+)
 
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "synthetic_library_fixture.sqlite"
@@ -26,9 +31,15 @@ class TagGapAuditRunnerTests(unittest.TestCase):
         self.db_path = Path(self.tmp.name) / "fixture.sqlite"
         shutil.copy2(FIXTURE, self.db_path)
         self.output_root = Path(self.tmp.name) / "reports" / "tag_audit"
+        self.previous_acknowledgement = os.environ.get(LEGACY_WRITE_ACKNOWLEDGEMENT_ENV_VAR)
+        os.environ[LEGACY_WRITE_ACKNOWLEDGEMENT_ENV_VAR] = LEGACY_WRITE_ACKNOWLEDGEMENT_VALUE
         self._insert_metadata_rows()
 
     def tearDown(self) -> None:
+        if self.previous_acknowledgement is None:
+            os.environ.pop(LEGACY_WRITE_ACKNOWLEDGEMENT_ENV_VAR, None)
+        else:
+            os.environ[LEGACY_WRITE_ACKNOWLEDGEMENT_ENV_VAR] = self.previous_acknowledgement
         gc.collect()
         self.tmp.cleanup()
 
@@ -124,6 +135,22 @@ class TagGapAuditRunnerTests(unittest.TestCase):
         with sqlite3.connect(self.db_path) as conn:
             rows_after = conn.execute("SELECT COUNT(*) FROM tag_audit_proposals").fetchone()[0]
         self.assertEqual(rows_before, rows_after)
+
+    def test_write_proposals_require_explicit_legacy_write_acknowledgement(self) -> None:
+        setup_tag_audit_schema(self.db_path, apply=True, allow_db_path=True, reports_dir=Path(self.tmp.name) / "schema_reports")
+        before_counts = self._non_audit_counts()
+        with mock.patch.dict(os.environ, {LEGACY_WRITE_ACKNOWLEDGEMENT_ENV_VAR: "incorrect"}):
+            with self.assertRaises(RuntimeError):
+                run_tag_gap_audit(
+                    AuditRunOptions(
+                        db_path=self.db_path,
+                        profile="blasian_metadata_gap",
+                        write_proposals=True,
+                        dry_run=False,
+                        output_root=self.output_root,
+                    )
+                )
+        self.assertEqual(before_counts, self._non_audit_counts())
 
     def test_row_limit_and_api_read_endpoints(self) -> None:
         setup_tag_audit_schema(self.db_path, apply=True, allow_db_path=True, reports_dir=Path(self.tmp.name) / "schema_reports")

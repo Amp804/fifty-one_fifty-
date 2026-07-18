@@ -79,7 +79,7 @@ def create_app() -> FastAPI:
     app.include_router(face_search.router)
     app.include_router(datasets.router)
     app.include_router(tag_audit.router)
-    app.include_router(ingestion.router)
+    app.include_router(ingestion.preflight_router)
     return app
 
 

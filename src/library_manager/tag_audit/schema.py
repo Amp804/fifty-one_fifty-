@@ -11,6 +11,8 @@ from typing import Any, Iterable, Sequence
 
 
 VERIFIED_PRODUCTION_DB_PATH = Path(r"G:\Programs\scripts\library_index\library_index.sqlite")
+LEGACY_WRITE_ACKNOWLEDGEMENT_ENV_VAR = "LIBRARY_MANAGER_LEGACY_TAG_AUDIT_WRITE_ACKNOWLEDGEMENT"
+LEGACY_WRITE_ACKNOWLEDGEMENT_VALUE = "I_ACKNOWLEDGE_LEGACY_TAG_AUDIT_WRITES"
 
 
 @dataclass(frozen=True)
@@ -288,6 +290,8 @@ def setup_tag_audit_schema(
         raise ValueError("--apply and --dry-run are mutually exclusive")
     if not apply and not dry_run:
         dry_run = True
+    if apply:
+        require_legacy_tag_audit_write_acknowledgement()
 
     path = Path(db_path)
     if not path.exists():
@@ -344,6 +348,14 @@ def ensure_schema_statement_allowed(statement: SchemaStatement) -> None:
         raise ValueError(f"Refusing unexpected schema SQL for {statement.object_name}: {_single_sql(statement.sql)}")
 
 
+def require_legacy_tag_audit_write_acknowledgement(value: str | None = None) -> None:
+    acknowledgement = value if value is not None else os.environ.get(LEGACY_WRITE_ACKNOWLEDGEMENT_ENV_VAR)
+    if acknowledgement != LEGACY_WRITE_ACKNOWLEDGEMENT_VALUE:
+        raise RuntimeError(
+            f"Set {LEGACY_WRITE_ACKNOWLEDGEMENT_ENV_VAR} to the exact documented acknowledgement value before using legacy tag-audit writes."
+        )
+
+
 def ensure_write_targets_tag_audit(sql: str) -> None:
     normalized = " ".join(sql.strip().lower().split())
     if re.match(r"^insert\s+(or\s+\w+\s+)?into\s+tag_audit_", normalized):
@@ -355,11 +367,13 @@ def ensure_write_targets_tag_audit(sql: str) -> None:
 
 
 def execute_audit_write(conn: sqlite3.Connection, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
+    require_legacy_tag_audit_write_acknowledgement()
     ensure_write_targets_tag_audit(sql)
     return conn.execute(sql, tuple(params))
 
 
 def executemany_audit_write(conn: sqlite3.Connection, sql: str, rows: Iterable[Iterable[Any]]) -> sqlite3.Cursor:
+    require_legacy_tag_audit_write_acknowledgement()
     ensure_write_targets_tag_audit(sql)
     return conn.executemany(sql, [tuple(row) for row in rows])
 

@@ -14,7 +14,7 @@ from unittest import mock
 
 from fastapi.testclient import TestClient
 
-from library_manager.api.app import create_app
+from library_manager.api.writer_app import create_app
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.ingestion_preflight import IngestionPreflightService
 from library_manager.ingestion_registration import (

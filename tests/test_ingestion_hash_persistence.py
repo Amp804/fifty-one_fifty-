@@ -15,7 +15,7 @@ from unittest import mock
 
 from fastapi.testclient import TestClient
 
-from library_manager.api.app import create_app
+from library_manager.api.writer_app import create_app
 from library_manager.db.controlled_writer import ControlledExactHashWriter, ControlledSQLiteWriter
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.ingestion_hash_persistence import (

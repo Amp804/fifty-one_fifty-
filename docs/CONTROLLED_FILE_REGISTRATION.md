@@ -30,6 +30,18 @@ If hashes are requested later, they remain optional and bounded. Registration do
 
 Exact SHA-256 persistence is a separate controlled operation (`POST /ingestion/hashes/persist` and `tools/persist_ingestion_hashes.py`). It applies only to already-registered files and is intentionally distinct from registration so file creation and hash backfill can be reviewed independently.
 
+## API Boundary
+
+`POST /ingestion/register` is not mounted by the normal read-only application. It is available through the separately enabled writer application:
+
+```powershell
+$env:PYTHONPATH = "G:\Programs\library_manager\src"
+$env:LIBRARY_MANAGER_WRITER_ACKNOWLEDGEMENT = "I_ACKNOWLEDGE_THIS_LOCAL_API_CAN_WRITE_PRODUCTION_SQLITE"
+python -m library_manager.api.writer_app --host 127.0.0.1 --port 8002
+```
+
+The writer application is unauthenticated and must not be exposed to a LAN or the internet. Its acknowledgement is a startup safety guard, not authentication. `tools/register_ingestion.py` remains the supported CLI workflow and uses the same registration service and operation safeguards.
+
 The registration response keeps request provenance fields (`operation_id`, `requested_by`, `reason`, `source_type`, `source_reference`) and reports the live schema guard outcome before any write transaction starts. If the `files` table is missing required columns or the `file_id` generation contract is not supported, the request is blocked explicitly rather than failing inside SQLite.
 
 ## Safety And Idempotency
