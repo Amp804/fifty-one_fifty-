@@ -23,7 +23,7 @@ This draft describes the implemented normal read-only application and the separa
 
 Cloud agents should normally receive `read` plus `propose`.
 
-`python -m library_manager.api.app` is the normal read-only service. It does not mount controlled registration, exact-hash persistence, or future mutation/admin routers. `python -m library_manager.api.writer_app` is a separate unauthenticated writer service whose supported startup requires an exact acknowledgement and accepts loopback hosts only. The acknowledgement is an operator safety guard, not authentication, and must never be used to justify LAN or internet exposure.
+`python -m library_manager.api.app` is the normal read-only service. It does not mount controlled registration, exact-hash persistence, or future mutation/admin routers. `python -m library_manager.api.writer_app` is a separate unauthenticated writer service whose supported startup requires an exact acknowledgement and accepts loopback hosts only. The writer application rechecks the acknowledgement before every HTTP request so missing, incorrect, or removed acknowledgement state fails closed before validation or service invocation. The acknowledgement is an operator safety guard, not authentication, and must never be used to justify LAN or internet exposure.
 
 The local FastAPI service is the control and policy boundary. Model providers may be local or cloud, but they must use provider adapters and controlled tool contracts. Cloud providers never receive unrestricted SQLite, filesystem, shell, Python, or write access.
 
@@ -164,7 +164,7 @@ The separate writer application exposes only:
 - `POST /ingestion/register`
 - `POST /ingestion/hashes/persist`
 
-It does not expose search, LLM tools, relocation, tag-audit reads, schema browsing, People, datasets, models, providers, or unrelated administration. Its supported startup requires `LIBRARY_MANAGER_WRITER_ACKNOWLEDGEMENT=I_ACKNOWLEDGE_THIS_LOCAL_API_CAN_WRITE_PRODUCTION_SQLITE` and accepts only `127.0.0.1`, `localhost`, or `::1`. The service is not authenticated.
+It does not expose search, LLM tools, relocation, tag-audit reads, schema browsing, People, datasets, models, providers, or unrelated administration. Its supported startup requires `LIBRARY_MANAGER_WRITER_ACKNOWLEDGEMENT=I_ACKNOWLEDGE_THIS_LOCAL_API_CAN_WRITE_PRODUCTION_SQLITE` and accepts only `127.0.0.1`, `localhost`, or `::1`. The same exact acknowledgement is enforced at request time. Disabled requests return a structured `503` with `database_written=false` before ingestion validation or service invocation. The service is not authenticated.
 
 `POST /ingestion/register` is the controlled write step that consumes the same approved logical-root and root-relative scope. Dry run is the default. Applying changes requires `apply=true` plus the exact confirmation token, and the endpoint only inserts new file rows. It does not update existing rows, move files, write EXIF/XMP, create embeddings, or infer tags/identity/NSFW state. The response distinguishes preview counts from inserted counts, reports a stable request or batch identifier, and returns `database_written=false` whenever no write was performed.
 

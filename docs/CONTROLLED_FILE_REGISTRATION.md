@@ -40,7 +40,7 @@ $env:LIBRARY_MANAGER_WRITER_ACKNOWLEDGEMENT = "I_ACKNOWLEDGE_THIS_LOCAL_API_CAN_
 python -m library_manager.api.writer_app --host 127.0.0.1 --port 8002
 ```
 
-The writer application is unauthenticated and must not be exposed to a LAN or the internet. Its acknowledgement is a startup safety guard, not authentication. `tools/register_ingestion.py` remains the supported CLI workflow and uses the same registration service and operation safeguards.
+The writer application is unauthenticated and must not be exposed to a LAN or the internet. Its acknowledgement is enforced at startup and before every HTTP request, but remains a safety guard rather than authentication. `tools/register_ingestion.py` remains the supported CLI workflow and uses the same registration service and operation safeguards.
 
 The registration response keeps request provenance fields (`operation_id`, `requested_by`, `reason`, `source_type`, `source_reference`) and reports the live schema guard outcome before any write transaction starts. If the `files` table is missing required columns or the `file_id` generation contract is not supported, the request is blocked explicitly rather than failing inside SQLite.
 

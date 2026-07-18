@@ -110,13 +110,13 @@ $env:LIBRARY_MANAGER_WRITER_ACKNOWLEDGEMENT = "I_ACKNOWLEDGE_THIS_LOCAL_API_CAN_
 G:\Programs\stable-diffusion-webui-forge\venv\Scripts\python.exe -m library_manager.api.writer_app --host 127.0.0.1 --port 8002
 ```
 
-The supported startup accepts only `127.0.0.1`, `localhost`, and `::1`; it rejects wildcard, LAN, and arbitrary hostname values. The acknowledgement is deliberately not a secret and is not authentication. Do not connect Open WebUI, Ollama, cloud agents, browser extensions, or general-purpose custom clients to this application. Stop it when the controlled operation is complete and clear the acknowledgement in that shell:
+The supported startup accepts only `127.0.0.1`, `localhost`, and `::1`; it rejects wildcard, LAN, and arbitrary hostname values. Startup and every HTTP request require the exact acknowledgement. Missing, incorrect, or removed acknowledgement state returns a structured `503` with `database_written=false` before request validation or ingestion service invocation. The acknowledgement is deliberately not a secret and is not authentication. Do not connect Open WebUI, Ollama, cloud agents, browser extensions, or general-purpose custom clients to this application. Stop it when the controlled operation is complete and clear the acknowledgement in that shell:
 
 ```powershell
 Remove-Item Env:LIBRARY_MANAGER_WRITER_ACKNOWLEDGEMENT -ErrorAction SilentlyContinue
 ```
 
-The startup guard protects the supported module/CLI path and normal ASGI lifespan startup. Python cannot prevent every third-party ASGI runner from deliberately disabling lifespan handling or rebinding an imported application object, so operator deployment discipline remains part of the boundary.
+The startup checks protect the supported module/CLI path and normal ASGI lifespan startup. The request middleware independently checks every HTTP request, including clients or runners that skip lifespan. Python cannot prevent deliberate code changes, middleware removal, or separately remounting the router in another application, so operator deployment discipline remains part of the boundary.
 
 ## Start the local LLM tool server
 

@@ -54,7 +54,8 @@ class ApiWriteBoundaryTests(unittest.TestCase):
 
     def test_default_app_still_routes_ingestion_preflight(self) -> None:
         client = TestClient(create_read_only_app())
-        response = client.post("/ingestion/preflight?profile=fixture", json={})
+        with mock.patch.dict(os.environ, {writer_app.ACKNOWLEDGEMENT_ENV_VAR: "incorrect"}):
+            response = client.post("/ingestion/preflight?profile=fixture", json={})
         self.assertEqual(response.status_code, 422)
 
     def test_writer_app_exposes_only_controlled_ingestion_routes(self) -> None:
@@ -77,6 +78,99 @@ class ApiWriteBoundaryTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 with TestClient(writer_app.create_app()):
                     pass
+
+    def test_writer_request_guard_blocks_clients_that_skip_lifespan(self) -> None:
+        client = TestClient(writer_app.create_app())
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(writer_app.ACKNOWLEDGEMENT_ENV_VAR, None)
+            response = client.post("/ingestion/preflight?profile=fixture", json={})
+        self._assert_writer_disabled(response)
+
+    def test_writer_request_guard_blocks_services_before_invocation(self) -> None:
+        client = TestClient(writer_app.create_app())
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(writer_app.ACKNOWLEDGEMENT_ENV_VAR, None)
+            with mock.patch("library_manager.api.ingestion.IngestionPreflightService") as preflight_service:
+                preflight_response = client.post(
+                    "/ingestion/preflight?profile=fixture",
+                    json={"root_id": "fixture_root", "relative_path": "scope"},
+                )
+            with mock.patch("library_manager.api.ingestion.ControlledFileRegistrationService") as registration_service:
+                registration_response = client.post(
+                    "/ingestion/register?profile=fixture",
+                    json={"root_id": "fixture_root", "relative_path": "scope"},
+                )
+            with mock.patch("library_manager.api.ingestion.ExactHashPersistenceService") as hash_service:
+                hash_response = client.post(
+                    "/ingestion/hashes/persist?profile=fixture",
+                    json={
+                        "root_id": "fixture_root",
+                        "relative_path": "scope",
+                        "file_ids": [1],
+                        "operation_id": "test_operation",
+                    },
+                )
+        self._assert_writer_disabled(preflight_response)
+        self._assert_writer_disabled(registration_response)
+        self._assert_writer_disabled(hash_response)
+        preflight_service.assert_not_called()
+        registration_service.assert_not_called()
+        hash_service.assert_not_called()
+
+    def test_writer_request_guard_rejects_incorrect_acknowledgement(self) -> None:
+        client = TestClient(writer_app.create_app())
+        with mock.patch.dict(os.environ, {writer_app.ACKNOWLEDGEMENT_ENV_VAR: "incorrect"}):
+            response = client.post("/ingestion/register?profile=fixture", json={})
+        self._assert_writer_disabled(response)
+
+    def test_exact_acknowledgement_reaches_validation_and_services_without_lifespan(self) -> None:
+        client = TestClient(writer_app.create_app())
+        registration = mock.Mock()
+        registration.register.return_value = {"status": "ok", "database_written": False}
+        hash_persistence = mock.Mock()
+        hash_persistence.persist.return_value = {"status": "ok", "database_written": False}
+        with mock.patch.dict(
+            os.environ,
+            {writer_app.ACKNOWLEDGEMENT_ENV_VAR: writer_app.ACKNOWLEDGEMENT_VALUE},
+        ):
+            validation_response = client.post("/ingestion/preflight?profile=fixture", json={})
+            with mock.patch(
+                "library_manager.api.ingestion.ControlledFileRegistrationService",
+                return_value=registration,
+            ):
+                registration_response = client.post(
+                    "/ingestion/register?profile=fixture",
+                    json={"root_id": "fixture_root", "relative_path": "scope"},
+                )
+            with mock.patch(
+                "library_manager.api.ingestion.ExactHashPersistenceService",
+                return_value=hash_persistence,
+            ):
+                hash_response = client.post(
+                    "/ingestion/hashes/persist?profile=fixture",
+                    json={
+                        "root_id": "fixture_root",
+                        "relative_path": "scope",
+                        "file_ids": [1],
+                        "operation_id": "test_operation",
+                    },
+                )
+        self.assertEqual(validation_response.status_code, 422)
+        self.assertEqual(registration_response.status_code, 200)
+        self.assertEqual(hash_response.status_code, 200)
+        registration.register.assert_called_once()
+        hash_persistence.persist.assert_called_once()
+
+    def test_removing_acknowledgement_after_startup_fails_closed(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {writer_app.ACKNOWLEDGEMENT_ENV_VAR: writer_app.ACKNOWLEDGEMENT_VALUE},
+        ):
+            with TestClient(writer_app.create_app()) as client:
+                self.assertEqual(client.get("/openapi.json").status_code, 200)
+                os.environ.pop(writer_app.ACKNOWLEDGEMENT_ENV_VAR, None)
+                response = client.get("/openapi.json")
+        self._assert_writer_disabled(response)
 
     def test_writer_app_starts_after_exact_acknowledgement(self) -> None:
         with mock.patch.dict(
@@ -119,6 +213,19 @@ class ApiWriteBoundaryTests(unittest.TestCase):
                 ("POST", "/tools/library-search/execute-small"),
             },
         )
+
+    def _assert_writer_disabled(self, response) -> None:
+        self.assertEqual(response.status_code, 503)
+        payload = response.json()
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["data"]["status"], "disabled")
+        self.assertFalse(payload["data"]["writer_api_enabled"])
+        self.assertFalse(payload["data"]["database_written"])
+        self.assertEqual(payload["data"]["required_environment_variable"], writer_app.ACKNOWLEDGEMENT_ENV_VAR)
+        self.assertEqual(payload["errors"][0]["code"], "writer_api_disabled")
+        self.assertIn(writer_app.ACKNOWLEDGEMENT_ENV_VAR, payload["errors"][0]["message"])
+        self.assertNotIn(writer_app.ACKNOWLEDGEMENT_VALUE, response.text)
+        self.assertNotIn("confirmation_token", response.text)
 
 
 if __name__ == "__main__":

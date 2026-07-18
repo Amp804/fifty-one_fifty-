@@ -15,7 +15,7 @@ from unittest import mock
 
 from fastapi.testclient import TestClient
 
-from library_manager.api.writer_app import create_app
+from library_manager.api.writer_app import ACKNOWLEDGEMENT_ENV_VAR, ACKNOWLEDGEMENT_VALUE, create_app
 from library_manager.db.controlled_writer import ControlledExactHashWriter, ControlledSQLiteWriter
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.ingestion_hash_persistence import (
@@ -496,16 +496,17 @@ class IngestionHashPersistenceTests(unittest.TestCase):
 
     def test_api_and_cli_parse_the_same_scope_and_safety_fields(self) -> None:
         client = TestClient(create_app())
-        response = client.post(
-            "/ingestion/hashes/persist?profile=fixture",
-            json={
-                "root_id": "hash_root",
-                "relative_path": "batch",
-                "file_ids": [self.file_ids[0]],
-                "apply": False,
-                "sample_limit": 3,
-            },
-        )
+        with mock.patch.dict(os.environ, {ACKNOWLEDGEMENT_ENV_VAR: ACKNOWLEDGEMENT_VALUE}):
+            response = client.post(
+                "/ingestion/hashes/persist?profile=fixture",
+                json={
+                    "root_id": "hash_root",
+                    "relative_path": "batch",
+                    "file_ids": [self.file_ids[0]],
+                    "apply": False,
+                    "sample_limit": 3,
+                },
+            )
         self.assertEqual(response.status_code, 200)
         payload = response.json()["data"]
         self.assertTrue(payload["dry_run"])

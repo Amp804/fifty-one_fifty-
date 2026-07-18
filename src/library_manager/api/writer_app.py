@@ -5,10 +5,12 @@ from contextlib import asynccontextmanager
 import ipaddress
 import os
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 import uvicorn
 
 from library_manager.api import ingestion
+from library_manager.api.envelope import envelope
 
 
 DEFAULT_HOST = "127.0.0.1"
@@ -35,6 +37,34 @@ def create_app() -> FastAPI:
         ),
         lifespan=_writer_lifespan,
     )
+
+    @app.middleware("http")
+    async def require_writer_acknowledgement(request: Request, call_next):  # noqa: ARG001
+        try:
+            _require_writer_acknowledgement()
+        except RuntimeError:
+            return JSONResponse(
+                status_code=503,
+                content=envelope(
+                    {
+                        "status": "disabled",
+                        "writer_api_enabled": False,
+                        "database_written": False,
+                        "required_environment_variable": ACKNOWLEDGEMENT_ENV_VAR,
+                    },
+                    errors=[
+                        {
+                            "code": "writer_api_disabled",
+                            "message": (
+                                "The writer API is disabled. Set the documented acknowledgement in "
+                                f"{ACKNOWLEDGEMENT_ENV_VAR} before using this application."
+                            ),
+                        }
+                    ],
+                ),
+            )
+        return await call_next(request)
+
     app.include_router(ingestion.preflight_router)
     app.include_router(ingestion.writer_router)
     return app
