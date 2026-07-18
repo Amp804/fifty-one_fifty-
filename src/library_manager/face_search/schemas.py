@@ -90,6 +90,7 @@ class SimilarFaceResponse(BaseModel):
     returned: int = 0
     candidates: list[SimilarFaceCandidate]
     blocked_reasons: list[str] = Field(default_factory=list)
+    validation_errors: list[dict[str, str]] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     suggestions: list[str] = Field(default_factory=list)
     timing_ms: dict[str, float] = Field(default_factory=dict)

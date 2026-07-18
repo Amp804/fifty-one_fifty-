@@ -368,11 +368,59 @@ class FaceSearchTests(unittest.TestCase):
 
     def test_missing_anchor_blocks_before_candidate_work(self) -> None:
         search = FaceSearchRepository(ReadOnlySQLite(FIXTURE), batch_size=2)
-        with mock.patch.object(search, "_load_anchor", side_effect=AssertionError("anchor query must not run")):
-            result = search.find_similar(SimilarFaceRequest())
+        with mock.patch.object(search, "_load_anchor") as load_anchor:
+            with mock.patch.object(search, "_candidate_count") as candidate_count:
+                result = search.find_similar(SimilarFaceRequest())
         self.assertEqual(result["status"], "blocked")
         self.assertEqual(result["validation_errors"][0]["code"], "invalid_request")
         self.assertEqual(result["scanned"], 0)
+        self.assertEqual(result["returned"], 0)
+        self.assertTrue(result["read_only"])
+        self.assertFalse(result["database_written"])
+        load_anchor.assert_not_called()
+        candidate_count.assert_not_called()
+
+    def test_conflicting_anchors_block_both_modes_before_all_search_work(self) -> None:
+        anchor_path = r"G:\private\do-not-echo\anchor.jpg"
+        cases = [
+            ("find_similar", SimilarFaceRequest(anchor_file_id=101, anchor_path=anchor_path)),
+            ("find_compatible", CompatibleFaceRequest(anchor_file_id=101, anchor_path=anchor_path)),
+        ]
+        for method_name, request in cases:
+            with self.subTest(method=method_name):
+                search = FaceSearchRepository(ReadOnlySQLite(FIXTURE), batch_size=2)
+                with mock.patch.object(search, "_load_anchor") as load_anchor:
+                    with mock.patch.object(search, "_candidate_count") as candidate_count:
+                        with mock.patch.object(search, "_anchor_vector") as anchor_vector:
+                            with mock.patch.object(search, "_iter_candidate_batches") as candidate_batches:
+                                with mock.patch(
+                                    "library_manager.face_search.repository.cosine_similarity"
+                                ) as cosine_similarity_mock:
+                                    result = getattr(search, method_name)(request)
+                self.assertEqual(result["status"], "blocked")
+                self.assertEqual(
+                    result["validation_errors"],
+                    [{"code": "invalid_request", "message": "anchor_file_id and anchor_path are mutually exclusive."}],
+                )
+                self.assertEqual(result["scanned"], 0)
+                self.assertEqual(result["returned"], 0)
+                self.assertTrue(result["read_only"])
+                self.assertFalse(result["database_written"])
+                self.assertNotIn(anchor_path, str(result))
+                load_anchor.assert_not_called()
+                candidate_count.assert_not_called()
+                anchor_vector.assert_not_called()
+                candidate_batches.assert_not_called()
+                cosine_similarity_mock.assert_not_called()
+
+    def test_anchor_path_only_remains_valid(self) -> None:
+        anchor_path = self.search.db.fetch_one("SELECT path FROM files WHERE file_id = ?", (101,))["path"]
+        result = self.search.find_similar(
+            SimilarFaceRequest(anchor_path=anchor_path, top_k=2, candidate_limit=2, minimum_similarity=-1)
+        )
+        self.assertIn(result["status"], {"ok", "partial"})
+        self.assertEqual(result["anchor"]["file_id"], 101)
+        self.assertEqual(result["scanned"], 2)
 
     def test_request_schema_rejects_malformed_bounds_and_unknown_fields(self) -> None:
         for payload in (
@@ -397,9 +445,15 @@ class FaceSearchTests(unittest.TestCase):
             json={"anchor_file_id": 101, "large_search_threshold": 1},
         )
         self.assertEqual(estimate.status_code, 200)
+        self.assertTrue(estimate.json()["ok"])
+        self.assertEqual(estimate.json()["errors"], [])
+        self.assertEqual(estimate.json()["data"]["validation_errors"], [])
         self.assertEqual(estimate.json()["data"]["status"], "estimated")
         self.assertEqual(estimate.json()["data"]["scanned"], 0)
         self.assertEqual(blocked.status_code, 200)
+        self.assertTrue(blocked.json()["ok"])
+        self.assertEqual(blocked.json()["errors"], [])
+        self.assertEqual(blocked.json()["data"]["validation_errors"], [])
         self.assertEqual(blocked.json()["data"]["status"], "blocked")
         self.assertEqual(blocked.json()["data"]["scanned"], 0)
         invalid = client.post(
@@ -412,8 +466,71 @@ class FaceSearchTests(unittest.TestCase):
             "/faces/101/neighbors?profile=fixture&estimate_only=true&candidate_limit=3&top_k=3",
         )
         self.assertEqual(get_estimate.status_code, 200)
+        self.assertTrue(get_estimate.json()["ok"])
         self.assertEqual(get_estimate.json()["data"]["status"], "estimated")
         self.assertEqual(get_estimate.json()["data"]["candidate_limit"], 3)
+
+        compatible_get_estimate = client.get(
+            "/faces/101/compatible?profile=fixture&estimate_only=true&candidate_limit=3&top_k=3",
+        )
+        self.assertEqual(compatible_get_estimate.status_code, 200)
+        self.assertTrue(compatible_get_estimate.json()["ok"])
+        self.assertEqual(compatible_get_estimate.json()["data"]["status"], "estimated")
+
+    def test_json_routes_forward_anchor_validation_errors_to_envelope(self) -> None:
+        client = TestClient(create_app())
+        anchor_path = r"G:\private\do-not-echo\anchor.jpg"
+        cases = [
+            ("/face-search/similar?profile=fixture", {}),
+            (
+                "/face-search/similar?profile=fixture",
+                {"anchor_file_id": 101, "anchor_path": anchor_path},
+            ),
+            (
+                "/face-search/compatible?profile=fixture",
+                {"anchor_file_id": 101, "anchor_path": anchor_path},
+            ),
+        ]
+        with mock.patch.object(FaceSearchRepository, "_load_anchor") as load_anchor:
+            with mock.patch.object(FaceSearchRepository, "_candidate_count") as candidate_count:
+                with mock.patch.object(FaceSearchRepository, "_anchor_vector") as anchor_vector:
+                    with mock.patch(
+                        "library_manager.face_search.repository.cosine_similarity"
+                    ) as cosine_similarity_mock:
+                        responses = [client.post(path, json=body) for path, body in cases]
+        for response in responses:
+            with self.subTest(response=response.json()):
+                self.assertEqual(response.status_code, 200)
+                payload = response.json()
+                self.assertFalse(payload["ok"])
+                self.assertEqual(payload["errors"][0]["code"], "invalid_request")
+                self.assertEqual(payload["data"]["status"], "blocked")
+                self.assertEqual(payload["data"]["scanned"], 0)
+                self.assertEqual(payload["data"]["returned"], 0)
+                self.assertTrue(payload["data"]["read_only"])
+                self.assertFalse(payload["data"]["database_written"])
+                self.assertNotIn(anchor_path, response.text)
+        load_anchor.assert_not_called()
+        candidate_count.assert_not_called()
+        anchor_vector.assert_not_called()
+        cosine_similarity_mock.assert_not_called()
+
+    def test_conflicting_anchor_review_blocks_without_artifacts_or_path_echo(self) -> None:
+        client = TestClient(create_app())
+        anchor_path = r"G:\private\do-not-echo\anchor.jpg"
+        with mock.patch(
+            "library_manager.api.face_search.attach_review_artifacts",
+            side_effect=AssertionError("validation block must not generate artifacts"),
+        ):
+            response = client.post(
+                "/face-search/similar/review-html?profile=fixture&include_images=true",
+                json={"anchor_file_id": 101, "anchor_path": anchor_path},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Face search blocked", response.text)
+        self.assertIn("mutually exclusive", response.text)
+        self.assertNotIn(anchor_path, response.text)
+        self.assertNotIn("<table", response.text)
 
     def test_blocked_review_html_does_not_generate_image_artifacts(self) -> None:
         client = TestClient(create_app())

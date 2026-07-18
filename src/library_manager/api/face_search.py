@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any
+
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import HTMLResponse
 
@@ -20,13 +22,18 @@ from .envelope import envelope
 router = APIRouter(tags=["face-search"])
 
 
+def _json_result_envelope(result: dict[str, Any]) -> dict[str, Any]:
+    validation_errors = result.get("validation_errors") or None
+    return envelope(result, errors=validation_errors)
+
+
 @router.post("/face-search/similar")
 def similar_faces(request: SimilarFaceRequest, profile: str = Query("production", pattern="^(production|fixture)$")):
     try:
         result = FaceSearchRepository(get_db(profile)).find_similar(request)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return envelope(result)
+    return _json_result_envelope(result)
 
 
 @router.post("/face-search/compatible")
@@ -35,7 +42,7 @@ def compatible_faces(request: CompatibleFaceRequest, profile: str = Query("produ
         result = FaceSearchRepository(get_db(profile)).find_compatible(request)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return envelope(result)
+    return _json_result_envelope(result)
 
 
 @router.post("/face-search/similar/review-html", response_class=HTMLResponse)
@@ -98,7 +105,7 @@ def face_neighbors(
         result = FaceSearchRepository(get_db(profile)).find_similar(request)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return envelope(result)
+    return _json_result_envelope(result)
 
 
 @router.get("/faces/{face_id}/compatible")
@@ -145,4 +152,4 @@ def face_compatible_neighbors(
         result = FaceSearchRepository(get_db(profile)).find_compatible(request)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return envelope(result)
+    return _json_result_envelope(result)

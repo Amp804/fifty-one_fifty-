@@ -231,6 +231,7 @@ class FaceSearchRepository:
             "returned": len(candidates),
             "candidates": candidates,
             "blocked_reasons": [],
+            "validation_errors": [],
             "warnings": response_warnings[:20],
             "suggestions": [],
             "timing_ms": {
@@ -482,8 +483,12 @@ class FaceSearchRepository:
 
     def _validate_request(self, request: SimilarFaceRequest) -> list[str]:
         errors: list[str] = []
-        if request.anchor_file_id is None and not request.anchor_path:
+        has_anchor_file_id = request.anchor_file_id is not None
+        has_anchor_path = bool(request.anchor_path)
+        if not has_anchor_file_id and not has_anchor_path:
             errors.append("anchor_file_id or anchor_path is required.")
+        elif has_anchor_file_id and has_anchor_path:
+            errors.append("anchor_file_id and anchor_path are mutually exclusive.")
         if request.maximum_similarity is not None and float(request.maximum_similarity) < float(request.minimum_similarity):
             errors.append("maximum_similarity must be greater than or equal to minimum_similarity.")
         if request.face_index != 0:
@@ -705,6 +710,7 @@ class FaceSearchRepository:
             "candidates_returned": 0,
             "candidates": [],
             "blocked_reasons": list(blocked_reasons),
+            "validation_errors": [],
             "warnings": list(warnings),
             "suggestions": list(suggestions),
             "timing_ms": {
