@@ -25,6 +25,7 @@ Implemented:
 - read-only ingestion preflight for approved roots and root-relative scopes, with filesystem classification proposals and no SQLite or source-file writes;
 - batched read-only ingestion preflight lookups with separate filesystem, path, filename/size, hash, and missing-file phase timings plus query counters;
 - batched ingestion preflight path and filename/size lookups now use root-scoped `IN` queries per chunk instead of per-row joins;
+- ingestion SQLite scope lookups treat `_`, `%`, and the SQL escape character literally, matching only the exact root-relative scope or separator-qualified descendants rather than text-prefix siblings;
 - controlled file-registration previews and apply transactions for approved roots, with dry-run default behavior and explicit confirmation gating before any production SQLite writes;
 - controlled exact SHA-256 persistence for already-registered files, with dry-run-first scope checks, idempotent inserts, and no source-file modifications;
 - read-only relocation preflight inventory and destination validation for logical roots, proposed mappings, overlap/collision analysis, and bounded source/destination samples, with explicit complete-versus-sampled reporting and separate exact-path versus Windows case-only collisions;
@@ -89,6 +90,8 @@ Latest local result: 278 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROB
 Current LLM tool projection validation: 285 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1`. A bounded production tool smoke exposed only the three approved routes, returned nine callable modes without physical/configuration details, kept estimate-only scanning at zero, returned five projected rows from a 250-row bounded body-crop scan, found no paths or known schema identifiers recursively, wrote no reports, and left the production SQLite file size and timestamp unchanged.
 
 Current legacy tag-audit quarantine validation: 298 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1`. Production blocking smoke rejected schema setup and proposal-runner writes before database connections, schema statements, or proposal stores were reached. Shared write-helper smoke used a read-only connection and blocked both direct and bulk helpers after `PRAGMA database_list`, before a transaction or mutation SQL. Production SQLite and WAL size/timestamps, SHM size, and the report inventory remained unchanged; opening the read-only WAL connection refreshed the existing SHM modification timestamp.
+
+Current literal ingestion-scope validation: 303 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1`. A bounded read-only production preflight for `ig/120901_` discovered and retained 32 files, completed missing-file assessment with zero missing rows, returned only exact-scope descendants, executed the explicit escaped `LIKE` query, wrote no reports, and left the production SQLite size and modification timestamp unchanged. No registration or hash apply was performed.
 
 ## LLM Tool Decision
 

@@ -335,6 +335,23 @@ class ControlledExactHashWriterTests(unittest.TestCase):
         self.assertEqual(result.inserted_count, 0)
         self.assertEqual(self._hash_row_count(file_id), 0)
 
+    def test_literal_scope_recheck_rejects_wildcard_prefix_sibling(self) -> None:
+        file_path = self.root / "120901A" / "outside.jpg"
+        file_path.parent.mkdir(parents=True)
+        file_path.write_bytes(b"outside-literal-scope")
+        file_id = self._insert_registered_file(file_path, relative_path="120901A\\outside.jpg")
+        content_hash = hashlib.sha256(file_path.read_bytes()).hexdigest()
+        row = self._hash_payload(file_id, file_path, content_hash, relative_path="120901A\\outside.jpg")
+        result = ControlledExactHashWriter(self.db_path).apply_sha256_hashes(
+            "writer_root",
+            "120901_",
+            self.root.resolve(),
+            [row],
+        )
+        self.assertEqual(result.conflict_count, 1)
+        self.assertEqual(result.inserted_count, 0)
+        self.assertEqual(self._hash_row_count(file_id), 0)
+
     def _insert_registered_file(self, path: Path, *, relative_path: str) -> int:
         stat = path.stat()
         writer = ControlledSQLiteWriter(self.db_path)

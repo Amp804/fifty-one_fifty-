@@ -12,6 +12,7 @@ from library_manager.config import AppConfig, LibraryRootConfig, load_config
 from library_manager.db.controlled_writer import ControlledExactHashWriter
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.db.repositories import display_path
+from library_manager.db.sql_scope import literal_relative_scope_query_values
 from library_manager.ingestion_preflight import (
     DEFAULT_LARGE_SCAN_THRESHOLD,
     _clamp_int,
@@ -412,7 +413,11 @@ class ExactHashPersistenceService:
                 source_files_written=False,
                 source_files_modified=False,
                 query_only=self.db.is_query_only(),
-                query_counts=validation["query_counts"],
+                query_counts={
+                    **validation["query_counts"],
+                    "read_only_query_log_delta": read_only_query_delta,
+                    "total": read_only_query_delta,
+                },
                 sample_rows=sample_rows,
                 inserted_rows=[],
                 inserted_hash_ids=[],
@@ -939,8 +944,7 @@ class ExactHashPersistenceService:
             return rows, query_count
         if not scope:
             return [], 0
-        scope_slash = scope.replace("\\", "/")
-        scope_back = scope.replace("/", "\\")
+        scope_back, scope_slash, descendant_back, descendant_slash = literal_relative_scope_query_values(scope)
         if recursive:
             rows = self.db.fetch_all(
                 """
@@ -948,14 +952,14 @@ class ExactHashPersistenceService:
                 FROM files
                 WHERE root_name = ?
                   AND (
-                        relative_path = ?
-                        OR relative_path LIKE ?
-                        OR relative_path LIKE ?
+                        relative_path IN (?, ?)
+                        OR relative_path LIKE ? ESCAPE '!'
+                        OR relative_path LIKE ? ESCAPE '!'
                       )
                 ORDER BY file_id
                 LIMIT ?
                 """,
-                (root_name, scope, f"{scope_slash}/%", f"{scope_back}\\%", max_files + 1),
+                (root_name, scope_back, scope_slash, descendant_back, descendant_slash, max_files + 1),
             )
         else:
             rows = self.db.fetch_all(
@@ -964,13 +968,13 @@ class ExactHashPersistenceService:
                 FROM files
                 WHERE root_name = ?
                   AND (
-                        relative_path = ?
-                        OR parent_folder = ?
+                        relative_path IN (?, ?)
+                        OR parent_folder IN (?, ?)
                       )
                 ORDER BY file_id
                 LIMIT ?
                 """,
-                (root_name, scope, scope, max_files + 1),
+                (root_name, scope_back, scope_slash, scope_back, scope_slash, max_files + 1),
             )
         return rows, 1 if scope else 0
 
@@ -1150,8 +1154,6 @@ class ExactHashPersistenceService:
                 "duplicate_lookup": duplicate_lookup_queries,
                 "transaction_lookup": 0,
                 "transaction_insert": 0,
-                "read_only_query_log_delta": len(self.db.query_log) - discovery_query_count if discovery_query_count else hash_lookup_queries + duplicate_lookup_queries,
-                "total": discovery_query_count + hash_lookup_queries + duplicate_lookup_queries,
             },
             "timing_ms": {
                 "discovery": 0.0,

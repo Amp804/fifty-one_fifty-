@@ -459,6 +459,82 @@ class IngestionHashPersistenceTests(unittest.TestCase):
         self.assertEqual(result["query_counts"]["hash_lookup"], 2)
         self.assertEqual(result["query_counts"]["duplicate_lookup"], 2)
 
+    def test_recursive_scope_discovery_treats_like_characters_literally(self) -> None:
+        cases = [
+            ("120901_", ["120901A", "1209011"]),
+            ("sale%set", ["saleXset", "saleZZset"]),
+            ("bang!scope", ["bangXscope"]),
+        ]
+        writer = ControlledSQLiteWriter(self.db_path)
+        expected_ids: dict[str, int] = {}
+        for scope, siblings in cases:
+            path = self.root / scope / "inside.jpg"
+            path.parent.mkdir(parents=True)
+            result = writer.apply_new_files(
+                "hash_root",
+                [self._registration_row(path, relative_path=f"{scope}\\inside.jpg", content=f"inside-{scope}".encode("utf-8"))],
+            )
+            expected_ids[scope] = result.inserted_file_ids[0]
+            for sibling in siblings:
+                sibling_path = self.root / sibling / "outside.jpg"
+                sibling_path.parent.mkdir(parents=True)
+                writer.apply_new_files(
+                    "hash_root",
+                    [
+                        self._registration_row(
+                            sibling_path,
+                            relative_path=f"{sibling}\\outside.jpg",
+                            content=f"outside-{sibling}".encode("utf-8"),
+                        )
+                    ],
+                )
+
+        for scope, _siblings in cases:
+            with self.subTest(scope=scope):
+                service = self._service()
+                query_log_started = len(service.db.query_log)
+                result = service.persist(
+                    IngestionHashPersistenceRequest(
+                        profile="fixture",
+                        root_id="hash_root",
+                        relative_path=scope,
+                        recursive=True,
+                        sample_limit=10,
+                    )
+                )
+                actual_queries = len(service.db.query_log) - query_log_started
+                self.assertEqual(result["candidate_count"], 1)
+                self.assertEqual(result["eligible_file_ids"], [expected_ids[scope]])
+                self.assertEqual(result["query_counts"]["read_only_query_log_delta"], actual_queries)
+                self.assertEqual(result["query_counts"]["total"], actual_queries)
+                scope_queries = [entry.sql.lower() for entry in service.db.query_log if "relative_path like" in entry.sql.lower()]
+                self.assertTrue(scope_queries)
+                self.assertTrue(all("escape '!'" in sql for sql in scope_queries))
+
+    def test_blocked_hash_query_counts_use_actual_query_log_delta(self) -> None:
+        path = self.root / "count_scope" / "blocked.txt"
+        path.parent.mkdir(parents=True)
+        writer = ControlledSQLiteWriter(self.db_path)
+        writer.apply_new_files(
+            "hash_root",
+            [self._registration_row(path, relative_path="count_scope\\blocked.txt", content=b"not-an-image")],
+        )
+        service = self._service()
+        query_log_started = len(service.db.query_log)
+        result = service.persist(
+            IngestionHashPersistenceRequest(
+                profile="fixture",
+                root_id="hash_root",
+                relative_path="count_scope",
+                recursive=True,
+            )
+        )
+        actual_queries = len(service.db.query_log) - query_log_started
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["query_counts"]["read_only_query_log_delta"], actual_queries)
+        self.assertEqual(result["query_counts"]["total"], actual_queries)
+        self.assertFalse(result["database_written"])
+
     def test_windows_separator_and_case_handling(self) -> None:
         result = self._service().persist(
             IngestionHashPersistenceRequest(

@@ -301,6 +301,8 @@ For a small reviewed batch, exact duplicate evidence may be checked with bounded
 
 Do not continue if the result is blocked, capped, incomplete, missing files unexpectedly, unreadable, conflicting, or different from the intended scope.
 
+Treat `$relativePath` as a literal root-relative path, never a SQL wildcard. Characters such as `_`, `%`, and `!` remain literal. Recursive ingestion scope includes the exact path and descendants after a real slash or backslash separator, but not text-prefix siblings; `120901_` therefore does not include `120901A` or `1209011`. This boundary is shared by preflight missing-file assessment, registration preview, and exact-hash discovery, with transaction-time path rechecks retained for apply operations.
+
 ### Registration dry run
 
 ```powershell
