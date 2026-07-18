@@ -9,10 +9,35 @@ import re
 import sqlite3
 from typing import Any, Iterable, Sequence
 
+from library_manager.config import load_config
 
-VERIFIED_PRODUCTION_DB_PATH = Path(r"G:\Programs\scripts\library_index\library_index.sqlite")
 LEGACY_WRITE_ACKNOWLEDGEMENT_ENV_VAR = "LIBRARY_MANAGER_LEGACY_TAG_AUDIT_WRITE_ACKNOWLEDGEMENT"
 LEGACY_WRITE_ACKNOWLEDGEMENT_VALUE = "I_ACKNOWLEDGE_LEGACY_TAG_AUDIT_WRITES"
+PRODUCTION_WRITE_QUARANTINE_CODE = "legacy_tag_audit_production_writes_quarantined"
+PRODUCTION_WRITE_QUARANTINE_MESSAGE = (
+    "Legacy direct production tag-audit writes are quarantined. Production metadata writes must use a future "
+    "reviewed controlled-writer contract. The legacy acknowledgement environment variable is not authorization "
+    "to bypass this quarantine."
+)
+
+
+class LegacyTagAuditProductionWriteQuarantined(RuntimeError):
+    def __init__(self) -> None:
+        super().__init__(PRODUCTION_WRITE_QUARANTINE_MESSAGE)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": "blocked",
+            "code": PRODUCTION_WRITE_QUARANTINE_CODE,
+            "database_written": False,
+            "message": PRODUCTION_WRITE_QUARANTINE_MESSAGE,
+            "legacy_acknowledgement_environment_variable": LEGACY_WRITE_ACKNOWLEDGEMENT_ENV_VAR,
+            "acknowledgement_authorizes_bypass": False,
+            "suggestion": (
+                "Use fixture or temporary databases for legacy tests and defer production metadata writes to a "
+                "reviewed controlled-writer contract."
+            ),
+        }
 
 
 @dataclass(frozen=True)
@@ -291,13 +316,14 @@ def setup_tag_audit_schema(
     if not apply and not dry_run:
         dry_run = True
     if apply:
+        quarantine_legacy_tag_audit_production_write(db_path)
         require_legacy_tag_audit_write_acknowledgement()
 
     path = Path(db_path)
     if not path.exists():
         raise FileNotFoundError(f"SQLite database not found: {path}")
     if not allow_db_path:
-        expected = list(expected_db_paths or [VERIFIED_PRODUCTION_DB_PATH])
+        expected = list(expected_db_paths or [load_config().database.production_path])
         if not _path_matches_any(path, expected):
             expected_text = ", ".join(str(item) for item in expected)
             raise ValueError(
@@ -356,6 +382,12 @@ def require_legacy_tag_audit_write_acknowledgement(value: str | None = None) -> 
         )
 
 
+def quarantine_legacy_tag_audit_production_write(db_path: str | Path) -> None:
+    configured_production_path = load_config().database.production_path
+    if _paths_refer_to_same_database(Path(db_path), configured_production_path):
+        raise LegacyTagAuditProductionWriteQuarantined()
+
+
 def ensure_write_targets_tag_audit(sql: str) -> None:
     normalized = " ".join(sql.strip().lower().split())
     if re.match(r"^insert\s+(or\s+\w+\s+)?into\s+tag_audit_", normalized):
@@ -367,15 +399,29 @@ def ensure_write_targets_tag_audit(sql: str) -> None:
 
 
 def execute_audit_write(conn: sqlite3.Connection, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
+    quarantine_legacy_tag_audit_connection_write(conn)
     require_legacy_tag_audit_write_acknowledgement()
     ensure_write_targets_tag_audit(sql)
     return conn.execute(sql, tuple(params))
 
 
 def executemany_audit_write(conn: sqlite3.Connection, sql: str, rows: Iterable[Iterable[Any]]) -> sqlite3.Cursor:
+    quarantine_legacy_tag_audit_connection_write(conn)
     require_legacy_tag_audit_write_acknowledgement()
     ensure_write_targets_tag_audit(sql)
     return conn.executemany(sql, [tuple(row) for row in rows])
+
+
+def quarantine_legacy_tag_audit_connection_write(conn: sqlite3.Connection) -> None:
+    configured_production_path = load_config().database.production_path
+    database_rows = conn.execute("PRAGMA database_list").fetchall()
+    for row in database_rows:
+        database_name = str(row[1] or "")
+        database_path = str(row[2] or "").strip()
+        if database_name == "temp" or not database_path:
+            continue
+        if _paths_refer_to_same_database(Path(database_path), configured_production_path):
+            raise LegacyTagAuditProductionWriteQuarantined()
 
 
 def _ensure_safe_run_lifecycle_update(normalized: str, original_sql: str) -> None:
@@ -464,9 +510,21 @@ def _single_sql(sql: str) -> str:
 
 
 def _path_matches_any(path: Path, expected_paths: Sequence[str | Path]) -> bool:
-    actual = _normalized_path(path)
-    return any(actual == _normalized_path(Path(expected)) for expected in expected_paths)
+    return any(_paths_refer_to_same_database(path, Path(expected)) for expected in expected_paths)
+
+
+def _paths_refer_to_same_database(path: Path, expected: Path) -> bool:
+    try:
+        if path.exists() and expected.exists() and os.path.samefile(path, expected):
+            return True
+    except OSError:
+        pass
+    return _normalized_path(path) == _normalized_path(expected)
 
 
 def _normalized_path(path: Path) -> str:
-    return os.path.normcase(str(path.resolve()))
+    try:
+        resolved = path.resolve(strict=False)
+    except OSError:
+        resolved = Path(os.path.abspath(path))
+    return os.path.normcase(os.path.normpath(str(resolved)))

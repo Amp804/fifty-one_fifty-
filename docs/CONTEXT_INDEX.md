@@ -18,7 +18,7 @@ Then choose only task-specific documents from this index.
 - `docs/INGESTION_PREFLIGHT.md`: read-only filesystem ingestion preflight for approved logical roots and root-relative scopes.
 - `docs/CONTROLLED_FILE_REGISTRATION.md`: controlled preview/apply registration for newly arrived files under approved logical roots, available through CLI or the separate writer API.
 - `docs/CONTROLLED_EXACT_HASH_PERSISTENCE.md`: controlled dry-run-first SHA-256 backfill for already-registered files, available through CLI or the separate writer API.
-- `docs/TAG_GAP_AUDITOR.md`: metadata-only audit/proposal schema, runner, reports, and read-only API endpoints.
+- `docs/TAG_GAP_AUDITOR.md`: metadata-only audit/proposal schema, read-only runner/reports/API endpoints, and the configured-production quarantine for legacy direct writers.
 - `docs/METADATA_LIFECYCLE_INVENTORY.md`: read-only inventory of metadata, tag storage, relocation readiness, lifecycle gaps, and redacted draft manifest/table options.
 - `docs/MODEL_PIPELINE_INVENTORY.md`: read-only inventory of processing scripts, model artifacts, SQLite artifact contracts, production coverage, and incremental workflow planning.
 - `docs/PHASE_2_IMPLEMENTATION_REPORT.md`: most recent implementation summary, validation, benchmark and safety results.

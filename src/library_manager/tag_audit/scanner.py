@@ -16,6 +16,7 @@ from .rules import AuditProfile, get_profile, match_patterns
 from .schema import (
     execute_audit_write,
     json_dumps,
+    quarantine_legacy_tag_audit_production_write,
     require_legacy_tag_audit_write_acknowledgement,
     tag_audit_tables_exist,
     utc_now,
@@ -93,6 +94,7 @@ class AuditRunResult:
 
 class TagAuditStore:
     def __init__(self, db_path: str | Path):
+        quarantine_legacy_tag_audit_production_write(db_path)
         require_legacy_tag_audit_write_acknowledgement()
         self.db_path = Path(db_path)
         self.conn = sqlite3.connect(self.db_path)
@@ -327,6 +329,9 @@ class TagAuditStore:
 def run_tag_gap_audit(options: AuditRunOptions) -> AuditRunResult:
     if options.dry_run and options.write_proposals:
         raise ValueError("--dry-run and --write-proposals are mutually exclusive")
+    if options.write_proposals:
+        quarantine_legacy_tag_audit_production_write(options.db_path)
+        require_legacy_tag_audit_write_acknowledgement()
     profile = get_profile(options.profile)
     run_key = options.resume_run_key or run_key_for_profile(profile.profile_key)
     dry_run = not options.write_proposals
@@ -337,7 +342,6 @@ def run_tag_gap_audit(options: AuditRunOptions) -> AuditRunResult:
     run_id: int | None = None
 
     if options.write_proposals:
-        require_legacy_tag_audit_write_acknowledgement()
         store = TagAuditStore(options.db_path)
         store.seed_rules(profile)
         run_id = store.start_run(run_key, profile, options)

@@ -13,6 +13,7 @@ if str(SRC_ROOT) not in sys.path:
 
 from library_manager.tag_audit.rules import list_profiles
 from library_manager.tag_audit.scanner import AuditRunOptions, run_tag_gap_audit
+from library_manager.tag_audit.schema import LegacyTagAuditProductionWriteQuarantined
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -20,7 +21,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--db-path", required=True, help="SQLite database path.")
     parser.add_argument("--profile", required=True, choices=list_profiles(), help="Audit profile to run.")
     parser.add_argument("--dry-run", action="store_true", help="Do not write proposal rows. This is the default unless --write-proposals is supplied.")
-    parser.add_argument("--write-proposals", action="store_true", help="Write only into tag_audit_* proposal tables.")
+    parser.add_argument(
+        "--write-proposals",
+        action="store_true",
+        help="Write only into tag_audit_* tables on a non-production fixture/temporary database.",
+    )
     parser.add_argument("--limit", type=int, help="Maximum file rows to scan.")
     parser.add_argument("--resume-run-key", help="Resume or reuse an existing audit run key without duplicating rows.")
     parser.add_argument("--include-root", action="append", default=[], help="Logical root to include. Repeatable.")
@@ -56,7 +61,11 @@ def main(argv: list[str] | None = None) -> int:
         export_json=args.export_json,
         output_root=args.output_root,
     )
-    result = run_tag_gap_audit(options)
+    try:
+        result = run_tag_gap_audit(options)
+    except LegacyTagAuditProductionWriteQuarantined as exc:
+        print(json.dumps(exc.to_dict(), indent=2, sort_keys=True))
+        return 2
     print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
     return 0
 

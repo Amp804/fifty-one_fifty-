@@ -2,24 +2,29 @@ from __future__ import annotations
 
 import json
 import gc
+import io
 import os
 import shutil
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from contextlib import redirect_stdout
 from unittest import mock
 
 from fastapi.testclient import TestClient
 
 from library_manager.api.app import create_app
+from library_manager.config import CONFIG_ENV_VAR
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.tag_audit.scanner import AuditRunOptions, run_tag_gap_audit
 from library_manager.tag_audit.schema import setup_tag_audit_schema
 from library_manager.tag_audit.schema import (
     LEGACY_WRITE_ACKNOWLEDGEMENT_ENV_VAR,
     LEGACY_WRITE_ACKNOWLEDGEMENT_VALUE,
+    PRODUCTION_WRITE_QUARANTINE_CODE,
 )
+import tools.run_tag_gap_audit as run_tag_gap_audit_tool
 
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "synthetic_library_fixture.sqlite"
@@ -30,8 +35,25 @@ class TagGapAuditRunnerTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.db_path = Path(self.tmp.name) / "fixture.sqlite"
         shutil.copy2(FIXTURE, self.db_path)
+        self.production_db_path = Path(self.tmp.name) / "configured_production.sqlite"
+        shutil.copy2(FIXTURE, self.production_db_path)
         self.output_root = Path(self.tmp.name) / "reports" / "tag_audit"
         self.previous_acknowledgement = os.environ.get(LEGACY_WRITE_ACKNOWLEDGEMENT_ENV_VAR)
+        self.previous_config = os.environ.get(CONFIG_ENV_VAR)
+        self.config_path = Path(self.tmp.name) / "config.json"
+        self.config_path.write_text(
+            json.dumps(
+                {
+                    "database": {
+                        "production_path": str(self.production_db_path),
+                        "fixture_path": str(self.db_path),
+                    },
+                    "paths": {"reports_dir": str(self.output_root)},
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.environ[CONFIG_ENV_VAR] = str(self.config_path)
         os.environ[LEGACY_WRITE_ACKNOWLEDGEMENT_ENV_VAR] = LEGACY_WRITE_ACKNOWLEDGEMENT_VALUE
         self._insert_metadata_rows()
 
@@ -40,6 +62,10 @@ class TagGapAuditRunnerTests(unittest.TestCase):
             os.environ.pop(LEGACY_WRITE_ACKNOWLEDGEMENT_ENV_VAR, None)
         else:
             os.environ[LEGACY_WRITE_ACKNOWLEDGEMENT_ENV_VAR] = self.previous_acknowledgement
+        if self.previous_config is None:
+            os.environ.pop(CONFIG_ENV_VAR, None)
+        else:
+            os.environ[CONFIG_ENV_VAR] = self.previous_config
         gc.collect()
         self.tmp.cleanup()
 
@@ -151,6 +177,71 @@ class TagGapAuditRunnerTests(unittest.TestCase):
                     )
                 )
         self.assertEqual(before_counts, self._non_audit_counts())
+
+    def test_configured_production_proposal_writes_block_before_opening_any_database(self) -> None:
+        before = self.production_db_path.stat()
+        for acknowledgement in (None, LEGACY_WRITE_ACKNOWLEDGEMENT_VALUE):
+            with self.subTest(acknowledgement=acknowledgement):
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    if acknowledgement is None:
+                        os.environ.pop(LEGACY_WRITE_ACKNOWLEDGEMENT_ENV_VAR, None)
+                    else:
+                        os.environ[LEGACY_WRITE_ACKNOWLEDGEMENT_ENV_VAR] = acknowledgement
+                    with mock.patch("library_manager.tag_audit.scanner.ReadOnlySQLite") as read_only:
+                        with mock.patch("library_manager.tag_audit.scanner.TagAuditStore") as store:
+                            with self.assertRaisesRegex(RuntimeError, "production tag-audit writes are quarantined"):
+                                run_tag_gap_audit(
+                                    AuditRunOptions(
+                                        db_path=self.production_db_path,
+                                        profile="blasian_metadata_gap",
+                                        write_proposals=True,
+                                        dry_run=False,
+                                        output_root=self.output_root,
+                                    )
+                                )
+                    read_only.assert_not_called()
+                    store.assert_not_called()
+        after = self.production_db_path.stat()
+        self.assertEqual((before.st_size, before.st_mtime_ns), (after.st_size, after.st_mtime_ns))
+
+    def test_configured_production_dry_run_remains_read_only(self) -> None:
+        before = self.production_db_path.stat()
+        with mock.patch("library_manager.tag_audit.scanner.TagAuditStore") as store:
+            result = run_tag_gap_audit(
+                AuditRunOptions(
+                    db_path=self.production_db_path,
+                    profile="contradiction_review",
+                    dry_run=True,
+                    limit=1,
+                    output_root=self.output_root,
+                )
+            )
+        after = self.production_db_path.stat()
+        store.assert_not_called()
+        self.assertTrue(result.dry_run)
+        self.assertFalse(result.database_written)
+        self.assertEqual((before.st_size, before.st_mtime_ns), (after.st_size, after.st_mtime_ns))
+
+    def test_runner_tool_prints_structured_production_quarantine(self) -> None:
+        output = io.StringIO()
+        with redirect_stdout(output):
+            exit_code = run_tag_gap_audit_tool.main(
+                [
+                    "--db-path",
+                    str(self.production_db_path),
+                    "--profile",
+                    "blasian_metadata_gap",
+                    "--write-proposals",
+                    "--output-root",
+                    str(self.output_root),
+                ]
+            )
+        payload = json.loads(output.getvalue())
+        self.assertEqual(exit_code, 2)
+        self.assertEqual(payload["status"], "blocked")
+        self.assertEqual(payload["code"], PRODUCTION_WRITE_QUARANTINE_CODE)
+        self.assertFalse(payload["database_written"])
+        self.assertFalse(payload["acknowledgement_authorizes_bypass"])
 
     def test_row_limit_and_api_read_endpoints(self) -> None:
         setup_tag_audit_schema(self.db_path, apply=True, allow_db_path=True, reports_dir=Path(self.tmp.name) / "schema_reports")
