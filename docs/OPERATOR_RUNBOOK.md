@@ -141,6 +141,8 @@ Search uses only evidence already present in SQLite. New files can participate i
 
 All Track A search entry points use the same capability-backed semantic validation after transport parsing. The POST API, legacy GET API, CLI, HTML review helper, and bounded LLM tools may expose different fields, but unsupported or contradictory normalized requests block before scoring or result fetching. Invalid CLI requests do not create the requested `--output`; HTML review shows a blocked result. `pose_similarity_search` and historical registry-only modes remain non-executable.
 
+Legacy face search remains a separate read-only operator contract rather than a Track A or LLM tool mode. Run `POST /face-search/similar` or `POST /face-search/compatible` with `estimate_only=true` first. The count-only response does not load embedding BLOBs or run cosine scoring. The effective large-search threshold is 50,000 and the hard candidate cap is 10,000; `allow_large_search=true` acknowledges only the threshold and never removes the cap. Candidate selection is deterministic by ascending file ID. `candidate_pool_truncated=true` means the returned ranking covers only the bounded scored subset and is not exhaustive. HTML review endpoints use the same boundary and do not generate images for estimate-only or blocked requests.
+
 Run an estimate before a filtered search:
 
 ```powershell

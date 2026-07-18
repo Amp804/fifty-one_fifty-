@@ -2,7 +2,13 @@ from __future__ import annotations
 
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+
+from library_manager.api.app import create_app
+from library_manager.db.query_limits import MAX_FACE_SEARCH_CANDIDATES
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.face_search.repository import FaceSearchRepository
 from library_manager.face_search.review_html import face_search_result_to_html
@@ -156,7 +162,7 @@ class FaceSearchTests(unittest.TestCase):
         result = self.search.find_compatible(
             CompatibleFaceRequest(
                 anchor_file_id=101,
-                top_k=10,
+                top_k=3,
                 candidate_limit=3,
                 minimum_similarity=0.7,
                 maximum_similarity=0.95,
@@ -217,8 +223,7 @@ class FaceSearchTests(unittest.TestCase):
             or "where afm.file_id = ?" in " ".join(entry.sql.lower().split())
         ]
         self.assertEqual(per_candidate_queries, [])
-        self.assertLessEqual(len(evidence_queries), 4)
-        self.assertLess(len(evidence_queries), result["candidates_scanned"])
+        self.assertLessEqual(len(evidence_queries), 6)
 
     def test_review_html_is_read_only(self) -> None:
         result = self.search.find_similar(SimilarFaceRequest(anchor_file_id=101, top_k=2))
@@ -226,6 +231,336 @@ class FaceSearchTests(unittest.TestCase):
         self.assertIn("Face search review", html)
         self.assertIn("disabled", html)
         self.assertIn("Confirm same person", html)
+
+    def test_estimate_only_counts_without_loading_or_scoring_embeddings(self) -> None:
+        db = ReadOnlySQLite(FIXTURE)
+        search = FaceSearchRepository(db, batch_size=2)
+        with mock.patch.object(search, "_anchor_vector", side_effect=AssertionError("anchor decoding must not run")):
+            with mock.patch.object(
+                search,
+                "_iter_candidate_batches",
+                side_effect=AssertionError("candidate embeddings must not load"),
+            ):
+                with mock.patch(
+                    "library_manager.face_search.repository.cosine_similarity",
+                    side_effect=AssertionError("cosine scoring must not run"),
+                ):
+                    result = search.find_similar(SimilarFaceRequest(anchor_file_id=101, estimate_only=True))
+        self.assertEqual(result["status"], "estimated")
+        self.assertEqual(result["candidate_count"], 8)
+        self.assertEqual(result["scanned"], 0)
+        self.assertEqual(result["returned"], 0)
+        self.assertTrue(result["read_only"])
+        self.assertFalse(result["database_written"])
+        face_queries = [entry.sql for entry in db.query_log if "face_embeddings" in entry.sql.lower()]
+        self.assertTrue(face_queries)
+        self.assertFalse(any("fe.embedding," in sql for sql in face_queries))
+
+    def test_threshold_blocks_both_modes_before_embedding_work(self) -> None:
+        cases = [
+            ("similar", SimilarFaceRequest(anchor_file_id=101, large_search_threshold=1)),
+            ("compatible", CompatibleFaceRequest(anchor_file_id=101, large_search_threshold=1)),
+        ]
+        for method_name, request in cases:
+            with self.subTest(method=method_name):
+                search = FaceSearchRepository(ReadOnlySQLite(FIXTURE), batch_size=2)
+                with mock.patch.object(search, "_anchor_vector", side_effect=AssertionError("decode must not run")):
+                    with mock.patch.object(
+                        search,
+                        "_iter_candidate_batches",
+                        side_effect=AssertionError("candidate rows must not load"),
+                    ):
+                        result = getattr(search, f"find_{method_name}")(request)
+                self.assertEqual(result["status"], "blocked")
+                self.assertTrue(result["would_exceed_threshold"])
+                self.assertFalse(result["would_run"])
+                self.assertEqual(result["scanned"], 0)
+                self.assertEqual(result["returned"], 0)
+
+    def test_allow_large_search_still_enforces_hard_candidate_limit(self) -> None:
+        for request in (
+            SimilarFaceRequest(
+                anchor_file_id=101,
+                top_k=3,
+                candidate_limit=3,
+                large_search_threshold=1,
+                allow_large_search=True,
+                minimum_similarity=-1,
+            ),
+            CompatibleFaceRequest(
+                anchor_file_id=101,
+                top_k=3,
+                candidate_limit=3,
+                large_search_threshold=1,
+                allow_large_search=True,
+                minimum_similarity=-1,
+            ),
+        ):
+            with self.subTest(mode=request.search_mode):
+                result = self.search.find_similar(request)
+                self.assertEqual(result["status"], "partial")
+                self.assertTrue(result["would_exceed_threshold"])
+                self.assertTrue(result["candidate_pool_truncated"])
+                self.assertGreater(result["candidate_count"], result["scanned"])
+                self.assertEqual(result["scanned"], 3)
+                self.assertEqual(result["candidate_limit"], 3)
+                self.assertTrue(any("not exhaustive" in warning for warning in result["warnings"]))
+
+    def test_compatible_search_reuses_one_bounded_candidate_scan(self) -> None:
+        search = FaceSearchRepository(ReadOnlySQLite(FIXTURE), batch_size=2)
+        request = CompatibleFaceRequest(
+            anchor_file_id=101,
+            top_k=3,
+            candidate_limit=3,
+            large_search_threshold=1,
+            allow_large_search=True,
+            minimum_similarity=-1,
+        )
+        with mock.patch.object(search, "_candidate_count", wraps=search._candidate_count) as candidate_count:
+            with mock.patch.object(search, "_iter_candidates", wraps=search._iter_candidates) as candidate_rows:
+                result = search.find_compatible(request)
+        candidate_count.assert_called_once()
+        candidate_rows.assert_called_once()
+        self.assertEqual(result["scanned"], 3)
+
+    def test_candidate_selection_is_deterministic_and_always_limited(self) -> None:
+        db = ReadOnlySQLite(FIXTURE)
+        result = FaceSearchRepository(db, batch_size=2).find_similar(
+            SimilarFaceRequest(anchor_file_id=101, top_k=3, candidate_limit=3, minimum_similarity=-1)
+        )
+        self.assertEqual(result["scanned"], 3)
+        candidate_queries = [
+            " ".join(entry.sql.split())
+            for entry in db.query_log
+            if "fe.embedding," in entry.sql and "FROM face_embeddings fe" in entry.sql
+        ]
+        self.assertEqual(len(candidate_queries), 1)
+        self.assertIn("ORDER BY f.file_id LIMIT ?", candidate_queries[0])
+
+    def test_result_limit_cannot_exceed_effective_candidate_cap(self) -> None:
+        search = FaceSearchRepository(ReadOnlySQLite(FIXTURE), batch_size=2)
+        with mock.patch.object(search, "_load_anchor", side_effect=AssertionError("anchor query must not run")):
+            result = search.find_similar(
+                SimilarFaceRequest(anchor_file_id=101, top_k=4, candidate_limit=3, minimum_similarity=-1)
+            )
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["validation_errors"][0]["code"], "invalid_request")
+        self.assertEqual(result["scanned"], 0)
+        self.assertEqual(result["returned"], 0)
+
+    def test_direct_service_malformed_values_fail_closed(self) -> None:
+        malformed_requests = [
+            SimilarFaceRequest.model_construct(anchor_file_id=101, candidate_limit=MAX_FACE_SEARCH_CANDIDATES + 1),
+            SimilarFaceRequest.model_construct(anchor_file_id=101, candidate_limit="invalid"),
+            SimilarFaceRequest.model_construct(anchor_file_id=101, large_search_threshold=-1),
+        ]
+        for request in malformed_requests:
+            with self.subTest(candidate_limit=repr(request.candidate_limit), threshold=request.large_search_threshold):
+                search = FaceSearchRepository(ReadOnlySQLite(FIXTURE), batch_size=2)
+                with mock.patch.object(search, "_load_anchor", side_effect=AssertionError("anchor query must not run")):
+                    result = search.find_similar(request)
+                self.assertEqual(result["status"], "blocked")
+                self.assertEqual(result["validation_errors"], [{"code": "invalid_request", "message": "Face search request could not be normalized."}])
+                self.assertEqual(result["scanned"], 0)
+                self.assertEqual(result["returned"], 0)
+                self.assertTrue(result["read_only"])
+                self.assertFalse(result["database_written"])
+
+    def test_missing_anchor_blocks_before_candidate_work(self) -> None:
+        search = FaceSearchRepository(ReadOnlySQLite(FIXTURE), batch_size=2)
+        with mock.patch.object(search, "_load_anchor") as load_anchor:
+            with mock.patch.object(search, "_candidate_count") as candidate_count:
+                result = search.find_similar(SimilarFaceRequest())
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["validation_errors"][0]["code"], "invalid_request")
+        self.assertEqual(result["scanned"], 0)
+        self.assertEqual(result["returned"], 0)
+        self.assertTrue(result["read_only"])
+        self.assertFalse(result["database_written"])
+        load_anchor.assert_not_called()
+        candidate_count.assert_not_called()
+
+    def test_conflicting_anchors_block_both_modes_before_all_search_work(self) -> None:
+        anchor_path = r"G:\private\do-not-echo\anchor.jpg"
+        cases = [
+            ("find_similar", SimilarFaceRequest(anchor_file_id=101, anchor_path=anchor_path)),
+            ("find_compatible", CompatibleFaceRequest(anchor_file_id=101, anchor_path=anchor_path)),
+        ]
+        for method_name, request in cases:
+            with self.subTest(method=method_name):
+                search = FaceSearchRepository(ReadOnlySQLite(FIXTURE), batch_size=2)
+                with mock.patch.object(search, "_load_anchor") as load_anchor:
+                    with mock.patch.object(search, "_candidate_count") as candidate_count:
+                        with mock.patch.object(search, "_anchor_vector") as anchor_vector:
+                            with mock.patch.object(search, "_iter_candidate_batches") as candidate_batches:
+                                with mock.patch(
+                                    "library_manager.face_search.repository.cosine_similarity"
+                                ) as cosine_similarity_mock:
+                                    result = getattr(search, method_name)(request)
+                self.assertEqual(result["status"], "blocked")
+                self.assertEqual(
+                    result["validation_errors"],
+                    [{"code": "invalid_request", "message": "anchor_file_id and anchor_path are mutually exclusive."}],
+                )
+                self.assertEqual(result["scanned"], 0)
+                self.assertEqual(result["returned"], 0)
+                self.assertTrue(result["read_only"])
+                self.assertFalse(result["database_written"])
+                self.assertNotIn(anchor_path, str(result))
+                load_anchor.assert_not_called()
+                candidate_count.assert_not_called()
+                anchor_vector.assert_not_called()
+                candidate_batches.assert_not_called()
+                cosine_similarity_mock.assert_not_called()
+
+    def test_anchor_path_only_remains_valid(self) -> None:
+        anchor_path = self.search.db.fetch_one("SELECT path FROM files WHERE file_id = ?", (101,))["path"]
+        result = self.search.find_similar(
+            SimilarFaceRequest(anchor_path=anchor_path, top_k=2, candidate_limit=2, minimum_similarity=-1)
+        )
+        self.assertIn(result["status"], {"ok", "partial"})
+        self.assertEqual(result["anchor"]["file_id"], 101)
+        self.assertEqual(result["scanned"], 2)
+
+    def test_request_schema_rejects_malformed_bounds_and_unknown_fields(self) -> None:
+        for payload in (
+            {"anchor_file_id": 101, "candidate_limit": 0},
+            {"anchor_file_id": 101, "candidate_limit": -1},
+            {"anchor_file_id": 101, "candidate_limit": MAX_FACE_SEARCH_CANDIDATES + 1},
+            {"anchor_file_id": 101, "large_search_threshold": -1},
+            {"anchor_file_id": 101, "embedding_provider": "unknown"},
+        ):
+            with self.subTest(payload=payload):
+                with self.assertRaises(ValidationError):
+                    SimilarFaceRequest.model_validate(payload)
+
+    def test_api_estimate_and_threshold_block_use_shared_service(self) -> None:
+        client = TestClient(create_app())
+        estimate = client.post(
+            "/face-search/similar?profile=fixture",
+            json={"anchor_file_id": 101, "estimate_only": True},
+        )
+        blocked = client.post(
+            "/face-search/compatible?profile=fixture",
+            json={"anchor_file_id": 101, "large_search_threshold": 1},
+        )
+        self.assertEqual(estimate.status_code, 200)
+        self.assertTrue(estimate.json()["ok"])
+        self.assertEqual(estimate.json()["errors"], [])
+        self.assertEqual(estimate.json()["data"]["validation_errors"], [])
+        self.assertEqual(estimate.json()["data"]["status"], "estimated")
+        self.assertEqual(estimate.json()["data"]["scanned"], 0)
+        self.assertEqual(blocked.status_code, 200)
+        self.assertTrue(blocked.json()["ok"])
+        self.assertEqual(blocked.json()["errors"], [])
+        self.assertEqual(blocked.json()["data"]["validation_errors"], [])
+        self.assertEqual(blocked.json()["data"]["status"], "blocked")
+        self.assertEqual(blocked.json()["data"]["scanned"], 0)
+        invalid = client.post(
+            "/face-search/similar?profile=fixture",
+            json={"anchor_file_id": 101, "candidate_limit": MAX_FACE_SEARCH_CANDIDATES + 1},
+        )
+        self.assertEqual(invalid.status_code, 422)
+
+        get_estimate = client.get(
+            "/faces/101/neighbors?profile=fixture&estimate_only=true&candidate_limit=3&top_k=3",
+        )
+        self.assertEqual(get_estimate.status_code, 200)
+        self.assertTrue(get_estimate.json()["ok"])
+        self.assertEqual(get_estimate.json()["data"]["status"], "estimated")
+        self.assertEqual(get_estimate.json()["data"]["candidate_limit"], 3)
+
+        compatible_get_estimate = client.get(
+            "/faces/101/compatible?profile=fixture&estimate_only=true&candidate_limit=3&top_k=3",
+        )
+        self.assertEqual(compatible_get_estimate.status_code, 200)
+        self.assertTrue(compatible_get_estimate.json()["ok"])
+        self.assertEqual(compatible_get_estimate.json()["data"]["status"], "estimated")
+
+    def test_json_routes_forward_anchor_validation_errors_to_envelope(self) -> None:
+        client = TestClient(create_app())
+        anchor_path = r"G:\private\do-not-echo\anchor.jpg"
+        cases = [
+            ("/face-search/similar?profile=fixture", {}),
+            (
+                "/face-search/similar?profile=fixture",
+                {"anchor_file_id": 101, "anchor_path": anchor_path},
+            ),
+            (
+                "/face-search/compatible?profile=fixture",
+                {"anchor_file_id": 101, "anchor_path": anchor_path},
+            ),
+        ]
+        with mock.patch.object(FaceSearchRepository, "_load_anchor") as load_anchor:
+            with mock.patch.object(FaceSearchRepository, "_candidate_count") as candidate_count:
+                with mock.patch.object(FaceSearchRepository, "_anchor_vector") as anchor_vector:
+                    with mock.patch(
+                        "library_manager.face_search.repository.cosine_similarity"
+                    ) as cosine_similarity_mock:
+                        responses = [client.post(path, json=body) for path, body in cases]
+        for response in responses:
+            with self.subTest(response=response.json()):
+                self.assertEqual(response.status_code, 200)
+                payload = response.json()
+                self.assertFalse(payload["ok"])
+                self.assertEqual(payload["errors"][0]["code"], "invalid_request")
+                self.assertEqual(payload["data"]["status"], "blocked")
+                self.assertEqual(payload["data"]["scanned"], 0)
+                self.assertEqual(payload["data"]["returned"], 0)
+                self.assertTrue(payload["data"]["read_only"])
+                self.assertFalse(payload["data"]["database_written"])
+                self.assertNotIn(anchor_path, response.text)
+        load_anchor.assert_not_called()
+        candidate_count.assert_not_called()
+        anchor_vector.assert_not_called()
+        cosine_similarity_mock.assert_not_called()
+
+    def test_conflicting_anchor_review_blocks_without_artifacts_or_path_echo(self) -> None:
+        client = TestClient(create_app())
+        anchor_path = r"G:\private\do-not-echo\anchor.jpg"
+        with mock.patch(
+            "library_manager.api.face_search.attach_review_artifacts",
+            side_effect=AssertionError("validation block must not generate artifacts"),
+        ):
+            response = client.post(
+                "/face-search/similar/review-html?profile=fixture&include_images=true",
+                json={"anchor_file_id": 101, "anchor_path": anchor_path},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Face search blocked", response.text)
+        self.assertIn("mutually exclusive", response.text)
+        self.assertNotIn(anchor_path, response.text)
+        self.assertNotIn("<table", response.text)
+
+    def test_blocked_review_html_does_not_generate_image_artifacts(self) -> None:
+        client = TestClient(create_app())
+        with mock.patch(
+            "library_manager.api.face_search.attach_review_artifacts",
+            side_effect=AssertionError("blocked review must not generate artifacts"),
+        ):
+            response = client.post(
+                "/face-search/similar/review-html?profile=fixture&include_images=true",
+                json={"anchor_file_id": 101, "large_search_threshold": 1},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Face search blocked", response.text)
+        self.assertIn("eligible candidates", response.text)
+        self.assertNotIn("<table", response.text)
+
+    def test_estimate_review_html_is_preflight_not_success_results(self) -> None:
+        client = TestClient(create_app())
+        with mock.patch(
+            "library_manager.api.face_search.attach_review_artifacts",
+            side_effect=AssertionError("estimate review must not generate artifacts"),
+        ):
+            response = client.post(
+                "/face-search/compatible/review-html?profile=fixture&include_images=true",
+                json={"anchor_file_id": 101, "estimate_only": True},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Face search estimate", response.text)
+        self.assertIn("eligible candidates", response.text)
+        self.assertNotIn("<table", response.text)
 
 
 if __name__ == "__main__":

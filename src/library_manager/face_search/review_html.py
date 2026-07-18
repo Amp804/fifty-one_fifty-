@@ -11,8 +11,24 @@ def face_search_result_to_html(result: dict[str, Any]) -> str:
     candidates = result.get("candidates") or []
     rows = "\n".join(_candidate_row(candidate) for candidate in candidates)
     anchor_media = _media_block(anchor)
+    status = str(result.get("status") or "ok")
+    title = "Face search review"
+    if status == "estimated":
+        title = "Face search estimate"
+    elif status == "blocked":
+        title = "Face search blocked"
+    preflight = _preflight_summary(result)
+    result_table = ""
+    if status in {"ok", "partial"}:
+        result_table = (
+            "<table><thead><tr>"
+            "<th>Score</th><th>Candidate</th><th>Visual Evidence</th><th>Face</th><th>Identity Evidence</th><th>Duplicate Evidence</th><th>Review</th>"
+            "</tr></thead><tbody>"
+            f"{rows}"
+            "</tbody></table>"
+        )
     return (
-        "<!doctype html><html><head><meta charset='utf-8'><title>Face search review</title>"
+        f"<!doctype html><html><head><meta charset='utf-8'><title>{_esc(title)}</title>"
         "<style>"
         "body{font-family:Segoe UI,Arial,sans-serif;margin:24px;color:#222}"
         "table{border-collapse:collapse;width:100%;font-size:13px}"
@@ -23,16 +39,33 @@ def face_search_result_to_html(result: dict[str, Any]) -> str:
         ".error{color:#8a1f11}"
         "code{white-space:pre-wrap}"
         "</style></head><body>"
-        "<h1>Face search review</h1>"
+        f"<h1>{_esc(title)}</h1>"
         "<p class='muted'>Read-only review output. Buttons are disabled placeholders and do not persist decisions.</p>"
         f"<h2>Anchor</h2><p><strong>{_esc(anchor.get('display_path'))}</strong></p>{anchor_media}"
-        f"<p>Method: {_esc(result.get('method'))}; scanned: {_esc(result.get('candidates_scanned'))}; returned: {_esc(result.get('candidates_returned'))}</p>"
-        "<table><thead><tr>"
-        "<th>Score</th><th>Candidate</th><th>Visual Evidence</th><th>Face</th><th>Identity Evidence</th><th>Duplicate Evidence</th><th>Review</th>"
-        "</tr></thead><tbody>"
-        f"{rows}"
-        "</tbody></table></body></html>"
+        f"{preflight}{result_table}</body></html>"
     )
+
+
+def _preflight_summary(result: dict[str, Any]) -> str:
+    reasons = result.get("blocked_reasons") or []
+    warnings = result.get("warnings") or []
+    suggestions = result.get("suggestions") or []
+    return (
+        f"<p>Status: {_esc(result.get('status'))}; method: {_esc(result.get('method'))}; "
+        f"eligible candidates: {_esc(result.get('candidate_count'))}; "
+        f"candidate cap: {_esc(result.get('effective_candidate_cap'))}; "
+        f"scanned: {_esc(result.get('candidates_scanned'))}; returned: {_esc(result.get('candidates_returned'))}</p>"
+        f"{_message_list('Blocked reasons', reasons)}"
+        f"{_message_list('Warnings', warnings)}"
+        f"{_message_list('Suggestions', suggestions)}"
+    )
+
+
+def _message_list(label: str, values: list[Any]) -> str:
+    if not values:
+        return ""
+    items = "".join(f"<li>{_esc(value)}</li>" for value in values)
+    return f"<h2>{_esc(label)}</h2><ul>{items}</ul>"
 
 
 def _candidate_row(candidate: dict[str, Any]) -> str:
