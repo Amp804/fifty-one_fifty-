@@ -132,6 +132,8 @@ large_search_threshold
 allow_large_search
 ```
 
+`root_id` and `root_ids` are public durable logical identities. Before candidate filtering, the shared validator resolves them through the canonical root resolver and supplies only proven internal `database_root_name` values to SQLite queries. Criteria and projected results retain logical root IDs. Unknown, ambiguous, or unproven mappings block with `scanned=0` and `returned=0` before scoring or result-row fetching. Rootless searches preserve their prior behavior.
+
 These filters narrow candidate pools using existing metadata, root, folder, path, and tag evidence only. They do not run FTS, ANN/cache, or pixel-based race/ethnicity inference, and they do not write labels or other database truth. `estimate_only` returns candidate-count sizing data before expensive scans. Preflight protection is engaged when root, path, folder, or tag criteria are supplied, when `estimate_only` is set, or when `large_search_threshold` is explicitly supplied; the effective default threshold remains 50000, but legacy searches with no new criteria and no explicit threshold continue to run without threshold gating. If the post-filter candidate count exceeds the active threshold, the CLI/API blocks the run unless `allow_large_search` is explicitly set. `candidate_limit` remains a separate hard cap for expensive scans and may still truncate scanning after filtering.
 
 PowerShell API workflow:

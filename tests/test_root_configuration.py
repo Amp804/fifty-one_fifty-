@@ -171,7 +171,35 @@ class RootApiStatusTests(unittest.TestCase):
             self.assertEqual(rows["missing_root"]["source"], "configured_only")
             self.assertEqual(rows["missing_root"]["path_status"], "missing")
             self.assertEqual(rows["configured_only"]["source"], "configured_only")
-            self.assertEqual(rows["erome2"]["source"], "sqlite_only")
+            sqlite_only = next(item for item in response.json()["data"] if item["database_root_name"] == "erome2")
+            self.assertIsNone(sqlite_only["logical_root_id"])
+            self.assertEqual(sqlite_only["source"], "sqlite_only")
+
+    def test_explicit_database_root_name_round_trips_without_becoming_display_or_path_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root_path = Path(tmp) / "library"
+            root_path.mkdir()
+            config_path = Path(tmp) / "config.json"
+            config = AppConfig.from_dict(
+                {
+                    "database": {"production_path": str(FIXTURE), "fixture_path": str(FIXTURE)},
+                    "library_roots": [
+                        {
+                            "root_id": "ig",
+                            "name": "Instagram Library",
+                            "database_root_name": "instagram_registered",
+                            "path": str(root_path),
+                        }
+                    ],
+                },
+                config_path=config_path,
+            )
+            LocalConfigStore(config_path).save(config)
+            loaded = load_config(config_path).library_roots[0]
+            self.assertEqual(loaded.root_id, "ig")
+            self.assertEqual(loaded.root_name, "Instagram Library")
+            self.assertEqual(loaded.database_root_name, "instagram_registered")
+            self.assertEqual(loaded.path, root_path)
 
 
 if __name__ == "__main__":

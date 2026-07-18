@@ -1,5 +1,7 @@
 # Controlled File Registration
 
+Registration resolves the requested durable logical `root_id` through the shared read-only resolver before preview or apply. Filesystem evidence comes from the configured current location; inserted and rechecked `files.root_name` values use the separately proven `database_root_name`. A display name or drive letter is never treated as identity. Unknown, ambiguous, disabled, or unproven mappings block before the controlled writer is reached.
+
 This document describes the first controlled write path for newly arrived files.
 
 ## Purpose

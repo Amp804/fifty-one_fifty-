@@ -24,6 +24,7 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("--root-id", required=True)
     add.add_argument("--path", default=None)
     add.add_argument("--name", default=None)
+    add.add_argument("--database-root-name", default=None)
     add.add_argument("--role", default="library")
     add.add_argument("--notes", default=None)
     add.add_argument("--disabled", action="store_true")
@@ -33,6 +34,7 @@ def build_parser() -> argparse.ArgumentParser:
     edit = sub.add_parser("edit", help="Edit root metadata.")
     edit.add_argument("root_id")
     edit.add_argument("--name", default=None)
+    edit.add_argument("--database-root-name", default=None)
     edit.add_argument("--role", default=None)
     edit.add_argument("--notes", default=None)
 
@@ -77,6 +79,7 @@ def main(argv: list[str] | None = None) -> int:
                 root_id=args.root_id,
                 path=path,
                 name=args.name,
+                database_root_name=args.database_root_name,
                 role=args.role,
                 enabled=not args.disabled,
                 notes=args.notes,
@@ -85,7 +88,14 @@ def main(argv: list[str] | None = None) -> int:
             _print_config_summary(config)
             return 0
         if args.command == "edit":
-            config = store.edit_root(args.root_id, name=args.name, role=args.role, notes=args.notes, allow_unavailable=True)
+            config = store.edit_root(
+                args.root_id,
+                name=args.name,
+                database_root_name=args.database_root_name,
+                role=args.role,
+                notes=args.notes,
+                allow_unavailable=True,
+            )
             _print_config_summary(config)
             return 0
         if args.command == "change-location":
@@ -137,7 +147,11 @@ def run_gui(store: LocalConfigStore) -> int:
         for item in store.list_roots():
             status = root_runtime_status(item)["path_status"]
             state = "enabled" if item.enabled else "disabled"
-            listbox.insert(tk.END, f"{item.root_id} | {item.root_name} | {state} | {status} | {item.path}")
+            listbox.insert(
+                tk.END,
+                f"{item.root_id} | {item.root_name} | db={item.database_root_name or 'auto'} | "
+                f"{state} | {status} | {item.path}",
+            )
 
     def add_root() -> None:
         root_id = simpledialog.askstring("Root ID", "Stable root_id (does not change when the folder moves):", parent=root)
@@ -147,9 +161,22 @@ def run_gui(store: LocalConfigStore) -> int:
         if not folder:
             return
         name = simpledialog.askstring("Name", "Display name:", initialvalue=root_id, parent=root) or root_id
+        database_root_name = simpledialog.askstring(
+            "SQLite Root Name",
+            "Optional files.root_name mapping (leave blank to infer from current SQLite evidence):",
+            initialvalue=root_id,
+            parent=root,
+        )
         role = simpledialog.askstring("Role", "Role/category:", initialvalue="library", parent=root) or "library"
         try:
-            store.add_root(root_id=root_id, path=folder, name=name, role=role, allow_unavailable=False)
+            store.add_root(
+                root_id=root_id,
+                path=folder,
+                name=name,
+                database_root_name=database_root_name,
+                role=role,
+                allow_unavailable=False,
+            )
             refresh()
         except RootConfigError as exc:
             messagebox.showerror("Could not add root", str(exc))
@@ -181,9 +208,22 @@ def run_gui(store: LocalConfigStore) -> int:
             return
         current = next(item for item in store.list_roots() if item.root_id == root_id)
         name = simpledialog.askstring("Name", "Display name:", initialvalue=current.root_name, parent=root)
+        database_root_name = simpledialog.askstring(
+            "SQLite Root Name",
+            "Internal files.root_name mapping:",
+            initialvalue=current.database_root_name or "",
+            parent=root,
+        )
         role = simpledialog.askstring("Role", "Role/category:", initialvalue=current.role, parent=root)
         notes = simpledialog.askstring("Notes", "Optional notes:", initialvalue=current.notes or "", parent=root)
-        store.edit_root(root_id, name=name, role=role, notes=notes, allow_unavailable=True)
+        store.edit_root(
+            root_id,
+            name=name,
+            database_root_name=database_root_name,
+            role=role,
+            notes=notes,
+            allow_unavailable=True,
+        )
         refresh()
 
     def unregister() -> None:

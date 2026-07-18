@@ -89,6 +89,7 @@ class LibraryRootConfig:
     root_id: str
     root_name: str
     path: Path
+    database_root_name: str | None = None
     role: str = "library"
     enabled: bool = True
     notes: str | None = None
@@ -107,6 +108,8 @@ class LibraryRootConfig:
             "enabled": self.enabled,
             "order": self.order,
         }
+        if self.database_root_name:
+            payload["database_root_name"] = self.database_root_name
         if self.notes:
             payload["notes"] = self.notes
         return payload
@@ -249,6 +252,7 @@ def _root_from_dict(item: Mapping[str, Any], index: int) -> LibraryRootConfig:
         root_id=root_id,
         root_name=name,
         path=Path(str(item["path"])),
+        database_root_name=str(item["database_root_name"]).strip() if item.get("database_root_name") else None,
         role=str(item.get("role") or "library"),
         enabled=bool(item.get("enabled", True)),
         notes=str(item["notes"]) if item.get("notes") else None,

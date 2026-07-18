@@ -6,6 +6,8 @@ This document describes the read-only relocation planning surface added in PR #2
 
 Relocation preflight inventories configured logical roots, reconstructs proposed destination paths, and validates an already-copied destination without writing SQLite or moving files.
 
+Mappings are keyed by durable logical `root_id`. The service resolves that ID to a configured display name, current filesystem location, and the internal SQLite `database_root_name` before querying file evidence. A destination changes location only; it does not create a new logical root identity. Unknown, ambiguous, or unproven database mappings block before destination validation.
+
 It is read-only only:
 
 - no root configuration changes;
@@ -76,6 +78,8 @@ $python = "G:\Programs\stable-diffusion-webui-forge\venv\Scripts\python.exe"
 ```
 
 Use explicit mappings only. Do not default to a destination path implicitly.
+
+The final new-drive paths remain operator-controlled input. This repository does not guess destinations or update the machine-local configuration automatically.
 
 ## Deferred Work
 

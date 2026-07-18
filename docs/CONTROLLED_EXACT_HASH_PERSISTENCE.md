@@ -1,5 +1,7 @@
 # Controlled Exact Hash Persistence
 
+Hash preview and apply resolve the requested durable logical `root_id` through the same canonical resolver used by ingestion and registration. File reads use the configured filesystem location, while candidate discovery and transaction-time rechecks use the proven internal `database_root_name`. Drive changes do not change logical identity, and unresolved, ambiguous, or disabled roots block before hashing or controlled writer invocation.
+
 This document describes the controlled write path that persists exact SHA-256 evidence for files that are already registered in SQLite.
 
 ## Purpose

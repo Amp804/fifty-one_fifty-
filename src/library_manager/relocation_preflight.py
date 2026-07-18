@@ -15,6 +15,7 @@ from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.db.repositories import LibraryRepository, display_path
 from library_manager.root_config import normalize_path_key
 from library_manager.root_inventory import RootInventoryService
+from library_manager.root_resolution import LibraryRootResolutionError, LibraryRootResolver
 
 
 DEFAULT_REPORT_BASENAME = "relocation_preflight"
@@ -50,8 +51,21 @@ class RelocationService:
         self.config = config or load_config()
         self.repo = LibraryRepository(db)
         self.root_inventory = RootInventoryService(self.repo, self.config)
+        self.root_resolver = LibraryRootResolver(db, self.config)
 
     def root_locations(self, root_id: str) -> dict[str, Any]:
+        try:
+            resolved = self.root_resolver.resolve(root_id, require_database=False, require_enabled=False)
+        except LibraryRootResolutionError as exc:
+            return {
+                "root_id": root_id,
+                "logical_root_id": None,
+                "locations": [],
+                "status": "blocked",
+                "blocked_reasons": [str(exc)],
+                "authoritative": False,
+            }
+        logical_root_id = resolved.logical_root_id
         if self.db.table_exists("root_locations"):
             rows = self.db.fetch_all(
                 """
@@ -61,17 +75,17 @@ class RelocationService:
                 WHERE root_id = ?
                 ORDER BY first_seen, root_location_id
                 """,
-                (root_id,),
+                (logical_root_id,),
             )
         else:
             rows = []
         if not rows:
-            root = self._root_row(root_id)
+            root = self._root_row(logical_root_id)
             if root:
                 rows = [
                     {
                         "root_location_id": None,
-                        "root_id": root_id,
+                        "root_id": logical_root_id,
                         "path": root.get("path"),
                         "location_status": "current",
                         "first_seen": root.get("last_config_seen"),
@@ -80,20 +94,30 @@ class RelocationService:
                     }
                 ]
         return {
-            "root_id": root_id,
+            "root_id": logical_root_id,
+            "logical_root_id": logical_root_id,
+            "database_root_name": resolved.database_root_name,
+            "display_name": resolved.display_name,
             "locations": rows,
             "authoritative": False,
             "note": "Phase 2 read-only root-location view; production relocation is not implemented.",
         }
 
     def relocation_readiness(self, root_id: str) -> dict[str, Any]:
-        root = self._inventory_root(root_id)
+        try:
+            resolved = self.root_resolver.resolve(root_id, require_database=True, require_enabled=False)
+        except LibraryRootResolutionError as exc:
+            return {"root_id": root_id, "exists": False, "status": "blocked", "blocked_reasons": [str(exc)]}
+        root = self._inventory_root(resolved.logical_root_id)
         if root is None:
             return {"root_id": root_id, "exists": False}
-        current = self._root_row(root_id)
-        stable_checks = self._stable_id_checks(root_id)
+        current = self._root_row(resolved.logical_root_id)
+        stable_checks = self._stable_id_checks(str(resolved.database_root_name))
         return {
-            "root_id": root_id,
+            "root_id": resolved.logical_root_id,
+            "logical_root_id": resolved.logical_root_id,
+            "database_root_name": resolved.database_root_name,
+            "display_name": resolved.display_name,
             "exists": True,
             "current_path": current.get("path") if current else root.get("configured_path") or root.get("sqlite_path"),
             "file_counts": {
@@ -111,9 +135,22 @@ class RelocationService:
         }
 
     def relocation_preview(self, root_id: str, request: RelocationPreviewRequest) -> dict[str, Any]:
+        try:
+            resolved = self.root_resolver.resolve(root_id, require_database=True, require_enabled=False)
+        except LibraryRootResolutionError as exc:
+            return {
+                "root_id": root_id,
+                "status": "blocked",
+                "read_only": True,
+                "database_written": False,
+                "source_files_written": False,
+                "blocked_reasons": [str(exc)],
+                "samples": [],
+            }
+        logical_root_id = resolved.logical_root_id
         inventory = self.inventory(
-            root_ids=[root_id],
-            proposed_root_paths={root_id: request.new_base_path},
+            root_ids=[logical_root_id],
+            proposed_root_paths={logical_root_id: request.new_base_path},
             sample_limit=request.max_samples,
             filesystem_check_limit=request.filesystem_check_limit,
             hash_sample_limit=request.hash_sample_limit,
@@ -124,8 +161,11 @@ class RelocationService:
             destination_path=None,
             mode=request.mode or "plan",
         )
-        root = self._inventory_root(root_id) or {}
-        preview_samples = self._sample_locations(root_id, max(1, min(int(request.max_samples), MAX_SAMPLE_LIMIT)))
+        root = self._inventory_root(logical_root_id) or {}
+        preview_samples = self._sample_locations(
+            str(resolved.database_root_name),
+            max(1, min(int(request.max_samples), MAX_SAMPLE_LIMIT)),
+        )
         destination_set = {self._normalize_destination_text(item) for item in request.destination_files}
         collision_set = {self._normalize_destination_text(item) for item in request.destination_collisions}
         missing = 0
@@ -147,15 +187,18 @@ class RelocationService:
                     "asset_id": row.get("asset_id"),
                     "old_absolute_path": row.get("absolute_path"),
                     "new_absolute_path": proposed_absolute,
-                    "root_name": root_id,
+                    "root_id": logical_root_id,
+                    "logical_root_id": logical_root_id,
+                    "database_root_name": resolved.database_root_name,
+                    "root_name": resolved.database_root_name,
                     "relative_path": relative_path,
-                    "display_path": display_path(root_id, relative_path, proposed_absolute),
+                    "display_path": display_path(logical_root_id, relative_path, proposed_absolute),
                     "destination_exists": destination_exists,
                     "destination_collision": destination_collision,
                 }
             )
         warnings = list(inventory.get("warnings") or [])
-        stable_checks = self._stable_id_checks(root_id)
+        stable_checks = self._stable_id_checks(str(resolved.database_root_name))
         if destination_set:
             warnings.append("Destination existence was evaluated from supplied preview inventory only.")
         if collisions:
@@ -164,7 +207,10 @@ class RelocationService:
             warnings.append("Some sampled destination files were marked missing.")
         inventory.update(
             {
-                "root_id": root_id,
+                "root_id": logical_root_id,
+                "logical_root_id": logical_root_id,
+                "database_root_name": resolved.database_root_name,
+                "display_name": resolved.display_name,
                 "exists": bool(root),
                 "operation_type": "relocation_preview",
                 "apply_enabled": False,
@@ -183,9 +229,21 @@ class RelocationService:
         return inventory
 
     def validate_destination(self, root_id: str, request: RelocationPreviewRequest) -> dict[str, Any]:
+        try:
+            resolved = self.root_resolver.resolve(root_id, require_database=True, require_enabled=False)
+        except LibraryRootResolutionError as exc:
+            return {
+                "root_id": root_id,
+                "status": "blocked",
+                "read_only": True,
+                "database_written": False,
+                "source_files_written": False,
+                "blocked_reasons": [str(exc)],
+            }
+        logical_root_id = resolved.logical_root_id
         inventory = self.inventory(
-            root_ids=[root_id],
-            proposed_root_paths={root_id: request.new_base_path},
+            root_ids=[logical_root_id],
+            proposed_root_paths={logical_root_id: request.new_base_path},
             sample_limit=request.max_samples,
             filesystem_check_limit=request.filesystem_check_limit,
             hash_sample_limit=request.hash_sample_limit,
@@ -197,7 +255,9 @@ class RelocationService:
             mode="validate_destination",
         )
         inventory.update({
-            "root_id": root_id,
+            "root_id": logical_root_id,
+            "logical_root_id": logical_root_id,
+            "database_root_name": resolved.database_root_name,
             "new_base_path": request.new_base_path,
             "valid_for_preview": True,
             "valid_for_apply": False,
@@ -238,9 +298,29 @@ class RelocationService:
         phase_timings["root_schema_inspection"] = self._elapsed_ms(phase_start)
         query_counts["root_schema_inspection"] = len(self.db.query_log) - query_start
 
-        selected_roots = self._selected_roots(all_roots, requested_root_ids)
-        root_ids_for_queries = [str(row.get("root_id") or row.get("root_name") or "") for row in selected_roots]
-        if requested_root_ids and not selected_roots:
+        root_resolution_errors: list[str] = []
+        if requested_root_ids:
+            resolved_ids: list[str] = []
+            for requested_root_id in requested_root_ids:
+                try:
+                    resolved_ids.append(
+                        self.root_resolver.resolve(
+                            requested_root_id,
+                            require_database=True,
+                            require_enabled=False,
+                        ).logical_root_id
+                    )
+                except LibraryRootResolutionError as exc:
+                    root_resolution_errors.append(str(exc))
+            selected_roots = self._selected_roots(all_roots, resolved_ids)
+        else:
+            selected_roots = list(all_roots)
+        root_ids_for_queries = [
+            str(row.get("database_root_name"))
+            for row in selected_roots
+            if row.get("database_root_name")
+        ]
+        if requested_root_ids and (root_resolution_errors or not selected_roots):
             root_ids_for_queries = ["__no_such_root__"]
 
         phase_start = self._now()
@@ -274,7 +354,7 @@ class RelocationService:
         query_counts["source_files_checks"] = source_stats.pop("query_count", 0)
         validation_roots = []
         for root in selected_roots:
-            root_key = str(root.get("root_id") or root.get("root_name") or "")
+            root_key = str(root.get("database_root_name") or "")
             validation_roots.append({**root, **file_stats["per_root"].get(root_key, {}), **hash_stats["per_root"].get(root_key, {})})
 
         destination_stats = {
@@ -373,19 +453,27 @@ class RelocationService:
 
         root_summaries: list[dict[str, Any]] = []
         for root in selected_roots:
-            root_key = str(root.get("root_id") or root.get("root_name") or "")
+            root_key = str(root.get("database_root_name") or "")
+            logical_root_id = str(root.get("root_id") or "") or None
+            proposed_location = (proposed_root_paths or {}).get(str(logical_root_id or ""))
             root_summary = {
                 **root,
                 **file_stats["per_root"].get(root_key, {}),
                 **hash_stats["per_root"].get(root_key, {}),
-                **source_stats["per_root"].get(root_key, {}),
-                **proposed_stats["per_root"].get(root_key, {}),
-                "sample_rows": proposed_stats["sample_rows"].get(root_key, []),
-                "source_samples": source_stats["sample_rows"].get(root_key, []),
+                **source_stats["per_root"].get(str(logical_root_id or ""), {}),
+                **proposed_stats["per_root"].get(str(logical_root_id or ""), {}),
+                "sample_rows": proposed_stats["sample_rows"].get(str(logical_root_id or ""), []),
+                "source_samples": source_stats["sample_rows"].get(str(logical_root_id or ""), []),
                 **self._stable_id_counts(root_key),
+                "logical_root_id": logical_root_id,
+                "database_root_name": root.get("database_root_name"),
+                "current_filesystem_root": root.get("configured_path"),
+                "proposed_filesystem_root": proposed_location,
+                "identity_stable": bool(logical_root_id),
+                "location_change_only": bool(logical_root_id and proposed_location),
             }
-            root_summary.setdefault("root_id", root_key)
-            root_summary.setdefault("root_name", str(root.get("root_name") or root_key))
+            root_summary.setdefault("root_id", logical_root_id)
+            root_summary.setdefault("root_name", str(root.get("root_name") or ""))
             root_summary.setdefault("configured_path", root.get("configured_path"))
             root_summary.setdefault("sqlite_path", root.get("sqlite_path"))
             root_summary["proposed_path_count"] = int(root_summary.get("registered_file_count") or 0)
@@ -394,8 +482,20 @@ class RelocationService:
         blocked_reasons: list[str] = []
         warnings: list[str] = []
         suggestions: list[str] = []
-        if requested_root_ids and not selected_roots:
-            blocked_reasons.append("No matching roots were found for the requested root IDs.")
+        if root_resolution_errors:
+            blocked_reasons.extend(root_resolution_errors)
+        elif requested_root_ids and not selected_roots:
+            blocked_reasons.append("No matching logical roots were found for the requested root IDs.")
+        unresolved_inventory_roots = [
+            str(root.get("root_id") or root.get("database_root_name") or "unknown")
+            for root in selected_roots
+            if not root.get("database_root_name")
+        ]
+        if unresolved_inventory_roots:
+            warnings.append(
+                "Some configured roots have no unambiguous SQLite mapping and are reported without database-scoped evidence: "
+                + ", ".join(unresolved_inventory_roots)
+            )
         if file_stats["missing_relative_paths"]:
             warnings.append(f"{file_stats['missing_relative_paths']} registered files are missing relative_path values.")
         if file_stats["missing_root_names"]:
@@ -414,7 +514,7 @@ class RelocationService:
         if proposed_stats["inconsistent_mapping_count"]:
             warnings.append("At least one proposed child mapping does not preserve configured nesting.")
 
-        status = "blocked" if blocked_reasons else "ok"
+        status = "blocked" if blocked_reasons else "partially_available" if unresolved_inventory_roots else "ok"
         inventory = {
             "inventory_type": "relocation_preflight",
             "generated_at": generated_at,
@@ -426,7 +526,7 @@ class RelocationService:
             "source_files_modified": False,
             "configured_root_count": len(self.config.library_roots),
             "observed_root_count": len([row for row in all_roots if row.get("observed_in_sqlite")]),
-            "requested_root_ids": requested_root_ids or [str(row.get("root_id") or row.get("root_name") or "") for row in all_roots],
+            "requested_root_ids": requested_root_ids or [str(row.get("root_id") or "") for row in all_roots if row.get("root_id")],
             "registered_file_count": total_files,
             "recorded_size_bytes": int(file_stats["recorded_size_bytes"]),
             "relative_path_present_count": int(file_stats["relative_path_present_count"]),
@@ -512,22 +612,19 @@ class RelocationService:
         return inventory
 
     def _root_row(self, root_id: str) -> dict[str, Any] | None:
-        for root in self.root_inventory.list_roots():
-            if root.get("root_id") == root_id or root.get("root_name") == root_id:
-                return root
-        return None
+        return self.root_inventory.get_root(root_id)
 
     def _inventory_root(self, root_id: str) -> dict[str, Any] | None:
         inventory = self.inventory(root_ids=[root_id], sample_limit=1, filesystem_check_limit=1)
         for row in inventory.get("root_summaries", []):
-            if row.get("root_id") == root_id or row.get("root_name") == root_id:
+            if row.get("root_id") == root_id:
                 return row
         return None
 
     def _selected_roots(self, roots: Sequence[dict[str, Any]], requested_root_ids: Sequence[str]) -> list[dict[str, Any]]:
         if not requested_root_ids:
             return list(roots)
-        return [row for row in roots if str(row.get("root_id") or row.get("root_name") or "") in requested_root_ids]
+        return [row for row in roots if str(row.get("root_id") or "") in requested_root_ids]
 
     def _file_stats(self, root_ids: Sequence[str]) -> dict[str, Any]:
         if not self.db.table_exists("files"):
@@ -732,10 +829,14 @@ class RelocationService:
                 "overlap_scope": "global",
             }
         query_start = len(self.db.query_log)
-        selected_root_ids = [str(root.get("root_id") or root.get("root_name") or "") for root in roots]
+        selected_roots = [
+            (str(root.get("root_id") or ""), str(root.get("database_root_name") or ""), root)
+            for root in roots
+            if root.get("root_id") and root.get("database_root_name")
+        ]
         proposed_bases = {
             root_id: str(proposed_root_paths.get(root_id) or root.get("configured_path") or root.get("sqlite_path") or "")
-            for root_id, root in ((str(root.get("root_id") or root.get("root_name") or ""), root) for root in roots)
+            for root_id, _database_root_name, root in selected_roots
         }
         per_root_samples: dict[str, list[dict[str, Any]]] = defaultdict(list)
         global_samples: list[dict[str, Any]] = []
@@ -748,7 +849,7 @@ class RelocationService:
         exact_examples: dict[str, list[dict[str, Any]]] = defaultdict(list)
         case_groups: dict[str, set[str]] = defaultdict(set)
         case_examples: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for root_id in selected_root_ids:
+        for root_id, database_root_name, _root in selected_roots:
             rows = self.db.iter_all(
                 """
                 SELECT file_id, path AS absolute_path, root_name, relative_path, parent_folder, filename,
@@ -757,7 +858,7 @@ class RelocationService:
                 WHERE root_name = ?
                 ORDER BY file_id
                 """,
-                (root_id,),
+                (database_root_name,),
                 batch_size=2048,
             )
             for row in rows:
@@ -769,7 +870,9 @@ class RelocationService:
                     sample = {
                         "file_id": row.get("file_id"),
                         "root_id": root_id,
-                        "root_name": row.get("root_name") or root_id,
+                        "logical_root_id": root_id,
+                        "database_root_name": database_root_name,
+                        "root_name": row.get("root_name") or database_root_name,
                         "relative_path": relative_path,
                         "absolute_path": row.get("absolute_path"),
                         "proposed_absolute_path": None,
@@ -790,7 +893,9 @@ class RelocationService:
                 sample = {
                     "file_id": row.get("file_id"),
                     "root_id": root_id,
-                    "root_name": row.get("root_name") or root_id,
+                    "logical_root_id": root_id,
+                    "database_root_name": database_root_name,
+                    "root_name": row.get("root_name") or database_root_name,
                     "relative_path": relative_path,
                     "absolute_path": row.get("absolute_path"),
                     "proposed_absolute_path": proposed_path,
@@ -847,7 +952,10 @@ class RelocationService:
         source_unreadable_count = 0
         processing_capped = False
         for root in roots:
-            root_id = str(root.get("root_id") or root.get("root_name") or "")
+            root_id = str(root.get("root_id") or "")
+            database_root_name = str(root.get("database_root_name") or "")
+            if not root_id or not database_root_name:
+                continue
             rows = self.db.fetch_all(
                 """
                 SELECT file_id, path AS absolute_path, root_name, relative_path, parent_folder, filename,
@@ -857,7 +965,7 @@ class RelocationService:
                 ORDER BY file_id
                 LIMIT ?
                 """,
-                (root_id, row_limit + 1),
+                (database_root_name, row_limit + 1),
             )
             if len(rows) > row_limit:
                 processing_capped = True
@@ -875,7 +983,9 @@ class RelocationService:
                 sample = {
                     "file_id": row.get("file_id"),
                     "root_id": root_id,
-                    "root_name": row.get("root_name") or root_id,
+                    "logical_root_id": root_id,
+                    "database_root_name": database_root_name,
+                    "root_name": row.get("root_name") or database_root_name,
                     "relative_path": row.get("relative_path"),
                     "absolute_path": str(absolute_path),
                     "exists": exists,
@@ -1032,7 +1142,8 @@ class RelocationService:
             }
 
         root = roots[0]
-        root_id = str(root.get("root_id") or root.get("root_name") or "")
+        root_id = str(root.get("root_id") or "")
+        database_root_name = str(root.get("database_root_name") or "")
         sample_limit = max(1, min(int(filesystem_check_limit), MAX_SAMPLE_LIMIT))
         file_sql = """
             SELECT file_id, path AS absolute_path, root_name, relative_path, parent_folder, filename,
@@ -1067,7 +1178,7 @@ class RelocationService:
         while True:
             batch_limit = row_limit + 1 if not verify_all_hashes else max(1, min(512, row_limit))
             phase = self._now()
-            rows = self.db.fetch_all(f"{file_sql} LIMIT ? OFFSET ?", (root_id, batch_limit, offset))
+            rows = self.db.fetch_all(f"{file_sql} LIMIT ? OFFSET ?", (database_root_name, batch_limit, offset))
             destination_database_lookup_ms += self._elapsed_ms(phase)
             destination_database_lookup_queries += 1
             if not rows:
@@ -1084,7 +1195,9 @@ class RelocationService:
                 sample = {
                     "file_id": row.get("file_id"),
                     "root_id": root_id,
-                    "root_name": row.get("root_name") or root_id,
+                    "logical_root_id": root_id,
+                    "database_root_name": database_root_name,
+                    "root_name": row.get("root_name") or database_root_name,
                     "relative_path": relative_path,
                     "source_absolute_path": row.get("absolute_path"),
                     "destination_absolute_path": None,
@@ -1325,15 +1438,12 @@ class RelocationService:
         return normalize_path_key(value)
 
     def _root_row(self, root_id: str) -> dict[str, Any] | None:
-        for root in self.root_inventory.list_roots():
-            if root.get("root_id") == root_id or root.get("root_name") == root_id:
-                return root
-        return None
+        return self.root_inventory.get_root(root_id)
 
     def _inventory_root(self, root_id: str) -> dict[str, Any] | None:
         inventory = self.inventory(root_ids=[root_id], sample_limit=1, filesystem_check_limit=1)
         for row in inventory.get("root_summaries", []):
-            if row.get("root_id") == root_id or row.get("root_name") == root_id:
+            if row.get("root_id") == root_id:
                 return row
         return None
 

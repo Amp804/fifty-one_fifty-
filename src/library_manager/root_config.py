@@ -21,6 +21,10 @@ class DuplicateRootPathError(RootConfigError):
     pass
 
 
+class DuplicateDatabaseRootNameError(RootConfigError):
+    pass
+
+
 class RootNotFoundError(RootConfigError):
     pass
 
@@ -100,6 +104,7 @@ class LocalConfigStore:
         root_id: str,
         path: str | os.PathLike[str],
         name: str | None = None,
+        database_root_name: str | None = None,
         role: str = "library",
         enabled: bool = True,
         notes: str | None = None,
@@ -111,6 +116,7 @@ class LocalConfigStore:
             root_id=_clean_root_id(root_id),
             root_name=str(name or root_id).strip(),
             path=Path(path),
+            database_root_name=str(database_root_name).strip() if database_root_name else None,
             role=str(role or "library"),
             enabled=bool(enabled),
             notes=notes,
@@ -127,6 +133,7 @@ class LocalConfigStore:
         root_id: str,
         *,
         name: str | None = None,
+        database_root_name: str | None = None,
         role: str | None = None,
         notes: str | None = None,
         path: str | os.PathLike[str] | None = None,
@@ -144,6 +151,9 @@ class LocalConfigStore:
             updated_root = replace(
                 root,
                 root_name=str(name).strip() if name is not None else root.root_name,
+                database_root_name=(
+                    str(database_root_name).strip() if database_root_name is not None else root.database_root_name
+                ),
                 role=str(role).strip() if role is not None else root.role,
                 notes=notes if notes is not None else root.notes,
                 path=Path(path) if path is not None else root.path,
@@ -187,6 +197,7 @@ class LocalConfigStore:
     def _validate(self, roots: list[LibraryRootConfig]) -> None:
         seen_ids: set[str] = set()
         seen_paths: dict[str, str] = {}
+        seen_database_names: dict[str, str] = {}
         for root in roots:
             root_id = _clean_root_id(root.root_id)
             if root_id in seen_ids:
@@ -196,6 +207,14 @@ class LocalConfigStore:
             if key in seen_paths:
                 raise DuplicateRootPathError(f"Duplicate root path for {root_id} and {seen_paths[key]}: {root.path}")
             seen_paths[key] = root_id
+            database_root_name = str(root.database_root_name or "").strip()
+            if database_root_name:
+                if database_root_name in seen_database_names:
+                    raise DuplicateDatabaseRootNameError(
+                        f"Duplicate database_root_name for {root_id} and {seen_database_names[database_root_name]}: "
+                        f"{database_root_name}"
+                    )
+                seen_database_names[database_root_name] = root_id
 
     def _ensure_available_if_required(self, root: LibraryRootConfig, allow_unavailable: bool) -> None:
         status = root_runtime_status(root)

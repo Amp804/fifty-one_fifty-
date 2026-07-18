@@ -6,6 +6,8 @@ from typing import Any, Mapping
 from pydantic import BaseModel, ConfigDict, Field
 
 from library_manager.db.readonly import ReadOnlySQLite
+from library_manager.config import load_config
+from library_manager.root_resolution import LibraryRootResolutionError, LibraryRootResolver
 from library_manager.search_capabilities import get_search_capability
 from library_manager.search_execution import (
     BODY_CROP_REGION_TYPES,
@@ -278,6 +280,25 @@ def validate_search_request(
                 }
             )
 
+    if not errors:
+        resolver = LibraryRootResolver(db, load_config())
+        try:
+            resolved_roots = [
+                resolver.resolve(root_id, require_database=True, require_enabled=False)
+                for root_id in options.root_ids
+            ]
+        except LibraryRootResolutionError as exc:
+            errors.append({"code": "invalid_request", "message": str(exc)})
+        else:
+            options = replace(
+                options,
+                root_ids=tuple(root.logical_root_id for root in resolved_roots),
+                database_root_names=tuple(
+                    root.database_root_name for root in resolved_roots if root.database_root_name is not None
+                ),
+                root_identity_map=tuple(sorted(resolver.database_to_logical_map().items())),
+            ).normalized()
+
     return SearchValidationDecision(options=options, capability=capability, errors=tuple(errors))
 
 
@@ -306,7 +327,8 @@ def _active_option_names(options: SearchExecutionOptions) -> set[str]:
     return {
         field.name
         for field in fields(SearchExecutionOptions)
-        if field.name != "search_id" and getattr(options, field.name) != getattr(defaults, field.name)
+        if field.name not in {"search_id", "database_root_names", "root_identity_map"}
+        and getattr(options, field.name) != getattr(defaults, field.name)
     }
 
 

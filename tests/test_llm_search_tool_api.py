@@ -45,6 +45,7 @@ class LLMSearchToolApiTests(unittest.TestCase):
                         {
                             "root_id": "ig",
                             "name": "Instagram",
+                            "database_root_name": "ig",
                             "path": str(Path(self.tmp.name) / "roots" / "ig"),
                             "role": "library",
                             "enabled": True,
@@ -53,6 +54,7 @@ class LLMSearchToolApiTests(unittest.TestCase):
                         {
                             "root_id": "decided",
                             "name": "Decided",
+                            "database_root_name": "decided",
                             "path": str(Path(self.tmp.name) / "roots" / "decided"),
                             "role": "library",
                             "enabled": True,
@@ -208,6 +210,7 @@ class LLMSearchToolApiTests(unittest.TestCase):
         for root in data["configured_roots"]:
             self.assertNotIn("path", root)
             self.assertNotIn("absolute_path", root)
+            self.assertNotIn("database_root_name", root)
         self.assertNotIn("db_path", data)
         self.assertNotIn("production_database", data)
         self.assertTrue(data["tag_storage"]["available"])
@@ -446,6 +449,7 @@ class LLMSearchToolApiTests(unittest.TestCase):
                 {
                     "file_id": 101,
                     "path": "G:\\private\\ig\\person\\safe.jpg",
+                    "logical_root_id": "ig",
                     "root_name": "ig",
                     "relative_path": "person\\safe.jpg",
                     "parent_folder": "G:\\private\\ig\\person",

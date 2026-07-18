@@ -20,6 +20,7 @@ from library_manager.ingestion_preflight import (
     _normalized_scope_fragment,
     _normalized_text,
 )
+from library_manager.root_resolution import LibraryRootResolutionError, LibraryRootResolver
 
 
 HASH_PERSISTENCE_CONFIRMATION_TOKEN = "".join(("PERSIST_", "EXACT_", "HASHES_OK"))
@@ -82,6 +83,7 @@ class ExactHashPersistenceService:
     def __init__(self, db: ReadOnlySQLite, config: AppConfig | None = None):
         self.db = db
         self.config = config or load_config()
+        self.root_resolver = LibraryRootResolver(db, self.config)
 
     def persist(self, request: IngestionHashPersistenceRequest) -> dict[str, Any]:
         started = perf_counter()
@@ -144,17 +146,25 @@ class ExactHashPersistenceService:
                 confirmation_valid=confirmation_valid,
             )
 
-        root = self._resolve_root(normalized.root_id)
-        if root is None:
+        try:
+            resolved_root = self.root_resolver.resolve(
+                normalized.root_id,
+                require_database=True,
+                require_enabled=True,
+            )
+        except LibraryRootResolutionError as exc:
             return self._blocked(
                 normalized,
                 started,
                 query_log_started,
                 warnings,
-                blocked_reasons + [f"Root {normalized.root_id!r} is not configured."],
+                blocked_reasons + [str(exc)],
                 operation_id=operation_id,
                 confirmation_valid=confirmation_valid,
             )
+        root = resolved_root.configured_root
+        resolved_root_name = str(resolved_root.database_root_name)
+        warnings.extend(resolved_root.warnings)
 
         if not self.db.table_exists("files"):
             return self._schema_blocked(
@@ -162,6 +172,7 @@ class ExactHashPersistenceService:
                 started,
                 query_log_started,
                 root,
+                resolved_root_name,
                 operation_id=operation_id,
                 confirmation_valid=confirmation_valid,
                 missing_required_columns=["files table missing"],
@@ -177,6 +188,7 @@ class ExactHashPersistenceService:
                 started,
                 query_log_started,
                 root,
+                resolved_root_name,
                 operation_id=operation_id,
                 confirmation_valid=confirmation_valid,
                 missing_required_columns=schema_guard["missing_required_columns"],
@@ -185,7 +197,6 @@ class ExactHashPersistenceService:
                 warnings=["asset_hashes schema is incompatible with controlled exact hash persistence."],
             )
 
-        resolved_root_name = self._resolve_database_root_name(root)
         try:
             root_real = Path(root.path).resolve(strict=True)
         except (OSError, RuntimeError, ValueError):
@@ -602,19 +613,6 @@ class ExactHashPersistenceService:
             discovery_complete=not processing_capped,
         )
 
-    def _resolve_root(self, root_id: str) -> LibraryRootConfig | None:
-        preflight = self._preflight_service()
-        return preflight._resolve_root(root_id)
-
-    def _resolve_database_root_name(self, root: LibraryRootConfig) -> str:
-        preflight = self._preflight_service()
-        return preflight._resolve_database_root_name(root)
-
-    def _preflight_service(self):
-        from library_manager.ingestion_preflight import IngestionPreflightService
-
-        return IngestionPreflightService(self.db, config=self.config)
-
     def _registration_db_path(self) -> Path:
         return self.db.db_path
 
@@ -713,6 +711,8 @@ class ExactHashPersistenceService:
             "apply_requested": apply_requested,
             "confirmation_valid": confirmation_valid,
             "requested_root_id": requested_root_id,
+            "logical_root_id": self._logical_root_id(requested_root_id),
+            "database_root_name": resolved_root_name or None,
             "resolved_root_name": resolved_root_name,
             "relative_path": relative_path,
             "requested_file_ids": list(request.file_ids or []),
@@ -833,6 +833,7 @@ class ExactHashPersistenceService:
         started: float,
         query_log_started: int,
         root: LibraryRootConfig,
+        resolved_root_name: str,
         *,
         operation_id: str,
         confirmation_valid: bool,
@@ -851,7 +852,7 @@ class ExactHashPersistenceService:
                 apply_requested=bool(request.apply),
                 confirmation_valid=confirmation_valid,
                 requested_root_id=request.root_id,
-                resolved_root_name=root.root_name,
+                resolved_root_name=resolved_root_name,
                 relative_path=request.relative_path or request.folder or "",
                 candidate_count=0,
                 eligible_file_ids=[],
@@ -908,6 +909,16 @@ class ExactHashPersistenceService:
             "incompatible_columns": incompatible_columns,
             "file_id_generation_supported": file_id_generation_supported,
         }
+
+    def _logical_root_id(self, requested_root_id: str) -> str | None:
+        try:
+            return self.root_resolver.resolve(
+                requested_root_id,
+                require_database=False,
+                require_enabled=False,
+            ).logical_root_id
+        except LibraryRootResolutionError:
+            return None
 
     def _is_valid_sha256(self, content_hash: str) -> bool:
         return len(content_hash) == 64 and all(char in "0123456789abcdef" for char in content_hash.lower())

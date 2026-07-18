@@ -16,6 +16,7 @@ from unittest import mock
 from fastapi.testclient import TestClient
 
 from library_manager.api.writer_app import ACKNOWLEDGEMENT_ENV_VAR, ACKNOWLEDGEMENT_VALUE, create_app
+from library_manager.config import AppConfig
 from library_manager.db.controlled_writer import ControlledExactHashWriter, ControlledSQLiteWriter
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.ingestion_hash_persistence import (
@@ -52,6 +53,7 @@ class IngestionHashPersistenceTests(unittest.TestCase):
                         {
                             "root_id": "hash_root",
                             "name": "hash_root",
+                            "database_root_name": "hash_root",
                             "path": str(self.root),
                             "role": "library",
                             "enabled": True,
@@ -336,6 +338,7 @@ class IngestionHashPersistenceTests(unittest.TestCase):
                             {
                                 "root_id": "missing_root",
                                 "name": "missing_root",
+                                "database_root_name": "missing_root",
                                 "path": str(missing_root),
                                 "role": "library",
                                 "enabled": True,
@@ -547,6 +550,68 @@ class IngestionHashPersistenceTests(unittest.TestCase):
         self.assertEqual(result["status"], "ok")
         self.assertEqual(result["requested_root_id"], "hash_root")
         self.assertEqual(result["resolved_root_name"], "hash_root")
+
+    def test_preview_keeps_logical_and_database_root_identity_distinct(self) -> None:
+        config = AppConfig.from_dict(
+            {
+                "database": {"production_path": str(self.db_path), "fixture_path": str(self.db_path)},
+                "library_roots": [
+                    {
+                        "root_id": "hash_library",
+                        "name": "Hash Library",
+                        "database_root_name": "hash_root",
+                        "path": str(self.root),
+                        "enabled": True,
+                    }
+                ],
+            }
+        )
+        result = ExactHashPersistenceService(ReadOnlySQLite(self.db_path), config=config).persist(
+            IngestionHashPersistenceRequest(
+                profile="fixture",
+                root_id="hash_library",
+                relative_path="batch",
+                file_ids=[self.file_ids[0]],
+            )
+        )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["logical_root_id"], "hash_library")
+        self.assertEqual(result["database_root_name"], "hash_root")
+        self.assertFalse(result["database_written"])
+
+    def test_unresolved_root_does_not_reach_hash_writer(self) -> None:
+        config = AppConfig.from_dict(
+            {
+                "database": {"production_path": str(self.db_path), "fixture_path": str(self.db_path)},
+                "library_roots": [
+                    {
+                        "root_id": "unmapped",
+                        "name": "Unmapped",
+                        "path": str(self.root),
+                        "enabled": True,
+                    }
+                ],
+            }
+        )
+        service = ExactHashPersistenceService(ReadOnlySQLite(self.db_path), config=config)
+        with mock.patch.object(
+            ControlledExactHashWriter,
+            "apply_sha256_hashes",
+            side_effect=AssertionError("unresolved root reached hash writer"),
+        ):
+            result = service.persist(
+                IngestionHashPersistenceRequest(
+                    profile="fixture",
+                    root_id="unmapped",
+                    relative_path="batch",
+                    file_ids=[self.file_ids[0]],
+                    apply=True,
+                    confirmation_token=self.ct,
+                    operation_id="unmapped-root",
+                )
+            )
+        self.assertEqual(result["status"], "blocked")
+        self.assertFalse(result["database_written"])
 
     def test_missing_asset_hashes_table_returns_structured_block(self) -> None:
         tmp = tempfile.TemporaryDirectory()

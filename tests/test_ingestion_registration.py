@@ -15,6 +15,8 @@ from unittest import mock
 from fastapi.testclient import TestClient
 
 from library_manager.api.writer_app import ACKNOWLEDGEMENT_ENV_VAR, ACKNOWLEDGEMENT_VALUE, create_app
+from library_manager.config import AppConfig
+from library_manager.db.controlled_writer import ControlledSQLiteWriter
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.ingestion_preflight import IngestionPreflightService
 from library_manager.ingestion_registration import (
@@ -54,6 +56,7 @@ class IngestionRegistrationTests(unittest.TestCase):
                         {
                             "root_id": "ingest_root",
                             "name": "ingest_root",
+                            "database_root_name": "ingest_root",
                             "path": str(self.root),
                             "role": "library",
                             "enabled": True,
@@ -592,7 +595,8 @@ class IngestionRegistrationTests(unittest.TestCase):
                         "library_roots": [
                             {
                                 "root_id": "ingest_alias",
-                                "name": "ingest_root",
+                                "name": "Ingestion Display",
+                                "database_root_name": "ingest_root",
                                 "path": str(self.root),
                                 "role": "library",
                                 "enabled": True,
@@ -616,6 +620,7 @@ class IngestionRegistrationTests(unittest.TestCase):
                 else:
                     os.environ["LIBRARY_MANAGER_CONFIG"] = previous
             self.assertEqual(result["requested_root_id"], "ingest_alias")
+            self.assertEqual(result["logical_root_id"], "ingest_alias")
             self.assertEqual(result["resolved_root_name"], "ingest_root")
             self.assertEqual(result["root_name"], "ingest_root")
         finally:
@@ -652,6 +657,38 @@ class IngestionRegistrationTests(unittest.TestCase):
         result = self._service().register(IngestionRegistrationRequest(profile="fixture", root_id="missing-root"))
         self.assertEqual(result["status"], "blocked")
         self.assertTrue(any("not configured" in reason for reason in result["blocked_reasons"]))
+
+    def test_unresolved_root_does_not_reach_registration_writer(self) -> None:
+        config = AppConfig.from_dict(
+            {
+                "database": {"production_path": str(self.db_path), "fixture_path": str(self.db_path)},
+                "library_roots": [
+                    {
+                        "root_id": "unmapped",
+                        "name": "Unmapped",
+                        "path": str(self.repo_root / "unmapped"),
+                        "enabled": True,
+                    }
+                ],
+            }
+        )
+        service = ControlledFileRegistrationService(ReadOnlySQLite(self.db_path), config=config)
+        with mock.patch.object(
+            ControlledSQLiteWriter,
+            "apply_new_files",
+            side_effect=AssertionError("unresolved root reached registration writer"),
+        ):
+            result = service.register(
+                IngestionRegistrationRequest(
+                    profile="fixture",
+                    root_id="unmapped",
+                    relative_path="nested",
+                    apply=True,
+                    confirmation_token=self.tok,
+                )
+            )
+        self.assertEqual(result["status"], "blocked")
+        self.assertFalse(result["database_written"])
 
     def _service(self) -> ControlledFileRegistrationService:
         return ControlledFileRegistrationService(ReadOnlySQLite(self.db_path), config=self._config())

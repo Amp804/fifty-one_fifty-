@@ -15,6 +15,7 @@ from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.db.repositories import display_path
 from library_manager.db.sql_scope import literal_relative_scope_query_values
 from library_manager.image_io.formats import IMAGE_EXTENSIONS
+from library_manager.root_resolution import LibraryRootResolutionError, LibraryRootResolver, ResolvedLibraryRoot
 
 
 ALLOWED_SOURCE_TYPES = frozenset({"instagram", "erome", "manual", "decided", "other"})
@@ -86,6 +87,7 @@ class IngestionPreflightService:
     def __init__(self, db: ReadOnlySQLite, config: AppConfig | None = None):
         self.db = db
         self.config = config or load_config()
+        self.root_resolver = LibraryRootResolver(db, self.config)
 
     def preflight(self, request: IngestionPreflightRequest) -> dict[str, Any]:
         inspection = self._inspect_request(request)
@@ -104,6 +106,7 @@ class IngestionPreflightService:
             retained_rows: list[dict[str, Any]],
             root: LibraryRootConfig | None,
             resolved_root_name: str | None,
+            resolved_root: ResolvedLibraryRoot | None = None,
         ) -> dict[str, Any]:
             root_defaults = self._default_root_file_state(root, resolved_root_name)
             public_result = dict(public_result)
@@ -113,25 +116,34 @@ class IngestionPreflightService:
                 "retained_rows": retained_rows,
                 "root": root,
                 "resolved_root_name": resolved_root_name,
+                "resolved_root": resolved_root,
                 "root_defaults": root_defaults,
                 "query_log_started": query_log_started,
             }
 
-        root = self._resolve_root(normalized.root_id)
-        if root is None:
+        try:
+            resolved_root = self.root_resolver.resolve(
+                normalized.root_id,
+                require_database=True,
+                require_enabled=True,
+            )
+        except LibraryRootResolutionError as exc:
             return package(
                 self._blocked(
                     normalized,
                     warnings,
                     blocked_reasons,
                     started,
-                    reason=f"Root {normalized.root_id!r} is not configured.",
+                    reason=str(exc),
                     query_log_started=query_log_started,
                 ),
                 retained_rows=[],
                 root=None,
                 resolved_root_name=None,
             )
+        root = resolved_root.configured_root
+        resolved_root_name = str(resolved_root.database_root_name)
+        warnings.extend(resolved_root.warnings)
 
         root_path = Path(root.path)
         if not root_path.exists():
@@ -142,12 +154,14 @@ class IngestionPreflightService:
                     blocked_reasons,
                     started,
                     root=root,
+                    database_root_name=resolved_root_name,
                     reason=f"Configured root path does not exist: {root_path}",
                     query_log_started=query_log_started,
                 ),
                 retained_rows=[],
                 root=root,
-                resolved_root_name=root.root_name,
+                resolved_root_name=resolved_root_name,
+                resolved_root=resolved_root,
             )
 
         try:
@@ -161,12 +175,14 @@ class IngestionPreflightService:
                     blocked_reasons,
                     started,
                     root=root,
+                    database_root_name=resolved_root_name,
                     reason=str(exc),
                     query_log_started=query_log_started,
                 ),
                 retained_rows=[],
                 root=root,
-                resolved_root_name=root.root_name,
+                resolved_root_name=resolved_root_name,
+                resolved_root=resolved_root,
             )
         except OSError as exc:
             return package(
@@ -176,12 +192,14 @@ class IngestionPreflightService:
                     blocked_reasons,
                     started,
                     root=root,
+                    database_root_name=resolved_root_name,
                     reason=f"Unable to resolve scoped root: {exc}",
                     query_log_started=query_log_started,
                 ),
                 retained_rows=[],
                 root=root,
-                resolved_root_name=root.root_name,
+                resolved_root_name=resolved_root_name,
+                resolved_root=resolved_root,
             )
 
         if not scoped_root.exists():
@@ -192,15 +210,15 @@ class IngestionPreflightService:
                     blocked_reasons,
                     started,
                     root=root,
+                    database_root_name=resolved_root_name,
                     reason=f"Requested scope does not exist: {scoped_root}",
                     query_log_started=query_log_started,
                 ),
                 retained_rows=[],
                 root=root,
-                resolved_root_name=root.root_name,
+                resolved_root_name=resolved_root_name,
+                resolved_root=resolved_root,
             )
-
-        resolved_root_name = self._resolve_database_root_name(root)
         threshold = normalized.large_scan_threshold
         retained_rows: list[dict[str, Any]] = []
         discovered_count = 0
@@ -456,12 +474,6 @@ class IngestionPreflightService:
             resolved_root_name=resolved_root_name,
         )
 
-    def _resolve_root(self, root_id: str) -> LibraryRootConfig | None:
-        for root in self.config.library_roots:
-            if root.root_id == root_id or root.root_name == root_id:
-                return root
-        return None
-
     def _resolve_scoped_root(self, root_path: Path, relative_path: str | None) -> Path:
         scope = relative_path or ""
         if not scope:
@@ -473,28 +485,6 @@ class IngestionPreflightService:
         except ValueError as exc:
             raise ValueError("Requested scope escapes the configured root") from exc
         return scoped_real
-
-    def _resolve_database_root_name(self, root: LibraryRootConfig) -> str:
-        if self.db.table_exists("roots"):
-            row = self.db.fetch_one(
-                """
-                SELECT root_name
-                FROM roots
-                WHERE path = ?
-                   OR root_name = ?
-                   OR root_name = ?
-                ORDER BY CASE
-                    WHEN path = ? THEN 0
-                    WHEN root_name = ? THEN 1
-                    ELSE 2
-                END
-                LIMIT 1
-                """,
-                (str(root.path), root.root_id, root.root_name, str(root.path), root.root_id),
-            )
-            if row and row.get("root_name"):
-                return str(row["root_name"])
-        return root.root_name
 
     def _default_root_file_state(self, root: LibraryRootConfig | None, root_name: str | None) -> dict[str, Any]:
         if root_name is None or not self.db.table_exists("files"):
@@ -1203,7 +1193,10 @@ class IngestionPreflightService:
             "source_files_written": False,
             "requested_root_id": requested_root_id,
             "root_id": root.root_id,
+            "logical_root_id": root.root_id,
             "root_name": resolved_root_name,
+            "database_root_name": resolved_root_name,
+            "display_name": root.root_name,
             "configured_root_name": root.root_name,
             "resolved_root_name": resolved_root_name,
             "root_path": str(root.path),
@@ -1240,7 +1233,10 @@ class IngestionPreflightService:
             "proposed_processing_states": list(PROPOSED_PROCESSING_STATES),
             "proposed_ingestion_batch": {
                 "root_id": root.root_id,
+                "logical_root_id": root.root_id,
                 "root_name": resolved_root_name,
+                "database_root_name": resolved_root_name,
+                "display_name": root.root_name,
                 "configured_root_name": root.root_name,
                 "resolved_root_name": resolved_root_name,
                 "root_path": str(root.path),
@@ -1305,6 +1301,7 @@ class IngestionPreflightService:
         started: float,
         *,
         root: LibraryRootConfig | None = None,
+        database_root_name: str | None = None,
         reason: str,
         query_log_started: int,
     ) -> dict[str, Any]:
@@ -1318,9 +1315,12 @@ class IngestionPreflightService:
             "source_files_written": False,
             "requested_root_id": request.root_id,
             "root_id": request.root_id,
-            "root_name": root.root_name if root else None,
+            "logical_root_id": root.root_id if root else None,
+            "root_name": database_root_name,
+            "database_root_name": database_root_name,
+            "display_name": root.root_name if root else None,
             "configured_root_name": root.root_name if root else None,
-            "resolved_root_name": root.root_name if root else None,
+            "resolved_root_name": database_root_name,
             "root_path": str(root.path) if root else None,
             "normalized_relative_scope": request.relative_path or "",
             "recursive": request.recursive,

@@ -407,7 +407,7 @@ def _project_result_row(search_id: str, row: Mapping[str, Any]) -> tuple[dict[st
     relative_path = _safe_relative_path(row.get("relative_path"))
     if row.get("relative_path") not in {None, ""} and relative_path is None:
         warnings.append("A stored relative path was omitted because it was not safely root-relative.")
-    logical_root = _safe_label(row.get("root_name")) or _safe_label(row.get("root_id"))
+    logical_root = _safe_label(row.get("logical_root_id")) or _safe_label(row.get("root_id"))
     filename = _safe_filename(row.get("filename"))
     if filename is None and relative_path:
         filename = relative_path.rsplit("/", 1)[-1]
