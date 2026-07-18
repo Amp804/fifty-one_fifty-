@@ -132,6 +132,8 @@ G:\Programs\stable-diffusion-webui-forge\venv\Scripts\python.exe -m library_mana
 
 Use `http://127.0.0.1:8001/openapi.json` or the `/tools/library-search/*` endpoints when connecting an OpenAPI-capable local client. Open WebUI, Ollama, and custom LLM-capable clients should connect only to this bounded tool server or, when they need broader read-only inspection, the normal read-only API. They must never connect to the writer application. Keep the LLM tool server bound to localhost unless a separate network and authentication review has been completed.
 
+Tool responses are a stable redacted projection rather than the detailed main operator response. They identify results with `file_id`, a logical-root label, and a lexically verified root-relative path when available; they never return physical filesystem paths, database/schema internals, profiles, or hidden search controls. The tool server does not serve source images. Any future preview or retrieval flow requires a separately reviewed safe boundary. Open WebUI, Ollama, OpenAI-compatible, MCP, and custom adapters remain replaceable clients of this provider-neutral contract.
+
 ## Search now
 
 Search uses only evidence already present in SQLite. New files can participate in path/root metadata operations after registration, but embedding-dependent searches require the relevant embeddings to exist.

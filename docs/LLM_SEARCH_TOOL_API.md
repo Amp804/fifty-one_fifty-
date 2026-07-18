@@ -29,6 +29,8 @@ It does not expose:
 - mutation or administrative routes
 - the full main API OpenAPI schema
 
+The main operator API and this tool API intentionally return different response detail. The operator API retains local execution diagnostics. Every tool response passes through one provider-neutral projection boundary before the OpenAPI envelope is returned.
+
 ## Default runtime
 
 - host: `127.0.0.1`
@@ -76,6 +78,28 @@ Only the nine callable execution modes are exposed as tool-callable modes:
 
 Historical or deferred registry entries, including pose-related records, are shown only as non-callable context.
 
+## Stable response projection
+
+Tool search results expose only these deterministic top-level data fields:
+
+```text
+search_id, status, read_only, database_written, returned, scanned, would_run,
+would_exceed_threshold, candidate_count, candidate_count_estimate, limit, offset,
+candidate_limit, requested_window, effective_candidate_cap,
+result_window_within_cap, criteria, results, blocked_reasons, warnings,
+suggestions, timing_ms, preflight
+```
+
+Result rows expose only `file_id`, `logical_root`, a verified `relative_path` when safe, `filename`, dimensions, missing state, score/similarity, a public reason, and explicitly approved metadata. Criteria are limited to logical-root selections, root-relative path/folder filters, and include/exclude tag filters. Absolute paths, profiles, raw parameters, hidden controls, SQL/schema names, embedding-storage details, capability internals, and raw exceptions are never part of the tool contract.
+
+Safe row metadata is an explicit bounded allowlist covering public region/person/candidate IDs, region type/index and bounding boxes, crop/source dimensions, confidence and coverage values, framing labels, visibility/truncation/embedding-usability flags, body-crop area, and bounded watermark or label-queue evidence. Arbitrary nested executor metadata, vectors/blobs, storage table/model details, paths, SQL, and implementation-version fields are discarded.
+
+`relative_path` is checked lexically without accessing the filesystem. Drive-letter, UNC, POSIX-absolute, file-URI, empty-segment, dot-segment, traversal, colon-bearing, and NUL-bearing values are omitted. The response adds a generic warning without repeating the rejected value. `logical_root` is a truthful stored logical-root label; this contract does not claim that every database root name has already been canonicalized to a configured root ID.
+
+Before projecting any executor result, the tool boundary requires `read_only` to be exactly `true` and `database_written` to be exactly `false`. Missing or contradictory safety evidence fails closed with a generic blocked response, zero returned/scanned counts, `would_run=false`, and no result rows. The unsafe raw payload is not echoed.
+
+Context uses the same projection boundary. It retains the nine callable modes, deferred modes, safe request contracts and caps, configured logical-root IDs/display names, public stored-tag availability, and read-only rules. It omits the selected profile, production database location, physical root paths, SQLite object names, and internal capability requirements.
+
 ## Safety rules
 
 - Read only.
@@ -87,6 +111,7 @@ Historical or deferred registry entries, including pose-related records, are sho
 - The execute-small schema still enforces `limit <= 25` and `candidate_limit <= 1000`; for body-crop searches, `offset + limit` must also fit within the supplied candidate limit, or within the core 10000 hard cap when no candidate limit is supplied.
 - Body-crop estimates remain count-only and report `would_run=false` for an impossible result window, so execute-small stops after preflight without fetching candidate rows.
 - Race, ethnicity, age, identity, NSFW, watermark, country, and style criteria may only use existing user-provided metadata, tags, paths, folders, or stored evidence.
+- The tool server does not serve source images, thumbnails, downloads, or file URIs. A future UI may resolve `file_id` through a separately reviewed safe retrieval/preview boundary.
 
 ## Browser and deployment notes
 
@@ -114,7 +139,7 @@ The main operator API continues to work without any LLM in the loop. This separa
 
 OpenAPI is the first transport used here, not a provider dependency. Open WebUI is an optional replaceable client. Ollama is an optional replaceable model provider. Neither belongs in the core search service.
 
-Future clients can replace the current OpenAPI tool wrapper with another adapter, a custom UI, or an MCP bridge without rewriting the search executor itself.
+Future clients can replace the current OpenAPI tool wrapper with another adapter, a custom UI, or an MCP bridge without rewriting the search executor or its provider-neutral response projection.
 
 Replacing clients or providers must not require changes to the core search validation or search execution logic. Internet/LAN exposure, authentication, MCP transport, provider adapters, and a custom UI are intentionally separate decisions and remain outside this PR.
 
