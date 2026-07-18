@@ -20,6 +20,7 @@ The repository and live SQLite schema are the sources of truth. Before using a w
 - Generated reports belong under the ignored `reports/` tree.
 - New registrations do not automatically have embeddings, scores, normalized tags, EXIF extraction, or identity assignments.
 - Pose output is historical/quarantined and is not an active processing requirement.
+- Legacy tag-audit schema/proposal writes are quarantined from the configured production database. The old tag-audit acknowledgement does not authorize a production bypass.
 
 ## Future-agent startup
 
@@ -202,6 +203,12 @@ Invoke-RestMethod `
 
 Use `GET /search/capabilities` when you want a deterministic summary of supported modes, common criteria, hard caps, and large-search preflight behavior before making a request.
 Use the response's `execution_modes` list and each mode's `request_contract` when choosing a callable search. The broader registry includes historical and deferred entries such as pose that are not active execution modes, and `execution_supported=false` entries should be treated as informational only.
+
+## Tag-audit quarantine
+
+The Tag Gap Auditor may still inspect configured production metadata read-only and export review reports. Its legacy `--apply` schema setup and `--write-proposals` runner paths are quarantined from the configured production SQLite database before a writable connection or transaction begins. Supplying `LIBRARY_MANAGER_LEGACY_TAG_AUDIT_WRITE_ACKNOWLEDGEMENT` does not bypass this block.
+
+Existing production `tag_audit_*` tables and rows are left untouched. Fixture and temporary-database write tests remain available with explicit write intent, the legacy acknowledgement, and the existing schema/SQL/transaction safeguards. No replacement production importer or metadata writer is included. A future production tag/proposal writer requires its own reviewed controlled-writer contract.
 
 ## Relocation preflight
 

@@ -40,11 +40,12 @@ Implemented:
 - relocation-safe fixture contracts;
 - read-only FiftyOne plugin scaffold under `fiftyone_plugins/library_manager_readonly`;
 - metadata-only Tag Gap Auditor schema/runner foundation for append-only review proposals;
+- configured-production quarantine for legacy direct tag-audit schema/proposal writers, while retaining read-only inspection and fixture-only write testing;
 - synthetic SQLite fixture required by tests.
 
 Not implemented:
 
-- production migrations or general production writes beyond the narrowly controlled registration, exact-hash, and legacy tag-audit proposal operations;
+- production migrations or general production writes beyond the narrowly controlled registration and exact-hash operations;
 - applying Tag Gap Auditor proposals to existing tag tables;
 - write-enabled FiftyOne operators;
 - production relocation apply/rollback;
@@ -68,6 +69,7 @@ Not implemented:
 - SQLite production data remains authoritative and read-only by default.
 - The normal API is structurally read-only. Controlled registration and exact-hash API routes exist only in the separately enabled writer application.
 - The writer API is unauthenticated, accepts only loopback startup hosts, and must never be exposed to a LAN or the internet.
+- Legacy tag-audit schema/proposal tools cannot write the configured production database; their old acknowledgement is retained only as an additional fixture/test safeguard and cannot bypass the production quarantine.
 - Do not commit production SQLite databases, WAL/SHM files, source images, model weights, generated reports, local configs, API keys, or caches.
 - Generated reports live under `reports/` and are ignored.
 - Machine-local configuration defaults to `%LOCALAPPDATA%\FiftyOneFifty\config.json` or `LIBRARY_MANAGER_CONFIG`.
@@ -85,6 +87,8 @@ python -m unittest discover -s tests
 Latest local result: 278 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-18 body-crop result-window validation pass. A bounded production smoke confirmed estimate-only scanning stayed at zero, an impossible `offset + limit` window blocked before body-crop candidate-row execution, a normal request scanned no more than its 250-row candidate cap, and the production SQLite file size and timestamp remained unchanged. The earlier read-only controlled hash-persistence smoke succeeded against `erome_new/black\\New black\\Drekacakez -`, the production `asset_hashes` rows remained unchanged during dry-run validation, the read-only model pipeline inventory smoke still classifies pose as historical/quarantined rather than an active workflow stage, and the new relocation preflight smoke completed read-only against `decided_people` with an ignored Markdown report under `reports\\relocation\\decided_people_plan.md`. After PR #20 merged, the owner ran the gated production apply for registered file IDs `715250` through `715259`: 10 SHA-256 rows were inserted with zero conflicts, the final idempotency check passed, and exact-hash coverage reached 715,259 of 715,259 registered files. The local apply report is `reports\\hash_persistence\\drekacakez_20260715_220711_apply.md`.
 
 Current LLM tool projection validation: 285 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1`. A bounded production tool smoke exposed only the three approved routes, returned nine callable modes without physical/configuration details, kept estimate-only scanning at zero, returned five projected rows from a 250-row bounded body-crop scan, found no paths or known schema identifiers recursively, wrote no reports, and left the production SQLite file size and timestamp unchanged.
+
+Current legacy tag-audit quarantine validation: 293 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1`. Production blocking smoke rejected both schema setup and proposal-runner writes with and without the legacy acknowledgement before database connections, schema statements, or proposal stores were reached. Production SQLite size/timestamp, existing WAL/SHM files, and the report inventory remained unchanged.
 
 ## LLM Tool Decision
 

@@ -19,17 +19,20 @@ Folder and path metadata are seed evidence only. Weak folders such as `idk`, `va
 
 ## Safety Model
 
-SQLite remains authoritative. The auditor writes only to `tag_audit_*` tables, and only when `--write-proposals` is supplied. The default runner mode is dry-run. Legacy schema/proposal writes are now disabled by default and require the exact non-secret acknowledgement `LIBRARY_MANAGER_LEGACY_TAG_AUDIT_WRITE_ACKNOWLEDGEMENT=I_ACKNOWLEDGE_LEGACY_TAG_AUDIT_WRITES`.
+SQLite remains authoritative. The default runner mode is dry-run. Read-only inventory, scanning, preview, reporting, exports, and API inspection remain available against configured production data.
 
-Schema setup is separate from scanning:
+Legacy direct production writes are quarantined:
 
-- `tools/setup_tag_audit_tables.py --dry-run` prints and reports the planned DDL.
-- `tools/setup_tag_audit_tables.py --apply` creates only `tag_audit_*` tables and indexes.
-- unexpected database paths are refused unless `--allow-db-path` is supplied.
+- `tools/setup_tag_audit_tables.py --apply` cannot mutate the configured production database.
+- `tools/run_tag_gap_audit.py --write-proposals` cannot mutate the configured production database.
+- the block occurs before a writable connection, transaction, DDL statement, or proposal write;
+- the configured production target is resolved through `library_manager.config.load_config`, not a hard-coded drive/path allowlist;
+- normalized path aliases and filesystem aliases of the configured production file are treated as the same target where the platform can prove equivalence;
+- the legacy acknowledgement `LIBRARY_MANAGER_LEGACY_TAG_AUDIT_WRITE_ACKNOWLEDGEMENT=I_ACKNOWLEDGE_LEGACY_TAG_AUDIT_WRITES` is not authorization to bypass the production quarantine.
 
-The legacy setup allowlist still contains the historical workstation path `G:\Programs\scripts\library_index\library_index.sqlite`; it is operational configuration, not a durable identity or sufficient authorization. The explicit acknowledgement is required in addition to `--apply` or `--write-proposals`. These tools remain direct SQLite writers and are not part of either FastAPI application.
+Fixture and temporary-database writes remain available for tests. They still require explicit `--apply` or `--write-proposals`, the exact legacy acknowledgement, the existing table/SQL checks, and `--allow-db-path` where schema setup requires it. These tools remain outside both FastAPI applications and are not a replacement controlled metadata writer.
 
-The runner inserts proposal rows only. Every proposal includes evidence JSON, reason text, confidence, review status, and `auto_apply_allowed=0`.
+Existing production `tag_audit_*` tables and rows are not deleted, migrated, recreated, or modified by this quarantine. No production `image_tags` or other metadata is written.
 
 ## Tables
 
@@ -43,33 +46,44 @@ The runner inserts proposal rows only. Every proposal includes evidence JSON, re
 ## Setup Dry-Run
 
 ```powershell
-python tools/setup_tag_audit_tables.py --db-path "G:\Programs\scripts\library_index\library_index.sqlite" --dry-run
+cd G:\Programs\library_manager
+$env:PYTHONPATH = "G:\Programs\library_manager\src"
+$python = "G:\Programs\stable-diffusion-webui-forge\venv\Scripts\python.exe"
+$database = & $python -c "from library_manager.config import load_config; print(load_config().database.production_path)"
+& $python tools/setup_tag_audit_tables.py --db-path $database --dry-run
 ```
 
 This creates a timestamped report under `reports/tag_audit_schema/` and does not create tables.
 
-## Apply Schema Setup
+## Production Write Quarantine
 
 ```powershell
 $env:LIBRARY_MANAGER_LEGACY_TAG_AUDIT_WRITE_ACKNOWLEDGEMENT = "I_ACKNOWLEDGE_LEGACY_TAG_AUDIT_WRITES"
-python tools/setup_tag_audit_tables.py --db-path "G:\Programs\scripts\library_index\library_index.sqlite" --apply
+& $python tools/setup_tag_audit_tables.py --db-path $database --apply
 ```
 
-This creates only the append-only audit/proposal tables and indexes. It does not drop, rewrite, migrate, vacuum, analyze, or modify existing production tables.
+The command returns a structured blocked result with `database_written=false`. The acknowledgement does not enable production writes.
 
-## Run An Overnight Metadata Audit
+## Fixture-Only Write Testing
+
+```powershell
+$tempRoot = Join-Path $env:TEMP "library_manager_tag_audit_test"
+New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
+$fixtureDatabase = Join-Path $tempRoot "tag_audit_fixture.sqlite"
+Copy-Item tests\fixtures\synthetic_library_fixture.sqlite $fixtureDatabase -Force
+$env:LIBRARY_MANAGER_LEGACY_TAG_AUDIT_WRITE_ACKNOWLEDGEMENT = "I_ACKNOWLEDGE_LEGACY_TAG_AUDIT_WRITES"
+& $python tools/setup_tag_audit_tables.py --db-path $fixtureDatabase --apply --allow-db-path --reports-dir (Join-Path $tempRoot "schema_reports")
+& $python tools/run_tag_gap_audit.py --db-path $fixtureDatabase --profile contradiction_review --write-proposals --limit 25 --output-root (Join-Path $tempRoot "reports")
+```
+
+This is test-only behavior against a copied fixture. It does not authorize production writes.
+
+## Run A Read-Only Metadata Audit
 
 Dry-run first:
 
 ```powershell
-python tools/run_tag_gap_audit.py --db-path "G:\Programs\scripts\library_index\library_index.sqlite" --profile non_ig_black_metadata_gap --exclude-root ig --limit 1000 --dry-run --export-html --export-csv
-```
-
-Overnight proposal run:
-
-```powershell
-$env:LIBRARY_MANAGER_LEGACY_TAG_AUDIT_WRITE_ACKNOWLEDGEMENT = "I_ACKNOWLEDGE_LEGACY_TAG_AUDIT_WRITES"
-python tools/run_tag_gap_audit.py --db-path "G:\Programs\scripts\library_index\library_index.sqlite" --profile non_ig_black_metadata_gap --exclude-root ig --write-proposals --export-html --export-csv --export-json
+& $python tools/run_tag_gap_audit.py --db-path $database --profile non_ig_black_metadata_gap --exclude-root ig --limit 1000 --dry-run --export-html --export-csv
 ```
 
 Reports are written to:
@@ -81,7 +95,7 @@ reports/tag_audit/<run_key>/
 ## Export Review Reports
 
 ```powershell
-python tools/export_tag_audit_review.py --db-path "G:\Programs\scripts\library_index\library_index.sqlite" --run-key "<run_key>" --export-html --export-csv --export-json
+& $python tools/export_tag_audit_review.py --db-path $database --run-key "<run_key>" --export-html --export-csv --export-json
 ```
 
 Generated files may include:
@@ -114,4 +128,4 @@ Folder names, paths, aliases, and captions are useful evidence, but they are not
 
 ## Next Planned Step
 
-Add reviewed proposal application through an explicit API approval contract. That future task should still be dry-run-first and must apply only reviewed rows selected by operation ID or manifest.
+Design a reviewed controlled metadata/tag writer contract. That future work must be dry-run-first, explicitly scoped, operation-ID and confirmation guarded, audited, and rollback-capable. No replacement importer or proposal-application mechanism is included here.
