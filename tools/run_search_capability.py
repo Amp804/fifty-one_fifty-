@@ -155,7 +155,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.open_report:
             webbrowser.open(output_path.resolve().as_uri())
     print(json.dumps(_summary(result) if args.summary else result, indent=2, sort_keys=True))
-    return 0 if result["status"] != "error" else 1
+    return _result_exit_code(result)
 
 
 def _summary(result: dict) -> dict:
@@ -180,6 +180,7 @@ def _summary(result: dict) -> dict:
         "would_exceed_threshold": result.get("would_exceed_threshold"),
         "criteria": result.get("criteria"),
         "blocked_reasons": result.get("blocked_reasons", []),
+        "validation_errors": result.get("validation_errors", []),
         "top_results": [
             _summary_item(result, item)
             for item in result.get("results", [])[:5]
@@ -207,6 +208,14 @@ def _summary_item(result: dict, item: dict) -> dict:
             }
         )
     return payload
+
+
+def _result_exit_code(result: dict) -> int:
+    if result.get("validation_errors"):
+        return 2
+    if result.get("status") == "error":
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

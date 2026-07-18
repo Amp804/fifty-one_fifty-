@@ -159,30 +159,33 @@ def validate_search_request(
     explicitly_requested_options: set[str] | None = None,
 ) -> SearchValidationDecision:
     errors: list[dict[str, str]] = []
-    if isinstance(request, SearchExecutionOptions):
-        options = request.normalized()
-        requested_options = (
-            set(explicitly_requested_options)
-            if explicitly_requested_options is not None
-            else _active_option_names(options)
-        )
-    else:
-        resolved_search_id, search_error = resolve_search_identifier(request.search_id, request.search_mode)
-        if search_error is not None:
-            errors.append({"code": "invalid_request", "message": search_error})
-        fallback_search_id = (
-            resolved_search_id
-            or _normalize_search_identifier(request.search_id)
-            or _normalize_search_identifier(request.search_mode)
-            or "unknown_search"
-        )
-        normalized_request = request.model_copy(update={"search_id": fallback_search_id, "search_mode": None})
-        options = normalized_request.to_options().normalized()
-        requested_options = set(request.model_fields_set) - TRANSPORT_REQUEST_FIELDS
+    try:
+        if isinstance(request, SearchExecutionOptions):
+            options = request.normalized()
+            requested_options = (
+                set(explicitly_requested_options)
+                if explicitly_requested_options is not None
+                else _active_option_names(options)
+            )
+        else:
+            resolved_search_id, search_error = resolve_search_identifier(request.search_id, request.search_mode)
+            if search_error is not None:
+                errors.append({"code": "invalid_request", "message": search_error})
+            fallback_search_id = (
+                resolved_search_id
+                or _normalize_search_identifier(request.search_id)
+                or _normalize_search_identifier(request.search_mode)
+                or "unknown_search"
+            )
+            normalized_request = request.model_copy(update={"search_id": fallback_search_id, "search_mode": None})
+            options = normalized_request.to_options().normalized()
+            requested_options = set(request.model_fields_set) - TRANSPORT_REQUEST_FIELDS
 
-    if option_overrides:
-        options = replace(options, **option_overrides).normalized()
-        requested_options.update(option_overrides)
+        if option_overrides:
+            options = replace(options, **option_overrides).normalized()
+            requested_options.update(option_overrides)
+    except Exception:
+        return _invalid_normalization_decision(request)
 
     if errors:
         return SearchValidationDecision(options=options, capability=None, errors=tuple(errors))
@@ -314,6 +317,28 @@ def _option_has_value(options: SearchExecutionOptions, field_name: str) -> bool:
     if isinstance(value, (tuple, list, str)):
         return bool(value)
     return value is not None and value is not False
+
+
+def _invalid_normalization_decision(
+    request: SearchRequestCommon | SearchExecutionOptions,
+) -> SearchValidationDecision:
+    search_id = "unknown_search"
+    try:
+        raw_search_id = request.search_id
+        if type(raw_search_id) is str and raw_search_id.strip():
+            search_id = raw_search_id.strip()
+    except Exception:
+        pass
+    return SearchValidationDecision(
+        options=SearchExecutionOptions(search_id=search_id).normalized(),
+        capability=None,
+        errors=(
+            {
+                "code": "invalid_request",
+                "message": "Search request options could not be normalized safely.",
+            },
+        ),
+    )
 
 
 def resolve_search_identifier(search_id: str | None, search_mode: str | None) -> tuple[str | None, str | None]:

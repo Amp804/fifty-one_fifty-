@@ -36,8 +36,8 @@ from library_manager.search_execution import (
     _body_crop_pool_limit,
     execute_search,
 )
-from library_manager.search_request import SearchRequestCommon
-from tools.run_search_capability import _summary, main as run_search_cli
+from library_manager.search_request import SearchRequestCommon, validate_search_request
+from tools.run_search_capability import _result_exit_code, _summary, main as run_search_cli
 
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "synthetic_library_fixture.sqlite"
@@ -338,7 +338,7 @@ class SearchExecutionTests(unittest.TestCase):
                             ]
                         )
                     result = json.loads(stdout.getvalue())
-                    self.assertEqual(code, 0)
+                    self.assertEqual(code, 2)
                     self.assertTrue(any(error["code"] == case["code"] for error in result["validation_errors"]))
                     self.assertFalse(output_path.exists())
 
@@ -383,6 +383,69 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertEqual(result["status"], "blocked")
         self.assertEqual(result["scanned"], 0)
         self.assertTrue(any(error["code"] == "unsupported_request_option" for error in result["validation_errors"]))
+
+    def test_core_normalization_failures_return_safe_validation_blocks(self) -> None:
+        cases = (
+            (
+                "unknown_override",
+                SearchExecutionOptions(search_id="body_crop_candidate_search", limit=5),
+                {"not_a_real_option": True},
+            ),
+            (
+                "invalid_override_type",
+                SearchExecutionOptions(search_id="body_crop_candidate_search", limit=5),
+                {"limit": object()},
+            ),
+            (
+                "malformed_direct_options",
+                SearchExecutionOptions(search_id="body_crop_candidate_search", root_ids=None),
+                None,
+            ),
+        )
+        for name, options, overrides in cases:
+            decision = validate_search_request(
+                ReadOnlySQLite(self.db_path),
+                options,
+                option_overrides=overrides,
+            )
+            self.assertIsNone(decision.capability)
+            self.assertEqual(decision.options, decision.options.normalized())
+            self.assertEqual(decision.errors[0]["code"], "invalid_request")
+            with self.subTest(case=name), mock.patch(
+                "library_manager.search_execution._execute_search_impl",
+                side_effect=AssertionError("normalization failure reached mode execution"),
+            ), mock.patch(
+                "library_manager.search_execution.cosine_similarity",
+                side_effect=AssertionError("normalization failure reached scoring"),
+            ), mock.patch(
+                "library_manager.search_execution._global_embedding_source",
+                side_effect=AssertionError("normalization failure reached embedding lookup"),
+            ), mock.patch(
+                "library_manager.search_export.build_search_manifest",
+                side_effect=AssertionError("normalization failure reached export generation"),
+            ), mock.patch(
+                "library_manager.search_export.write_search_export",
+                side_effect=AssertionError("normalization failure reached export writing"),
+            ), mock.patch(
+                "library_manager.search_export.search_result_to_html",
+                side_effect=AssertionError("normalization failure reached report generation"),
+            ):
+                result = execute_search(
+                    ReadOnlySQLite(self.db_path),
+                    options,
+                    option_overrides=overrides,
+                )
+            self.assertEqual(result["status"], "blocked")
+            self.assertEqual(result["scanned"], 0)
+            self.assertEqual(result["returned"], 0)
+            self.assertTrue(result["read_only"])
+            self.assertFalse(result["database_written"])
+            self.assertEqual(result["validation_errors"], [
+                {
+                    "code": "invalid_request",
+                    "message": "Search request options could not be normalized safely.",
+                }
+            ])
 
     def test_get_and_review_reject_explicit_unsupported_false_option(self) -> None:
         client = TestClient(create_app())
@@ -1035,7 +1098,7 @@ class SearchExecutionTests(unittest.TestCase):
                     "--distinct-files",
                 ]
             )
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 2)
         cli_result = json.loads(stdout.getvalue())
         self.assertEqual(cli_result["status"], "blocked")
         self.assertEqual(cli_result["scanned"], 0)
@@ -1083,6 +1146,54 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertIn("<tr><th>returned</th><td>0</td></tr>", review_response.text)
         self.assertIn("<tr><th>scanned</th><td>0</td></tr>", review_response.text)
         self.assertIn("<tr><th>database_written</th><td>False</td></tr>", review_response.text)
+
+    def test_cli_validation_exit_summary_and_threshold_block_contract(self) -> None:
+        validation_output = Path(self.tmp.name) / "reports" / "invalid-summary.json"
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            validation_code = run_search_cli(
+                [
+                    "person_bbox_search",
+                    "--db-path",
+                    str(self.db_path),
+                    "--distinct-files",
+                    "--summary",
+                    "--output",
+                    str(validation_output),
+                ]
+            )
+        validation_summary = json.loads(stdout.getvalue())
+        self.assertEqual(validation_code, 2)
+        self.assertEqual(
+            [error["code"] for error in validation_summary["validation_errors"]],
+            ["unsupported_request_option"],
+        )
+        self.assertFalse(validation_output.exists())
+
+        self._seed_large_tag_pool()
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            threshold_code = run_search_cli(
+                [
+                    "body_crop_candidate_search",
+                    "--db-path",
+                    str(self.db_path),
+                    "--root-id",
+                    "ig",
+                    "--large-search-threshold",
+                    "1",
+                    "--summary",
+                ]
+            )
+        threshold_summary = json.loads(stdout.getvalue())
+        self.assertEqual(threshold_code, 0)
+        self.assertEqual(threshold_summary["status"], "blocked")
+        self.assertEqual(threshold_summary["validation_errors"], [])
+        self.assertTrue(threshold_summary["would_exceed_threshold"])
+
+        self.assertEqual(_result_exit_code({"status": "error", "validation_errors": []}), 1)
+        for status in ("ok", "estimated", "partially_available", "blocked"):
+            self.assertEqual(_result_exit_code({"status": status, "validation_errors": []}), 0)
 
     def test_body_crop_summary_includes_region_metadata(self) -> None:
         self._create_pose_derived_regions(
