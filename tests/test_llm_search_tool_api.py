@@ -90,6 +90,44 @@ class LLMSearchToolApiTests(unittest.TestCase):
                 )
             conn.commit()
 
+    def _add_body_crop_fixture(self) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                """
+                CREATE TABLE pose_derived_regions (
+                    derived_region_id INTEGER PRIMARY KEY,
+                    file_id INTEGER,
+                    person_instance_id INTEGER,
+                    candidate_id INTEGER,
+                    region_type TEXT,
+                    x1 REAL,
+                    y1 REAL,
+                    x2 REAL,
+                    y2 REAL,
+                    crop_width INTEGER,
+                    crop_height INTEGER,
+                    source_width INTEGER,
+                    source_height INTEGER,
+                    anchor_confidence REAL,
+                    region_visible INTEGER,
+                    region_truncated INTEGER,
+                    region_usable INTEGER,
+                    usable_for_embedding INTEGER
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO pose_derived_regions (
+                    derived_region_id, file_id, person_instance_id, candidate_id, region_type,
+                    x1, y1, x2, y2, crop_width, crop_height, source_width, source_height,
+                    anchor_confidence, region_visible, region_truncated, region_usable, usable_for_embedding
+                )
+                VALUES (1, 101, 1, 1, 'upper_body', 10, 20, 90, 180, 80, 160, 100, 200, 1.0, 1, 0, 1, 1)
+                """
+            )
+            conn.commit()
+
     def test_openapi_exposes_only_approved_tool_routes(self) -> None:
         app = llm_tool_app.create_app(profile="fixture")
         schema = app.openapi()
@@ -166,6 +204,9 @@ class LLMSearchToolApiTests(unittest.TestCase):
         self.assertTrue(data["tag_storage"]["available"])
         self.assertIn("image_tags", data["tag_storage"]["reason"])
         self.assertNotIn("not executable", data["tag_storage"]["reason"].lower())
+        body_crop = next(item for item in data["execution_modes"] if item["id"] == "body_crop_candidate_search")
+        self.assertEqual(body_crop["request_contract"]["body_crop_result_window"]["requested_window"], "offset + limit")
+        self.assertIn("would_run=false", body_crop["request_contract"]["body_crop_result_window"]["estimate_only_behavior"])
 
     def test_estimate_forces_estimate_only_and_never_scores(self) -> None:
         client = TestClient(llm_tool_app.create_app(profile="fixture"))
@@ -280,6 +321,43 @@ class LLMSearchToolApiTests(unittest.TestCase):
         self.assertFalse(payload["ok"])
         self.assertEqual(payload["data"]["status"], "blocked")
         self.assertTrue(any(error["code"] == "invalid_request" for error in payload["errors"]))
+
+    def test_execute_small_cannot_bypass_body_crop_window_cap(self) -> None:
+        self._add_body_crop_fixture()
+        client = TestClient(llm_tool_app.create_app(profile="fixture"))
+        executed_options = []
+        real_execute_search = llm_tool_app.execute_search
+
+        def tracked_execute_search(db, options):
+            executed_options.append(options)
+            return real_execute_search(db, options)
+
+        with mock.patch("library_manager.llm_tool_app.execute_search", side_effect=tracked_execute_search):
+            response = client.post(
+                "/tools/library-search/execute-small",
+                json={
+                    "search_mode": "body_crop_candidate_search",
+                    "limit": 1,
+                    "offset": 2,
+                    "candidate_limit": 2,
+                    "distinct_files": True,
+                },
+            )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertFalse(payload["ok"])
+        data = payload["data"]
+        self.assertEqual(data["status"], "blocked")
+        self.assertEqual(data["requested_window"], 3)
+        self.assertEqual(data["effective_candidate_cap"], 2)
+        self.assertFalse(data["result_window_within_cap"])
+        self.assertEqual(data["scanned"], 0)
+        self.assertEqual(data["returned"], 0)
+        self.assertFalse(data["database_written"])
+        self.assertTrue(any("offset cannot enlarge" in reason for reason in data["blocked_reasons"]))
+        self.assertEqual(len(executed_options), 1)
+        self.assertTrue(executed_options[0].estimate_only)
 
     def test_tool_estimate_normalizes_blank_and_whitespace_ids(self) -> None:
         client = TestClient(llm_tool_app.create_app(profile="fixture"))

@@ -29,7 +29,13 @@ from library_manager.search_export import (
     SearchThumbnailOptions,
     write_search_export,
 )
-from library_manager.search_execution import BODY_CROP_REGION_TYPES, SearchExecutionOptions, execute_search
+from library_manager.search_execution import (
+    BODY_CROP_REGION_TYPES,
+    MAX_CANDIDATE_LIMIT,
+    SearchExecutionOptions,
+    _body_crop_pool_limit,
+    execute_search,
+)
 from tools.run_search_capability import _summary, main as run_search_cli
 
 
@@ -143,6 +149,15 @@ class SearchExecutionTests(unittest.TestCase):
         )
         self.assertEqual(data["request_contract"]["hard_caps"]["limit"], 100)
         self.assertEqual(data["request_contract"]["hard_caps"]["candidate_limit"], 10_000)
+        self.assertEqual(
+            data["request_contract"]["body_crop_result_window"],
+            {
+                "requested_window": "offset + limit",
+                "effective_candidate_cap": "candidate_limit when supplied, otherwise hard_caps.candidate_limit",
+                "impossible_window_behavior": "blocked before body-crop result rows are fetched",
+                "estimate_only_behavior": "candidate sizing only; impossible windows report would_run=false",
+            },
+        )
         similarity = next(item for item in data["capabilities"] if item["id"] == "global_image_similarity_search")
         self.assertTrue(similarity["request_contract"]["can_estimate_without_scoring"])
         self.assertEqual(similarity["request_contract"]["anchor_input"], {"required": True, "one_of": ["anchor_file_id", "anchor_path"]})
@@ -686,6 +701,217 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertEqual([item["metadata"]["region_id"] for item in result["results"]], [2, 3])
         self.assertFalse(result["database_written"])
 
+    def test_body_crop_pool_limit_never_exceeds_effective_candidate_cap(self) -> None:
+        self.assertEqual(
+            _body_crop_pool_limit(
+                SearchExecutionOptions(
+                    search_id="body_crop_candidate_search",
+                    limit=100,
+                    offset=MAX_CANDIDATE_LIMIT * 2,
+                )
+            ),
+            MAX_CANDIDATE_LIMIT,
+        )
+        self.assertEqual(
+            _body_crop_pool_limit(
+                SearchExecutionOptions(
+                    search_id="body_crop_candidate_search",
+                    limit=100,
+                    offset=5_000,
+                    candidate_limit=250,
+                )
+            ),
+            250,
+        )
+        self.assertEqual(
+            _body_crop_pool_limit(
+                SearchExecutionOptions(
+                    search_id="body_crop_candidate_search",
+                    limit=10,
+                    offset=240,
+                    candidate_limit=250,
+                )
+            ),
+            250,
+        )
+
+    def test_body_crop_window_equal_to_effective_cap_is_allowed(self) -> None:
+        self._seed_search_criteria_fixture()
+        for extra_options in ({}, {"distinct_files": True}):
+            with self.subTest(extra_options=extra_options):
+                db = ReadOnlySQLite(self.db_path)
+                result = execute_search(
+                    db,
+                    SearchExecutionOptions(
+                        search_id="body_crop_candidate_search",
+                        limit=1,
+                        offset=1,
+                        candidate_limit=2,
+                        **extra_options,
+                    ),
+                )
+                self.assertEqual(result["status"], "ok")
+                self.assertEqual(result["requested_window"], 2)
+                self.assertEqual(result["effective_candidate_cap"], 2)
+                self.assertTrue(result["result_window_within_cap"])
+                self.assertTrue(_body_crop_result_queries(db))
+                self.assertFalse(result["database_written"])
+
+    def test_body_crop_impossible_window_blocks_before_direct_or_post_filter_row_query(self) -> None:
+        self._seed_search_criteria_fixture()
+        variants = (
+            ("direct_sql", {}),
+            ("distinct_files", {"distinct_files": True}),
+            ("diversify_by_folder", {"diversify_by_folder": True}),
+            ("diversify_by_person", {"diversify_by_person": True}),
+        )
+        before = _count(self.db_path, "pose_derived_regions")
+        for name, extra_options in variants:
+            with self.subTest(path=name):
+                db = ReadOnlySQLite(self.db_path)
+                result = execute_search(
+                    db,
+                    SearchExecutionOptions(
+                        search_id="body_crop_candidate_search",
+                        limit=5,
+                        offset=250,
+                        candidate_limit=250,
+                        **extra_options,
+                    ),
+                )
+                self.assertEqual(result["status"], "blocked")
+                self.assertEqual(result["requested_window"], 255)
+                self.assertEqual(result["effective_candidate_cap"], 250)
+                self.assertFalse(result["result_window_within_cap"])
+                self.assertEqual(result["scanned"], 0)
+                self.assertEqual(result["returned"], 0)
+                self.assertFalse(result["would_run"])
+                self.assertFalse(result["database_written"])
+                self.assertFalse(_body_crop_result_queries(db))
+                self.assertTrue(any("offset cannot enlarge" in reason for reason in result["blocked_reasons"]))
+                self.assertTrue(any("Lower offset or limit" in suggestion for suggestion in result["suggestions"]))
+        self.assertEqual(_count(self.db_path, "pose_derived_regions"), before)
+
+    def test_body_crop_absent_candidate_limit_uses_hard_cap(self) -> None:
+        self._seed_search_criteria_fixture()
+        allowed = execute_search(
+            ReadOnlySQLite(self.db_path),
+            SearchExecutionOptions(
+                search_id="body_crop_candidate_search",
+                limit=1,
+                offset=MAX_CANDIDATE_LIMIT - 1,
+            ),
+        )
+        self.assertEqual(allowed["status"], "ok")
+        self.assertEqual(allowed["effective_candidate_cap"], MAX_CANDIDATE_LIMIT)
+        self.assertTrue(allowed["result_window_within_cap"])
+
+        db = ReadOnlySQLite(self.db_path)
+        blocked = execute_search(
+            db,
+            SearchExecutionOptions(
+                search_id="body_crop_candidate_search",
+                limit=1,
+                offset=MAX_CANDIDATE_LIMIT,
+            ),
+        )
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertEqual(blocked["effective_candidate_cap"], MAX_CANDIDATE_LIMIT)
+        self.assertFalse(_body_crop_result_queries(db))
+
+    def test_body_crop_estimate_sizes_candidates_without_fetching_or_scoring_rows(self) -> None:
+        self._seed_search_criteria_fixture()
+        db = ReadOnlySQLite(self.db_path)
+        result = execute_search(
+            db,
+            SearchExecutionOptions(
+                search_id="body_crop_candidate_search",
+                limit=1,
+                offset=2,
+                candidate_limit=2,
+                distinct_files=True,
+                estimate_only=True,
+            ),
+        )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["candidate_count_estimate"], 3)
+        self.assertEqual(result["requested_window"], 3)
+        self.assertEqual(result["effective_candidate_cap"], 2)
+        self.assertFalse(result["result_window_within_cap"])
+        self.assertFalse(result["would_run"])
+        self.assertEqual(result["scanned"], 0)
+        self.assertEqual(result["returned"], 0)
+        self.assertEqual(result["results"], [])
+        self.assertFalse(_body_crop_result_queries(db))
+        self.assertFalse(result["database_written"])
+
+    def test_cli_main_api_and_review_cannot_bypass_body_crop_window_enforcement(self) -> None:
+        self._seed_search_criteria_fixture()
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            code = run_search_cli(
+                [
+                    "body_crop_candidate_search",
+                    "--db-path",
+                    str(self.db_path),
+                    "--limit",
+                    "1",
+                    "--offset",
+                    "2",
+                    "--candidate-limit",
+                    "2",
+                    "--distinct-files",
+                ]
+            )
+        self.assertEqual(code, 0)
+        cli_result = json.loads(stdout.getvalue())
+        self.assertEqual(cli_result["status"], "blocked")
+        self.assertEqual(cli_result["scanned"], 0)
+        self.assertEqual(cli_result["returned"], 0)
+
+        client = TestClient(create_app())
+        response = client.post(
+            "/search/execute",
+            json={
+                "profile": "fixture",
+                "search_mode": "body_crop_candidate_search",
+                "limit": 1,
+                "offset": 2,
+                "candidate_limit": 2,
+                "distinct_files": True,
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        api_result = response.json()["data"]
+        self.assertEqual(api_result["status"], "blocked")
+        self.assertEqual(api_result["requested_window"], 3)
+        self.assertEqual(api_result["effective_candidate_cap"], 2)
+        self.assertEqual(api_result["scanned"], 0)
+        self.assertEqual(api_result["returned"], 0)
+        self.assertFalse(api_result["database_written"])
+
+        query = {
+            "profile": "fixture",
+            "limit": 1,
+            "offset": 2,
+            "candidate_limit": 2,
+            "distinct_files": True,
+        }
+        get_response = client.get("/search/execute/body_crop_candidate_search", params=query)
+        self.assertEqual(get_response.status_code, 200)
+        get_result = get_response.json()["data"]
+        self.assertEqual(get_result["status"], "blocked")
+        self.assertEqual(get_result["requested_window"], 3)
+        self.assertEqual(get_result["scanned"], 0)
+        self.assertEqual(get_result["returned"], 0)
+
+        review_response = client.get("/search/review/body_crop_candidate_search.html", params=query)
+        self.assertEqual(review_response.status_code, 200)
+        self.assertIn("<tr><th>status</th><td>blocked</td></tr>", review_response.text)
+        self.assertIn("<tr><th>returned</th><td>0</td></tr>", review_response.text)
+        self.assertIn("<tr><th>scanned</th><td>0</td></tr>", review_response.text)
+        self.assertIn("<tr><th>database_written</th><td>False</td></tr>", review_response.text)
+
     def test_body_crop_summary_includes_region_metadata(self) -> None:
         self._create_pose_derived_regions(
             [
@@ -702,6 +928,9 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertEqual(top["region_truncated"], 0)
         self.assertEqual(top["usable_for_embedding"], 1)
         self.assertIn("score", top)
+        self.assertEqual(summary["requested_window"], 10)
+        self.assertEqual(summary["effective_candidate_cap"], MAX_CANDIDATE_LIMIT)
+        self.assertTrue(summary["result_window_within_cap"])
 
     def test_cli_estimate_only_parses_tag_filters(self) -> None:
         self._seed_search_criteria_fixture()
@@ -1846,6 +2075,14 @@ def _blob(values: list[float]) -> bytes:
 def _count(path: Path, table: str) -> int:
     with closing(sqlite3.connect(path)) as conn:
         return int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+
+
+def _body_crop_result_queries(db: ReadOnlySQLite) -> list[str]:
+    return [
+        entry.sql
+        for entry in db.query_log
+        if "select pr.*, f.path" in " ".join(entry.sql.lower().split())
+    ]
 
 
 def _html_json_script(html_text: str, script_id: str):
