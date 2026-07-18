@@ -432,6 +432,55 @@ class IngestionPreflightTests(unittest.TestCase):
         self.assertEqual(result["proposed_new_count"], 1)
         self.assertTrue(any(row["relative_path"] == expected_relative_path for row in result["sample_rows"]))
 
+    def test_missing_assessment_treats_wildcards_and_escape_character_literally(self) -> None:
+        cases = [
+            ("120901_", ["120901A", "1209011"]),
+            ("sale%set", ["saleXset", "saleZZset"]),
+            ("bang!scope", ["bangXscope"]),
+            ("unicode_é", ["unicodeAé"]),
+        ]
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            file_id = 9600
+            for scope, siblings in cases:
+                (self.root / scope).mkdir()
+                rows = [(scope, self.root / scope), (f"{scope}\\missing.jpg", self.root / scope / "missing.jpg")]
+                rows.extend((f"{sibling}\\outside.jpg", self.root / sibling / "outside.jpg") for sibling in siblings)
+                for relative_path, path in rows:
+                    self._insert_file(
+                        conn,
+                        file_id=file_id,
+                        path=path,
+                        relative_path=relative_path,
+                        size_bytes=1,
+                        mtime_ns=1,
+                        image_pixels=1,
+                        missing=True,
+                        filename=path.name,
+                    )
+                    file_id += 1
+            conn.commit()
+
+        for scope, siblings in cases:
+            with self.subTest(scope=scope):
+                service = self._service()
+                result = service.preflight(
+                    IngestionPreflightRequest(
+                        profile="fixture",
+                        root_id="ingest_root",
+                        relative_path=scope,
+                        recursive=True,
+                        compute_hashes=False,
+                        sample_limit=10,
+                    )
+                )
+                missing_paths = {row["relative_path"] for row in result["missing_rows"]}
+                self.assertEqual(missing_paths, {scope, f"{scope}\\missing.jpg"})
+                self.assertEqual(result["missing_count"], 2)
+                self.assertFalse(any(any(path.startswith(sibling) for sibling in siblings) for path in missing_paths))
+                scope_queries = [entry.sql.lower() for entry in service.db.query_log if "from files" in entry.sql.lower() and "like" in entry.sql.lower()]
+                self.assertTrue(scope_queries)
+                self.assertTrue(all("escape '!'" in sql for sql in scope_queries))
+
     def test_timing_and_query_fields_exist_for_complete_scan(self) -> None:
         result = self._service().preflight(
             IngestionPreflightRequest(profile="fixture", root_id="ingest_root", compute_hashes=False, sample_limit=5)

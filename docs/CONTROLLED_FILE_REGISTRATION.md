@@ -22,6 +22,8 @@ Dry run is the default. Applying changes requires:
 
 An apply request with an empty scope is blocked even if the preflight layer would have allowed a whole-root inspection. Apply results distinguish true preview requests from apply no-ops: `dry_run=true` only when `apply=false`, `dry_run=false` when apply was requested, and `applied_noop=true` when the apply path committed nothing. The response also reports whether a write transaction was actually executed.
 
+Scopes are literal root-relative paths. `_`, `%`, and the SQL escape character are ordinary filename characters, not wildcard controls. Recursive inspection includes the exact scope and separator-qualified descendants only, so `120901_` cannot expand to `120901A` or `1209011`. Registration preview uses the shared preflight boundary, while transaction-time checks continue to use exact normalized path evidence.
+
 ## Data Contract
 
 The service only inserts rows that are classified as `new` by the preflight layer. It preserves canonical logical-root naming, normalized root-relative paths, and source filesystem evidence already available from the inspected scope. It does not invent identity, NSFW, race/ethnicity, age, or watermark metadata.

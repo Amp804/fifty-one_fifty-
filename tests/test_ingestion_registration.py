@@ -205,6 +205,37 @@ class IngestionRegistrationTests(unittest.TestCase):
         self.assertEqual(registration["proposed_insert_count"], preflight["proposed_new_count"])
         self.assertEqual(registration["sample_rows"], preflight["sample_rows"])
 
+    def test_literal_underscore_scope_excludes_prefix_siblings_through_apply_recheck(self) -> None:
+        self._write_bytes("120901_/inside.jpg", b"inside-literal-scope")
+        self._write_bytes("120901A/outside-a.jpg", b"outside-prefix-a")
+        self._write_bytes("1209011/outside-1.jpg", b"outside-prefix-1")
+        request = IngestionRegistrationRequest(
+            profile="fixture",
+            root_id="ingest_root",
+            relative_path="120901_",
+            recursive=True,
+            sample_limit=10,
+        )
+        preview = self._service().register(request)
+        self.assertEqual(preview["proposed_insert_count"], 1)
+        self.assertEqual({row["relative_path"] for row in preview["sample_rows"]}, {"120901_\\inside.jpg"})
+
+        applied = self._service().register(
+            IngestionRegistrationRequest(
+                **{
+                    **request.__dict__,
+                    "apply": True,
+                    "confirmation_token": self.tok,
+                    "operation_id": "literal-scope-registration",
+                }
+            )
+        )
+        self.assertEqual(applied["inserted_count"], 1)
+        self.assertTrue(applied["database_written"])
+        self.assertEqual(self._count_where("files", "relative_path = '120901_\\inside.jpg'"), 1)
+        self.assertEqual(self._count_where("files", "relative_path LIKE '120901A%'"), 0)
+        self.assertEqual(self._count_where("files", "relative_path LIKE '1209011%'"), 0)
+
     def test_registration_inserts_only_new_supported_rows_and_preserves_existing_rows(self) -> None:
         before = self.file_count_before
         before_embeddings = self.face_embeddings_before

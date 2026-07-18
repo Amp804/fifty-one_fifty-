@@ -13,6 +13,7 @@ from typing import Any
 from library_manager.config import AppConfig, LibraryRootConfig, load_config
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.db.repositories import display_path
+from library_manager.db.sql_scope import literal_relative_scope_query_values
 from library_manager.image_io.formats import IMAGE_EXTENSIONS
 
 
@@ -1058,6 +1059,8 @@ class IngestionPreflightService:
             return missing
         for row in self._iter_existing_rows_in_scope(root_name, scope, recursive):
             relative_path = str(row.get("relative_path") or "")
+            if not self._row_in_scope(relative_path, scope, recursive):
+                continue
             if relative_path in discovered:
                 continue
             missing.append(
@@ -1082,25 +1085,24 @@ class IngestionPreflightService:
         """
         params: list[Any] = [root_name]
         if scope:
-            scope_slash = scope.replace("\\", "/")
-            scope_back = scope.replace("/", "\\")
+            scope_back, scope_slash, descendant_back, descendant_slash = literal_relative_scope_query_values(scope)
             if recursive:
                 sql += """
                   AND (
-                        relative_path = ?
-                        OR relative_path LIKE ?
-                        OR relative_path LIKE ?
+                        relative_path IN (?, ?)
+                        OR relative_path LIKE ? ESCAPE '!'
+                        OR relative_path LIKE ? ESCAPE '!'
                       )
                 """
-                params.extend([scope, f"{scope_slash}/%", f"{scope_back}\\%"])
+                params.extend([scope_back, scope_slash, descendant_back, descendant_slash])
             else:
                 sql += """
                   AND (
-                        relative_path = ?
-                        OR parent_folder = ?
+                        relative_path IN (?, ?)
+                        OR parent_folder IN (?, ?)
                       )
                 """
-                params.extend([scope, scope])
+                params.extend([scope_back, scope_slash, scope_back, scope_slash])
         sql += " ORDER BY file_id"
         yield from self.db.iter_all(sql, params, batch_size=1000)
 
@@ -1111,7 +1113,7 @@ class IngestionPreflightService:
         scope_path = PureWindowsPath(scope.replace("/", "\\"))
         if recursive:
             return path == scope_path or str(path).lower().startswith(str(scope_path).lower().rstrip("\\") + "\\")
-        return path.parent == scope_path
+        return path == scope_path or path.parent == scope_path
 
     def _sample_rows(self, rows: list[dict[str, Any]], sample_limit: int) -> list[dict[str, Any]]:
         sample = []

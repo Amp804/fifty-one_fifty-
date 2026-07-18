@@ -28,6 +28,10 @@ Supported request fields:
 
 The API rejects arbitrary absolute paths, UNC paths, traversal, and scopes that escape the configured root.
 
+Root-relative scopes are literal path values, not SQL `LIKE` expressions. `_`, `%`, and the selected SQL escape character have no wildcard meaning. A recursive scope includes the exact stored path and descendants separated by `\` or `/`; it does not include names that merely share the same text prefix. For example, `120901_` includes `120901_\image.jpg` but not `120901A\image.jpg` or `1209011\image.jpg`. Filesystem discovery and SQLite missing-file assessment enforce that same intended directory boundary.
+
+This contract preserves the repository's current Windows-oriented root-relative representation and its existing slash/backslash compatibility. It does not redefine Windows case folding, Unicode normalization, or long-term path identity.
+
 ## Classification
 
 The service uses cheap filesystem evidence first:
