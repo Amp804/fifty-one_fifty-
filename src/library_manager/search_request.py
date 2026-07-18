@@ -1,10 +1,14 @@
 from __future__ import annotations
 
-from typing import Any
+from dataclasses import dataclass, fields, replace
+from typing import Any, Mapping
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from library_manager.db.readonly import ReadOnlySQLite
+from library_manager.search_capabilities import get_search_capability
 from library_manager.search_execution import (
+    BODY_CROP_REGION_TYPES,
     DEFAULT_LIMIT,
     DEFAULT_LARGE_SEARCH_THRESHOLD,
     MAX_CANDIDATE_LIMIT,
@@ -14,13 +18,22 @@ from library_manager.search_execution import (
 )
 
 
-class SearchRequestBase(BaseModel):
+TRANSPORT_REQUEST_FIELDS = frozenset(
+    {
+        "search_id",
+        "search_mode",
+        "profile",
+        "export_manifest",
+    }
+)
+
+
+class SearchRequestCommon(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     search_id: str | None = None
     search_mode: str | None = None
     anchor_file_id: int | None = None
-    anchor_path: str | None = None
     root_id: str | None = None
     root_ids: list[str] = Field(default_factory=list)
     path_filter: str | None = None
@@ -72,7 +85,7 @@ class SearchRequestBase(BaseModel):
         return SearchExecutionOptions(
             search_id=self.resolved_search_id(),
             anchor_file_id=self.anchor_file_id,
-            anchor_path=self.anchor_path,
+            anchor_path=getattr(self, "anchor_path", None),
             root_ids=tuple(dict.fromkeys(roots)),
             path_filter=self.path_filter,
             folder_filter=self.folder_filter,
@@ -105,6 +118,10 @@ class SearchRequestBase(BaseModel):
         )
 
 
+class SearchRequestBase(SearchRequestCommon):
+    anchor_path: str | None = None
+
+
 class SearchExecuteBody(SearchRequestBase):
     profile: str = Field(default="production", pattern="^(production|fixture)$")
     estimate_only: bool = False
@@ -113,54 +130,155 @@ class SearchExecuteBody(SearchRequestBase):
     export_manifest: bool = False
 
 
-class LibrarySearchEstimateBody(SearchRequestBase):
+class LibrarySearchEstimateBody(SearchRequestCommon):
     large_search_threshold: int | None = Field(default=None, ge=0, le=DEFAULT_LARGE_SEARCH_THRESHOLD)
 
 
-class LibrarySearchExecuteSmallBody(SearchRequestBase):
+class LibrarySearchExecuteSmallBody(SearchRequestCommon):
     large_search_threshold: int | None = Field(default=None, ge=0, le=DEFAULT_LARGE_SEARCH_THRESHOLD)
     limit: int = Field(default=DEFAULT_LIMIT, ge=1, le=25)
     candidate_limit: int | None = Field(default=None, ge=1, le=1000)
 
 
-def validate_search_request(body: SearchRequestBase, capability: dict[str, Any] | None = None) -> list[dict[str, str]]:
+@dataclass(frozen=True)
+class SearchValidationDecision:
+    options: SearchExecutionOptions
+    capability: dict[str, Any] | None
+    errors: tuple[dict[str, str], ...]
+
+    @property
+    def valid(self) -> bool:
+        return not self.errors
+
+
+def validate_search_request(
+    db: ReadOnlySQLite,
+    request: SearchRequestCommon | SearchExecutionOptions,
+    *,
+    option_overrides: Mapping[str, Any] | None = None,
+    explicitly_requested_options: set[str] | None = None,
+) -> SearchValidationDecision:
     errors: list[dict[str, str]] = []
-    resolved_search_id, search_error = resolve_search_identifier(body.search_id, body.search_mode)
-    search_id = _normalize_search_identifier(body.search_id) or ""
-    search_mode = _normalize_search_identifier(body.search_mode) or ""
-    if search_error is not None:
-        errors.append({"code": "invalid_request", "message": search_error})
-    if capability is not None:
-        request_contract = capability.get("request_contract") or {}
-        allowed = set(request_contract.get("request_options") or ())
-        allowed.update(
+    try:
+        if isinstance(request, SearchExecutionOptions):
+            options = request.normalized()
+            requested_options = (
+                set(explicitly_requested_options)
+                if explicitly_requested_options is not None
+                else _active_option_names(options)
+            )
+        else:
+            resolved_search_id, search_error = resolve_search_identifier(request.search_id, request.search_mode)
+            if search_error is not None:
+                errors.append({"code": "invalid_request", "message": search_error})
+            fallback_search_id = (
+                resolved_search_id
+                or _normalize_search_identifier(request.search_id)
+                or _normalize_search_identifier(request.search_mode)
+                or "unknown_search"
+            )
+            normalized_request = request.model_copy(update={"search_id": fallback_search_id, "search_mode": None})
+            options = normalized_request.to_options().normalized()
+            requested_options = set(request.model_fields_set) - TRANSPORT_REQUEST_FIELDS
+
+        if option_overrides:
+            options = replace(options, **option_overrides).normalized()
+            requested_options.update(option_overrides)
+    except Exception:
+        return _invalid_normalization_decision(request)
+
+    if errors:
+        return SearchValidationDecision(options=options, capability=None, errors=tuple(errors))
+
+    capability = get_search_capability(db, options.search_id)
+    if capability is None:
+        errors.append(
             {
-                "search_id",
-                "search_mode",
-                "profile",
-                "estimate_only",
-                "large_search_threshold",
-                "allow_large_search",
-                "export_manifest",
+                "code": "unknown_search_mode",
+                "message": f"Unknown search capability: {options.search_id}",
             }
         )
-        unsupported = sorted(field for field in body.model_fields_set if field not in allowed)
-        if unsupported:
+        return SearchValidationDecision(options=options, capability=None, errors=tuple(errors))
+
+    if not capability.get("execution_supported"):
+        errors.append(
+            {
+                "code": "search_mode_not_executable",
+                "message": capability.get("execution_reason")
+                or f"Search mode {options.search_id} is not executable in Track A",
+            }
+        )
+        return SearchValidationDecision(options=options, capability=capability, errors=tuple(errors))
+
+    request_contract = capability.get("request_contract") or {}
+    allowed = set(request_contract.get("request_options") or ())
+    unsupported = sorted(field for field in requested_options if field not in allowed)
+    if unsupported:
+        errors.append(
+            {
+                "code": "unsupported_request_option",
+                "message": f"Unsupported request option(s) for {options.search_id}: {', '.join(unsupported)}",
+            }
+        )
+
+    anchor_input = request_contract.get("anchor_input") or {}
+    if options.anchor_file_id is not None and options.anchor_path:
+        errors.append(
+            {
+                "code": "invalid_request",
+                "message": "anchor_file_id and anchor_path are mutually exclusive",
+            }
+        )
+    elif anchor_input.get("required") and not (options.anchor_file_id is not None or options.anchor_path):
+        errors.append(
+            {
+                "code": "missing_required_anchor",
+                "message": "anchor_file_id or anchor_path is required for this search mode",
+            }
+        )
+
+    if request_contract.get("requires_candidate_limit") and not options.estimate_only and options.candidate_limit is None:
+        errors.append(
+            {
+                "code": "invalid_request",
+                "message": "candidate_limit is required for non-estimate execution of this search mode",
+            }
+        )
+
+    for field_name in request_contract.get("required_request_options") or ():
+        if not _option_has_value(options, str(field_name)):
             errors.append(
                 {
-                    "code": "unsupported_request_option",
-                    "message": f"Unsupported request option(s) for {resolved_search_id or search_id or search_mode or 'unknown_search'}: {', '.join(unsupported)}",
+                    "code": "invalid_request",
+                    "message": f"{field_name} is required for {options.search_id}",
                 }
             )
-        anchor_input = request_contract.get("anchor_input") or {}
-        if anchor_input.get("required") and not (body.anchor_file_id is not None or body.anchor_path):
+
+    if options.search_id == "body_crop_candidate_search":
+        invalid_region_types = [value for value in options.region_types if value not in BODY_CROP_REGION_TYPES]
+        if invalid_region_types:
             errors.append(
                 {
-                    "code": "missing_required_anchor",
-                    "message": "anchor_file_id or anchor_path is required for this search mode",
+                    "code": "invalid_request",
+                    "message": (
+                        "Invalid body crop region_type value(s): "
+                        f"{', '.join(invalid_region_types)}. Allowed values: {', '.join(BODY_CROP_REGION_TYPES)}"
+                    ),
                 }
             )
-    return errors
+        effective_cap = options.candidate_limit if options.candidate_limit is not None else MAX_CANDIDATE_LIMIT
+        if not options.estimate_only and options.offset + options.limit > effective_cap:
+            errors.append(
+                {
+                    "code": "invalid_request",
+                    "message": (
+                        f"Body-crop requested_window={options.offset + options.limit} exceeds "
+                        f"effective_candidate_cap={effective_cap}; offset cannot enlarge the bounded candidate pool."
+                    ),
+                }
+            )
+
+    return SearchValidationDecision(options=options, capability=capability, errors=tuple(errors))
 
 
 def clamp_large_search_threshold(value: int | None) -> int:
@@ -180,6 +298,46 @@ def build_search_options(
         allow_large_search=allow_large_search,
         estimate_only=estimate_only,
         large_search_threshold=large_search_threshold,
+    )
+
+
+def _active_option_names(options: SearchExecutionOptions) -> set[str]:
+    defaults = SearchExecutionOptions(search_id=options.search_id).normalized()
+    return {
+        field.name
+        for field in fields(SearchExecutionOptions)
+        if field.name != "search_id" and getattr(options, field.name) != getattr(defaults, field.name)
+    }
+
+
+def _option_has_value(options: SearchExecutionOptions, field_name: str) -> bool:
+    if not hasattr(options, field_name):
+        return False
+    value = getattr(options, field_name)
+    if isinstance(value, (tuple, list, str)):
+        return bool(value)
+    return value is not None and value is not False
+
+
+def _invalid_normalization_decision(
+    request: SearchRequestCommon | SearchExecutionOptions,
+) -> SearchValidationDecision:
+    search_id = "unknown_search"
+    try:
+        raw_search_id = request.search_id
+        if type(raw_search_id) is str and raw_search_id.strip():
+            search_id = raw_search_id.strip()
+    except Exception:
+        pass
+    return SearchValidationDecision(
+        options=SearchExecutionOptions(search_id=search_id).normalized(),
+        capability=None,
+        errors=(
+            {
+                "code": "invalid_request",
+                "message": "Search request options could not be normalized safely.",
+            },
+        ),
     )
 
 

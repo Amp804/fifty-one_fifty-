@@ -15,6 +15,7 @@ Implemented:
 - provider-neutral localhost-only OpenAPI tool server exposing only the approved read-only library-search tools for LLM-capable clients;
 - stable provider-neutral LLM tool response projection that exposes file IDs plus safe logical-root/root-relative references while excluding physical paths and internal SQLite/search implementation details;
 - read-only Track A search execution with metadata/path/tag/root prefilters plus estimate-only large-search preflight and explicit confirmation gating for supported modes;
+- one authoritative capability-backed semantic validator for normalized Track A requests, enforced by core execution and shared by POST, legacy GET, CLI, HTML review, and bounded LLM tool adapters;
 - bounded body-crop result windows that prevent `offset + limit` from exceeding an explicit `candidate_limit` or the existing 10,000-candidate hard cap;
 - read-only Track A search result export manifests/reports for JSON, CSV, and metadata-only HTML review;
 - explicit opt-in local derivative thumbnails for HTML search review reports;
@@ -92,6 +93,8 @@ Current LLM tool projection validation: 285 tests passed with `LIBRARY_MANAGER_S
 Current legacy tag-audit quarantine validation: 298 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1`. Production blocking smoke rejected schema setup and proposal-runner writes before database connections, schema statements, or proposal stores were reached. Shared write-helper smoke used a read-only connection and blocked both direct and bulk helpers after `PRAGMA database_list`, before a transaction or mutation SQL. Production SQLite and WAL size/timestamps, SHM size, and the report inventory remained unchanged; opening the read-only WAL connection refreshed the existing SHM modification timestamp.
 
 Current literal ingestion-scope validation: 303 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1`. A bounded read-only production preflight for `ig/120901_` discovered and retained 32 files, completed missing-file assessment with zero missing rows, returned only exact-scope descendants, executed the explicit escaped `LIKE` query, wrote no reports, and left the production SQLite size and modification timestamp unchanged. No registration or hash apply was performed.
+
+Current unified search-request validation: 309 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1`. One capability-backed semantic validator now gates direct execution, POST, legacy GET, CLI, HTML review, and bounded LLM tool requests before mode work. Direct normalization failures return safe `invalid_request` blocks without mode execution. CLI validation failures exit `2` and retain structured codes in summaries, internal errors exit `1`, and ordinary preflight blocks remain exit `0`. A read-only production smoke under `ig/120901_` kept estimate scanning at zero, blocked an unsupported option with zero scanned and returned rows, returned five rows from a 250-row bounded body-crop pool, exposed exactly the three approved LLM tool routes, wrote no reports, and left the production SQLite size and timestamp unchanged.
 
 ## LLM Tool Decision
 

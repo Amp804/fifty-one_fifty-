@@ -406,6 +406,7 @@ def capability_request_contract(spec: CapabilitySpec) -> dict[str, Any]:
         "common_request_options": list(COMMON_REQUEST_OPTIONS),
         "mode_specific_options": list(MODE_REQUEST_OPTIONS.get(spec.id, ())),
         "request_options": list(mode_options),
+        "required_request_options": ["seed_tag"] if spec.id == "label_propagation_queue" else [],
         "anchor_input": {
             "required": anchor_required,
             "one_of": ["anchor_file_id", "anchor_path"] if anchor_required else [],

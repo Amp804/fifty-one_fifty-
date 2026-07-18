@@ -62,7 +62,7 @@ G:\Programs\stable-diffusion-webui-forge\venv\Scripts\python.exe -m library_mana
 
 ## Search contract
 
-The tool server reuses the same validated Track A search contract used by the main API.
+The tool server uses the same authoritative capability-backed semantic validator as direct execution, the main API, CLI, and HTML review. Its Pydantic parsing remains intentionally narrower: it does not expose `profile`, `anchor_path`, `allow_large_search`, `estimate_only`, or export controls. Tool estimate and execute-small options are normalized by the adapter, validated by the shared contract, and only then passed to core execution. This preserves provider-neutral tool limits without creating a competing validation framework.
 
 Only the nine callable execution modes are exposed as tool-callable modes:
 

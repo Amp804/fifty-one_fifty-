@@ -1,15 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import asdict
-from typing import Any
-
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
 
 from library_manager.search_export import build_search_manifest, search_result_to_html
 from library_manager.search_execution import SearchExecutionOptions, execute_search
 from library_manager.search_capabilities import get_search_capability, search_capability_registry
-from library_manager.search_request import SearchExecuteBody, build_search_options, validate_search_request
+from library_manager.search_request import SearchExecuteBody, build_search_options
 
 from .deps import get_db
 from .envelope import envelope
@@ -33,6 +30,7 @@ def capability(search_id: str, profile: str = Query("production", pattern="^(pro
 
 @router.get("/execute/{search_id}")
 def execute(
+    request: Request,
     search_id: str,
     profile: str = Query("production", pattern="^(production|fixture)$"),
     anchor_file_id: int | None = Query(None),
@@ -70,8 +68,9 @@ def execute(
     allow_large_search: bool = Query(False),
     export_manifest: bool = Query(False),
 ):
+    db = get_db(profile)
     result = execute_search(
-        get_db(profile),
+        db,
         _options(
             search_id=search_id,
             anchor_file_id=anchor_file_id,
@@ -108,52 +107,25 @@ def execute(
             large_search_threshold=large_search_threshold,
             allow_large_search=allow_large_search,
         ),
+        explicitly_requested_options=_query_request_options(request, exclude={"profile", "export_manifest"}),
     )
-    return envelope(build_search_manifest(result) if export_manifest else result)
+    validation_errors = result.get("validation_errors") or []
+    payload = build_search_manifest(result) if export_manifest and not validation_errors else result
+    return envelope(payload, errors=validation_errors)
 
 
 @router.post("/execute")
 def execute_post(body: SearchExecuteBody):
-    validation_errors = _validate_search_execute_body(body)
-    if validation_errors:
-        return envelope(
-            _blocked_search_request(body, [error["message"] for error in validation_errors]),
-            errors=[{"code": error["code"], "message": error["message"]} for error in validation_errors],
-        )
-
-    search_id = body.resolved_search_id()
     db = get_db(body.profile)
-    capability = get_search_capability(db, search_id)
-    if capability is None:
-        return envelope(
-            _blocked_search_request(body, [f"Unknown search capability: {search_id}"]),
-            errors=[{"code": "unknown_search_mode", "message": f"Unknown search capability: {search_id}"}],
-        )
-
-    if not capability.get("execution_supported"):
-        return envelope(
-            _non_executable_search_request(body, capability),
-            errors=[
-                {
-                    "code": "search_mode_not_executable",
-                    "message": capability.get("execution_reason") or f"Search mode {search_id} is not executable in Track A",
-                }
-            ],
-        )
-
-    validation_errors = _validate_search_execute_body(body, capability)
-    if validation_errors:
-        return envelope(
-            _blocked_search_request(body, [error["message"] for error in validation_errors]),
-            errors=validation_errors,
-        )
-
-    result = execute_search(db, body.to_options())
-    return envelope(build_search_manifest(result) if body.export_manifest else result)
+    result = execute_search(db, body)
+    validation_errors = result.get("validation_errors") or []
+    payload = build_search_manifest(result) if body.export_manifest and not validation_errors else result
+    return envelope(payload, errors=validation_errors)
 
 
 @router.get("/review/{search_id}.html", response_class=HTMLResponse)
 def review_html(
+    request: Request,
     search_id: str,
     profile: str = Query("production", pattern="^(production|fixture)$"),
     anchor_file_id: int | None = Query(None),
@@ -190,8 +162,9 @@ def review_html(
     large_search_threshold: int | None = Query(None, ge=0),
     allow_large_search: bool = Query(False),
 ):
+    db = get_db(profile)
     result = execute_search(
-        get_db(profile),
+        db,
         _options(
             search_id=search_id,
             anchor_file_id=anchor_file_id,
@@ -228,6 +201,7 @@ def review_html(
             large_search_threshold=large_search_threshold,
             allow_large_search=allow_large_search,
         ),
+        explicitly_requested_options=_query_request_options(request, exclude={"profile"}),
     )
     return search_result_to_html(result)
 
@@ -311,102 +285,5 @@ def _options(
     )
 
 
-def _validate_search_execute_body(body: SearchExecuteBody, capability: dict[str, Any] | None = None) -> list[dict[str, str]]:
-    return validate_search_request(body, capability)
-
-
-def _blocked_search_request(body: SearchExecuteBody, reasons: list[str]) -> dict[str, Any]:
-    search_id = (body.search_id or body.search_mode or "unknown_search").strip() or "unknown_search"
-    normalized = _options(
-        search_id=search_id,
-        anchor_file_id=body.anchor_file_id,
-        anchor_path=body.anchor_path,
-        root_id=body.root_id,
-        root_ids=body.root_ids,
-        path_filter=body.path_filter,
-        folder_filter=body.folder_filter,
-        include_tags=body.include_tags,
-        include_all_tags=body.include_all_tags,
-        include_any_tags=body.include_any_tags,
-        exclude_tags=body.exclude_tags,
-        limit=body.limit,
-        offset=body.offset,
-        candidate_limit=body.candidate_limit,
-        min_similarity=body.min_similarity,
-        max_similarity=body.max_similarity,
-        min_score=body.min_score,
-        max_score=body.max_score,
-        require_file_exists=body.require_file_exists,
-        include_missing_files=body.include_missing_files,
-        diversify_by_folder=body.diversify_by_folder,
-        diversify_by_person=body.diversify_by_person,
-        unassigned_only=body.unassigned_only,
-        seed_tag=body.seed_tag,
-        distinct_files=body.distinct_files,
-        region_type=body.region_type,
-        region_types=body.region_types,
-        exclude_truncated=body.exclude_truncated,
-        usable_for_embedding_only=body.usable_for_embedding_only,
-        min_crop_width=body.min_crop_width,
-        min_crop_height=body.min_crop_height,
-        estimate_only=body.estimate_only,
-        large_search_threshold=body.large_search_threshold,
-        allow_large_search=body.allow_large_search,
-    ).normalized()
-    parameters = asdict(normalized)
-    parameters["root_ids"] = list(normalized.root_ids)
-    parameters["include_tags"] = list(normalized.include_tags)
-    parameters["include_all_tags"] = list(normalized.include_all_tags)
-    parameters["include_any_tags"] = list(normalized.include_any_tags)
-    parameters["exclude_tags"] = list(normalized.exclude_tags)
-    parameters["region_types"] = list(normalized.region_types)
-    criteria = {
-        "root_ids": list(normalized.root_ids),
-        "path_filter": normalized.path_filter,
-        "folder_filter": normalized.folder_filter,
-        "include_tags": list(normalized.include_tags),
-        "include_all_tags": list(normalized.include_all_tags),
-        "include_any_tags": list(normalized.include_any_tags),
-        "exclude_tags": list(normalized.exclude_tags),
-        "estimate_only": bool(normalized.estimate_only),
-        "large_search_threshold": normalized.large_search_threshold,
-        "allow_large_search": bool(normalized.allow_large_search),
-    }
-    return {
-        "search_id": search_id,
-        "status": "blocked",
-        "capability_status": "unknown",
-        "method": None,
-        "read_only": True,
-        "database_written": False,
-        "writes_to": [],
-        "limit": normalized.limit,
-        "offset": normalized.offset,
-        "candidate_limit": normalized.candidate_limit,
-        "scanned": 0,
-        "returned": 0,
-        "would_run": False,
-        "would_exceed_threshold": False,
-        "parameters": parameters,
-        "criteria": criteria,
-        "results": [],
-        "blocked_reasons": reasons,
-        "warnings": [],
-        "suggestions": [],
-        "timing_ms": {"total": 0.0},
-    }
-
-
-def _non_executable_search_request(body: SearchExecuteBody, capability: dict[str, Any]) -> dict[str, Any]:
-    request_contract = capability.get("request_contract") or {}
-    search_id = (body.search_id or body.search_mode or "unknown_search").strip() or "unknown_search"
-    execution_state = capability.get("execution_state") or "not_implemented"
-    execution_reason = capability.get("execution_reason") or f"Search mode {search_id} is not executable in Track A"
-    payload = _blocked_search_request(body, [execution_reason])
-    payload["search_id"] = search_id
-    payload["execution_state"] = execution_state
-    payload["execution_reason"] = execution_reason
-    payload["would_run"] = False
-    payload["would_exceed_threshold"] = False
-    payload["request_contract"] = request_contract
-    return payload
+def _query_request_options(request: Request, *, exclude: set[str]) -> set[str]:
+    return {key for key in request.query_params.keys() if key not in exclude}

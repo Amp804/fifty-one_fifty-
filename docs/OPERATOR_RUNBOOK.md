@@ -139,6 +139,8 @@ Tool responses are a stable redacted projection rather than the detailed main op
 
 Search uses only evidence already present in SQLite. New files can participate in path/root metadata operations after registration, but embedding-dependent searches require the relevant embeddings to exist.
 
+All Track A search entry points use the same capability-backed semantic validation after transport parsing. The POST API, legacy GET API, CLI, HTML review helper, and bounded LLM tools may expose different fields, but unsupported or contradictory normalized requests block before scoring or result fetching. Invalid CLI requests do not create the requested `--output`; HTML review shows a blocked result. `pose_similarity_search` and historical registry-only modes remain non-executable.
+
 Run an estimate before a filtered search:
 
 ```powershell

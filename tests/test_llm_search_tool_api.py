@@ -416,15 +416,16 @@ class LLMSearchToolApiTests(unittest.TestCase):
         self.assertEqual(data["returned"], 1)
         self.assertEqual(data["preflight"]["candidate_count_estimate"], 1)
         self.assertEqual(mocked_execute.call_count, 2)
-        first_opts = mocked_execute.call_args_list[0].args[1]
-        second_opts = mocked_execute.call_args_list[1].args[1]
-        self.assertTrue(first_opts.estimate_only)
-        self.assertFalse(first_opts.allow_large_search)
-        self.assertEqual(first_opts.large_search_threshold, 50000)
-        self.assertFalse(second_opts.estimate_only)
-        self.assertFalse(second_opts.allow_large_search)
-        self.assertEqual(second_opts.limit, 5)
-        self.assertEqual(second_opts.candidate_limit, 250)
+        first_overrides = mocked_execute.call_args_list[0].kwargs["option_overrides"]
+        second_overrides = mocked_execute.call_args_list[1].kwargs["option_overrides"]
+        request_body = mocked_execute.call_args_list[1].args[1]
+        self.assertTrue(first_overrides["estimate_only"])
+        self.assertFalse(first_overrides["allow_large_search"])
+        self.assertEqual(first_overrides["large_search_threshold"], 50000)
+        self.assertFalse(second_overrides["estimate_only"])
+        self.assertFalse(second_overrides["allow_large_search"])
+        self.assertEqual(request_body.limit, 5)
+        self.assertEqual(request_body.candidate_limit, 250)
 
     def test_execute_small_projects_safe_rows_and_preserves_preflight_bounds(self) -> None:
         client = TestClient(llm_tool_app.create_app(profile="fixture"))
@@ -606,29 +607,36 @@ class LLMSearchToolApiTests(unittest.TestCase):
         self.assertFalse(payload["ok"])
         self.assertEqual(payload["data"]["status"], "blocked")
 
-        response = client.post(
-            "/tools/library-search/execute-small",
-            json={
-                "search_mode": "body_crop_candidate_search",
-                "allow_large_search": True,
-                "limit": 5,
-            },
-        )
-        self.assertEqual(response.status_code, 200)
-        payload = response.json()
-        self.assertFalse(payload["ok"])
-        self.assertEqual(payload["data"]["status"], "blocked")
-        self.assertTrue(any(error["code"] == "invalid_request" for error in payload["errors"]))
+        for hidden_field, hidden_value in (
+            ("allow_large_search", True),
+            ("estimate_only", True),
+            ("export_manifest", True),
+            ("anchor_path", "relative-anchor.jpg"),
+        ):
+            with self.subTest(hidden_field=hidden_field):
+                response = client.post(
+                    "/tools/library-search/execute-small",
+                    json={
+                        "search_mode": "body_crop_candidate_search",
+                        hidden_field: hidden_value,
+                        "limit": 5,
+                    },
+                )
+                self.assertEqual(response.status_code, 200)
+                payload = response.json()
+                self.assertFalse(payload["ok"])
+                self.assertEqual(payload["data"]["status"], "blocked")
+                self.assertTrue(any(error["code"] == "invalid_request" for error in payload["errors"]))
 
     def test_execute_small_cannot_bypass_body_crop_window_cap(self) -> None:
         self._add_body_crop_fixture()
         client = TestClient(llm_tool_app.create_app(profile="fixture"))
-        executed_options = []
+        execution_overrides = []
         real_execute_search = llm_tool_app.execute_search
 
-        def tracked_execute_search(db, options):
-            executed_options.append(options)
-            return real_execute_search(db, options)
+        def tracked_execute_search(db, request, **kwargs):
+            execution_overrides.append(kwargs["option_overrides"])
+            return real_execute_search(db, request, **kwargs)
 
         with mock.patch("library_manager.llm_tool_app.execute_search", side_effect=tracked_execute_search):
             response = client.post(
@@ -657,8 +665,8 @@ class LLMSearchToolApiTests(unittest.TestCase):
             data["blocked_reasons"],
             ["Requested body-crop result window exceeds the effective candidate cap."],
         )
-        self.assertEqual(len(executed_options), 1)
-        self.assertTrue(executed_options[0].estimate_only)
+        self.assertEqual(len(execution_overrides), 1)
+        self.assertTrue(execution_overrides[0]["estimate_only"])
 
     def test_tool_estimate_normalizes_blank_and_whitespace_ids(self) -> None:
         client = TestClient(llm_tool_app.create_app(profile="fixture"))
@@ -702,7 +710,7 @@ class LLMSearchToolApiTests(unittest.TestCase):
         )
         for body, should_execute in cases:
             with self.subTest(body=body):
-                with mock.patch("library_manager.llm_tool_app.execute_search", return_value=valid_result) as mocked_execute:
+                with mock.patch("library_manager.search_execution._execute_search_impl", return_value=valid_result) as mocked_execute:
                     response = client.post("/tools/library-search/estimate", json=body)
                 self.assertEqual(response.status_code, 200)
                 payload = response.json()
@@ -775,7 +783,7 @@ class LLMSearchToolApiTests(unittest.TestCase):
         )
         for body, should_execute in cases:
             with self.subTest(body=body):
-                with mock.patch("library_manager.llm_tool_app.execute_search", side_effect=[estimate_result, final_result]) as mocked_execute:
+                with mock.patch("library_manager.search_execution._execute_search_impl", side_effect=[estimate_result, final_result]) as mocked_execute:
                     response = client.post("/tools/library-search/execute-small", json=body)
                 self.assertEqual(response.status_code, 200)
                 payload = response.json()
@@ -1016,7 +1024,7 @@ class LLMSearchToolApiTests(unittest.TestCase):
 
     def test_tool_estimate_rejects_non_executable_and_unsupported_requests(self) -> None:
         client = TestClient(llm_tool_app.create_app(profile="fixture"))
-        with mock.patch("library_manager.llm_tool_app.execute_search", side_effect=AssertionError("execute_search should not run")):
+        with mock.patch("library_manager.search_execution._execute_search_impl", side_effect=AssertionError("mode execution should not run")):
             response = client.post(
                 "/tools/library-search/estimate",
                 json={
@@ -1033,7 +1041,7 @@ class LLMSearchToolApiTests(unittest.TestCase):
         self.assertTrue(payload["data"]["suggestions"])
         _assert_projected_safe(self, payload)
 
-        with mock.patch("library_manager.llm_tool_app.execute_search", side_effect=AssertionError("execute_search should not run")):
+        with mock.patch("library_manager.search_execution._execute_search_impl", side_effect=AssertionError("mode execution should not run")):
             response = client.post(
                 "/tools/library-search/estimate",
                 json={
@@ -1049,7 +1057,7 @@ class LLMSearchToolApiTests(unittest.TestCase):
         self.assertTrue(any(error["code"] == "unsupported_request_option" for error in payload["errors"]))
         _assert_projected_safe(self, payload)
 
-        with mock.patch("library_manager.llm_tool_app.execute_search", side_effect=AssertionError("execute_search should not run")):
+        with mock.patch("library_manager.search_execution._execute_search_impl", side_effect=AssertionError("mode execution should not run")):
             response = client.post(
                 "/tools/library-search/estimate",
                 json={
