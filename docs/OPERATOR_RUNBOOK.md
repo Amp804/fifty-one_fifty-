@@ -7,7 +7,9 @@ The repository and live SQLite schema are the sources of truth. Before using a w
 ## Safety boundary
 
 - SQLite is authoritative.
-- The API and normal search paths are read-only unless a specifically documented controlled writer is invoked.
+- The normal API is structurally read-only and does not mount controlled writer routes.
+- Controlled registration and exact-hash API routes exist only in the separately enabled localhost writer application.
+- The writer acknowledgement is a non-secret safety guard, not authentication. Never expose the writer application to a LAN or the internet.
 - Never edit production SQLite with an ad hoc SQL client.
 - Never move, rename, delete, or rewrite source images through these commands.
 - Always use the most specific configured logical root.
@@ -67,7 +69,7 @@ git status
 
 The unrelated local `docs/future.txt` may appear as untracked. Leave it untouched unless it is deliberately handled in a separate task.
 
-## Start and inspect the local API
+## Start and inspect the normal read-only API
 
 Run the server in one PowerShell window:
 
@@ -87,6 +89,35 @@ Invoke-RestMethod "http://127.0.0.1:8000/roots"
 
 `GET /` and `/favicon.ico` currently return 404. That is expected. Stop the server with `Ctrl+C` before running a controlled write through a CLI tool.
 
+The normal read-only service includes `POST /ingestion/preflight`. It does not expose `POST /ingestion/register` or `POST /ingestion/hashes/persist`; those paths return 404 on this application.
+
+## Start the explicitly enabled controlled writer API
+
+The writer application preserves the existing controlled registration and exact-hash paths, plus ingestion preflight for a complete operator workflow:
+
+```text
+POST /ingestion/preflight
+POST /ingestion/register
+POST /ingestion/hashes/persist
+```
+
+Start it only in a dedicated PowerShell window and only on loopback:
+
+```powershell
+cd G:\Programs\library_manager
+$env:PYTHONPATH = "G:\Programs\library_manager\src"
+$env:LIBRARY_MANAGER_WRITER_ACKNOWLEDGEMENT = "I_ACKNOWLEDGE_THIS_LOCAL_API_CAN_WRITE_PRODUCTION_SQLITE"
+G:\Programs\stable-diffusion-webui-forge\venv\Scripts\python.exe -m library_manager.api.writer_app --host 127.0.0.1 --port 8002
+```
+
+The supported startup accepts only `127.0.0.1`, `localhost`, and `::1`; it rejects wildcard, LAN, and arbitrary hostname values. Startup and every HTTP request require the exact acknowledgement. Missing, incorrect, or removed acknowledgement state returns a structured `503` with `database_written=false` before request validation or ingestion service invocation. The acknowledgement is deliberately not a secret and is not authentication. Do not connect Open WebUI, Ollama, cloud agents, browser extensions, or general-purpose custom clients to this application. Stop it when the controlled operation is complete and clear the acknowledgement in that shell:
+
+```powershell
+Remove-Item Env:LIBRARY_MANAGER_WRITER_ACKNOWLEDGEMENT -ErrorAction SilentlyContinue
+```
+
+The startup checks protect the supported module/CLI path and normal ASGI lifespan startup. The request middleware independently checks every HTTP request, including clients or runners that skip lifespan. Python cannot prevent deliberate code changes, middleware removal, or separately remounting the router in another application, so operator deployment discipline remains part of the boundary.
+
 ## Start the local LLM tool server
 
 The LLM-facing tool server is separate from the main API and exposes only the approved read-only search tools. It defaults to `127.0.0.1:8001` and does not expose the full application OpenAPI surface.
@@ -99,7 +130,7 @@ $env:PYTHONPATH = "G:\Programs\library_manager\src"
 G:\Programs\stable-diffusion-webui-forge\venv\Scripts\python.exe -m library_manager.llm_tool_app
 ```
 
-Use `http://127.0.0.1:8001/openapi.json` or the `/tools/library-search/*` endpoints when connecting an OpenAPI-capable local client. Keep the server bound to localhost unless a separate network and authentication review has been completed.
+Use `http://127.0.0.1:8001/openapi.json` or the `/tools/library-search/*` endpoints when connecting an OpenAPI-capable local client. Open WebUI, Ollama, and custom LLM-capable clients should connect only to this bounded tool server or, when they need broader read-only inspection, the normal read-only API. They must never connect to the writer application. Keep the LLM tool server bound to localhost unless a separate network and authentication review has been completed.
 
 ## Search now
 
@@ -452,6 +483,8 @@ The UI should preserve the same sequence:
 6. durable report or operation evidence.
 
 The CLI remains the operator fallback. Do not remove CLI support merely because equivalent UI controls become available.
+
+The controlled writer API is an optional second interface over the same registration and hash services. The documented CLI commands remain fully supported and retain the same dry-run, scope, confirmation, operation ID, transaction recheck, and rollback safeguards.
 
 ## What registration does not do
 

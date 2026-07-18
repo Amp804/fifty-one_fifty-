@@ -5,9 +5,13 @@ import sqlite3
 import tempfile
 import unittest
 import gc
+import os
 from pathlib import Path
+from unittest import mock
 
 from library_manager.tag_audit.schema import (
+    LEGACY_WRITE_ACKNOWLEDGEMENT_ENV_VAR,
+    LEGACY_WRITE_ACKNOWLEDGEMENT_VALUE,
     TAG_AUDIT_INDEXES,
     TAG_AUDIT_TABLES,
     ensure_write_targets_tag_audit,
@@ -24,8 +28,14 @@ class TagAuditSchemaTests(unittest.TestCase):
         self.db_path = Path(self.tmp.name) / "fixture.sqlite"
         shutil.copy2(FIXTURE, self.db_path)
         self.reports_dir = Path(self.tmp.name) / "reports"
+        self.previous_acknowledgement = os.environ.get(LEGACY_WRITE_ACKNOWLEDGEMENT_ENV_VAR)
+        os.environ[LEGACY_WRITE_ACKNOWLEDGEMENT_ENV_VAR] = LEGACY_WRITE_ACKNOWLEDGEMENT_VALUE
 
     def tearDown(self) -> None:
+        if self.previous_acknowledgement is None:
+            os.environ.pop(LEGACY_WRITE_ACKNOWLEDGEMENT_ENV_VAR, None)
+        else:
+            os.environ[LEGACY_WRITE_ACKNOWLEDGEMENT_ENV_VAR] = self.previous_acknowledgement
         gc.collect()
         self.tmp.cleanup()
 
@@ -63,6 +73,17 @@ class TagAuditSchemaTests(unittest.TestCase):
     def test_unexpected_db_path_requires_allow_flag(self) -> None:
         with self.assertRaises(ValueError):
             setup_tag_audit_schema(self.db_path, dry_run=True, reports_dir=self.reports_dir)
+
+    def test_schema_apply_requires_explicit_legacy_write_acknowledgement(self) -> None:
+        with mock.patch.dict(os.environ, {LEGACY_WRITE_ACKNOWLEDGEMENT_ENV_VAR: "incorrect"}):
+            with self.assertRaises(RuntimeError):
+                setup_tag_audit_schema(
+                    self.db_path,
+                    apply=True,
+                    allow_db_path=True,
+                    reports_dir=self.reports_dir,
+                )
+        self.assertFalse(set(TAG_AUDIT_TABLES) & self._objects("table"))
 
     def test_write_guard_rejects_non_audit_tables(self) -> None:
         ensure_write_targets_tag_audit("INSERT INTO tag_audit_runs (run_key) VALUES (?)")

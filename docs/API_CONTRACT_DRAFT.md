@@ -1,6 +1,6 @@
 # API Contract Draft
 
-This draft now includes the Phase 1 implemented read-only surface. Write contracts remain draft-only and must not be implemented until reviewed.
+This draft describes the implemented normal read-only application and the separately enabled controlled writer application. Future write contracts remain draft-only until reviewed.
 
 ## Goals
 
@@ -22,6 +22,8 @@ This draft now includes the Phase 1 implemented read-only surface. Write contrac
 | `administration` | Migrations, config changes, and privileged maintenance. |
 
 Cloud agents should normally receive `read` plus `propose`.
+
+`python -m library_manager.api.app` is the normal read-only service. It does not mount controlled registration, exact-hash persistence, or future mutation/admin routers. `python -m library_manager.api.writer_app` is a separate unauthenticated writer service whose supported startup requires an exact acknowledgement and accepts loopback hosts only. The writer application rechecks the acknowledgement before every HTTP request so missing, incorrect, or removed acknowledgement state fails closed before validation or service invocation. The acknowledgement is an operator safety guard, not authentication, and must never be used to justify LAN or internet exposure.
 
 The local FastAPI service is the control and policy boundary. Model providers may be local or cloud, but they must use provider adapters and controlled tool contracts. Cloud providers never receive unrestricted SQLite, filesystem, shell, Python, or write access.
 
@@ -118,7 +120,6 @@ Non-idempotent POST requests must not be retried unless `operation_id` makes the
 - `POST /search/execute`
 - `GET /search/review/{search_id}.html`
 - `POST /ingestion/preflight`
-- `POST /ingestion/register`
 - `GET /models/inventory`
 
 `/search/capabilities` is a read-only Search Capability Inventory. It inspects the live SQLite schema and reports registry capabilities, execution state, and request contracts. The response distinguishes `registry_capability_count` from the smaller `execution_mode_count`, and the `execution_modes` list is the authoritative set of callable Track A search modes. Each capability also carries `execution_supported`, `execution_state`, and a mode-level `request_contract` so future clients do not mistake historical or deferred records for callable searches. Registry entries with `execution_supported=false` are informational or deferred records and must not be called through `/search/execute`. The endpoint is a registry only; it does not implement SQL FTS/tag search, generate embeddings or scores, create ANN/vector caches, or write source media, metadata, identity, tag, caption, sidecar, or SQLite rows.
@@ -155,11 +156,23 @@ Phase 1 can map these to current `roots`, `files`, and `v_search_processing_gaps
 
 `POST /ingestion/preflight` is a read-only filesystem inspection endpoint for approved logical roots. It accepts a configured `root_id` plus a root-relative `relative_path` or `folder`, rejects traversal and absolute-path input, classifies discovered files using cheap filesystem evidence first, and optionally computes exact hashes for bounded candidates without writing SQLite or source files. The request is intentionally root-scoped so the API does not expose unrestricted filesystem browsing. Results are proposals only: `new`, `unchanged`, `changed_at_existing_path`, `exact_duplicate_existing_file`, `possible_replacement`, `unsupported`, `unreadable`, `path_conflict`, `missing_from_filesystem`, and `requires_hash_for_classification`. Large scans are gated by a threshold and explicit confirmation, and the response reports `read_only=true` and `database_written=false`. Missing-file assessment is only marked complete when the filesystem scope was fully discovered and every discovered path needed for comparison was retained; otherwise `missing_assessment_complete=false`, `missing_count=null`, and `missing_rows=[]`. `discovered_count_is_lower_bound=true` means traversal stopped early. The response also exposes phase timings and query counts so the filesystem, path lookup, filename/size fallback, exact-hash lookup, and missing-file phases can be measured separately. Similarity searches continue to ignore newly arrived files until the normal registration and embedding steps happen later.
 
+## Controlled Writer Application
+
+The separate writer application exposes only:
+
+- `POST /ingestion/preflight`
+- `POST /ingestion/register`
+- `POST /ingestion/hashes/persist`
+
+It does not expose search, LLM tools, relocation, tag-audit reads, schema browsing, People, datasets, models, providers, or unrelated administration. Its supported startup requires `LIBRARY_MANAGER_WRITER_ACKNOWLEDGEMENT=I_ACKNOWLEDGE_THIS_LOCAL_API_CAN_WRITE_PRODUCTION_SQLITE` and accepts only `127.0.0.1`, `localhost`, or `::1`. The same exact acknowledgement is enforced at request time. Disabled requests return a structured `503` with `database_written=false` before ingestion validation or service invocation. The service is not authenticated.
+
 `POST /ingestion/register` is the controlled write step that consumes the same approved logical-root and root-relative scope. Dry run is the default. Applying changes requires `apply=true` plus the exact confirmation token, and the endpoint only inserts new file rows. It does not update existing rows, move files, write EXIF/XMP, create embeddings, or infer tags/identity/NSFW state. The response distinguishes preview counts from inserted counts, reports a stable request or batch identifier, and returns `database_written=false` whenever no write was performed.
 
 `POST /ingestion/hashes/persist` is the separate controlled write step for already-registered files. It requires an approved logical root, a nonempty root-relative scope, explicit `file_ids`, a nonempty `operation_id`, `apply=true`, and the exact confirmation token `PERSIST_EXACT_HASHES_OK`. It persists SHA-256 evidence only, never overwrites conflicting rows, and leaves source files unchanged. Dry run is the default and returns proposed hash inserts without writing SQLite.
 
 The registration response also preserves request provenance fields (`operation_id`, `requested_by`, `reason`, `source_type`, `source_reference`), reports the schema-compatibility guard before any transaction starts, and distinguishes preview-only requests from apply no-ops. `dry_run=true` means preview only; `dry_run=false` means apply was requested, even if the result was a safe no-op. `applied_noop=true` means apply was confirmed but no rows were ultimately inserted. `read_only` reflects whether a write transaction was actually executed.
+
+The registration and exact-hash CLIs remain supported and call the same service implementations. Separating the HTTP route boundary does not duplicate or weaken transaction logic.
 
 ### Relocation
 

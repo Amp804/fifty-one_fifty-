@@ -16,6 +16,7 @@ from .rules import AuditProfile, get_profile, match_patterns
 from .schema import (
     execute_audit_write,
     json_dumps,
+    require_legacy_tag_audit_write_acknowledgement,
     tag_audit_tables_exist,
     utc_now,
 )
@@ -92,6 +93,7 @@ class AuditRunResult:
 
 class TagAuditStore:
     def __init__(self, db_path: str | Path):
+        require_legacy_tag_audit_write_acknowledgement()
         self.db_path = Path(db_path)
         self.conn = sqlite3.connect(self.db_path)
         self.conn.row_factory = sqlite3.Row
@@ -335,6 +337,7 @@ def run_tag_gap_audit(options: AuditRunOptions) -> AuditRunResult:
     run_id: int | None = None
 
     if options.write_proposals:
+        require_legacy_tag_audit_write_acknowledgement()
         store = TagAuditStore(options.db_path)
         store.seed_rules(profile)
         run_id = store.start_run(run_key, profile, options)

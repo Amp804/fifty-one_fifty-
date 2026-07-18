@@ -28,7 +28,8 @@ from .deps import get_db
 from .envelope import envelope
 
 
-router = APIRouter(prefix="/ingestion", tags=["ingestion"])
+preflight_router = APIRouter(prefix="/ingestion", tags=["ingestion-preflight"])
+writer_router = APIRouter(prefix="/ingestion", tags=["controlled-ingestion-writes"])
 
 
 class IngestionPreflightBody(BaseModel):
@@ -139,7 +140,7 @@ class IngestionHashPersistenceBody(BaseModel):
         )
 
 
-@router.post("/preflight")
+@preflight_router.post("/preflight")
 def ingestion_preflight(
     body: IngestionPreflightBody,
     profile: str = Query("production", pattern="^(production|fixture)$"),
@@ -152,7 +153,7 @@ def ingestion_preflight(
     return envelope(result)
 
 
-@router.post("/register")
+@writer_router.post("/register")
 def ingestion_register(
     body: IngestionRegistrationBody,
     profile: str = Query("production", pattern="^(production|fixture)$"),
@@ -165,7 +166,7 @@ def ingestion_register(
     return envelope(result)
 
 
-@router.post("/hashes/persist")
+@writer_router.post("/hashes/persist")
 def ingestion_hash_persist(
     body: IngestionHashPersistenceBody,
     profile: str = Query("production", pattern="^(production|fixture)$"),

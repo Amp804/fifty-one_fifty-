@@ -10,14 +10,14 @@ Then choose only task-specific documents from this index.
 
 ## Current Implementation
 
-- `docs/API_CONTRACT_DRAFT.md`: current API surface, write-safety contracts, provider and relocation endpoints.
-- `docs/OPERATOR_RUNBOOK.md`: current PowerShell commands and safety sequence for API startup, search, ingestion preflight, controlled registration, exact-hash persistence, backups, and operator handoff.
+- `docs/API_CONTRACT_DRAFT.md`: current read-only API surface, separate controlled writer API boundary, write-safety contracts, provider, and relocation endpoints.
+- `docs/OPERATOR_RUNBOOK.md`: current PowerShell commands and safety sequence for read-only API startup, explicitly enabled localhost writer startup, search, ingestion preflight, controlled registration, exact-hash persistence, backups, and operator handoff.
 - `docs/SEARCH_CAPABILITY_INVENTORY.md`: read-only registry for available, partial, and blocked search modes based on live SQLite schema inspection.
 - `docs/SEARCH_EXECUTION_TRACK_A.md`: read-only execution layer for the focused Track A search modes, including API, CLI, limits, and safety boundaries.
 - `docs/LLM_SEARCH_TOOL_API.md`: provider-neutral localhost-only OpenAPI tool server for LLM-capable search clients.
 - `docs/INGESTION_PREFLIGHT.md`: read-only filesystem ingestion preflight for approved logical roots and root-relative scopes.
-- `docs/CONTROLLED_FILE_REGISTRATION.md`: controlled preview/apply registration for newly arrived files under approved logical roots.
-- `docs/CONTROLLED_EXACT_HASH_PERSISTENCE.md`: controlled dry-run-first SHA-256 backfill for already-registered files.
+- `docs/CONTROLLED_FILE_REGISTRATION.md`: controlled preview/apply registration for newly arrived files under approved logical roots, available through CLI or the separate writer API.
+- `docs/CONTROLLED_EXACT_HASH_PERSISTENCE.md`: controlled dry-run-first SHA-256 backfill for already-registered files, available through CLI or the separate writer API.
 - `docs/TAG_GAP_AUDITOR.md`: metadata-only audit/proposal schema, runner, reports, and read-only API endpoints.
 - `docs/METADATA_LIFECYCLE_INVENTORY.md`: read-only inventory of metadata, tag storage, relocation readiness, lifecycle gaps, and redacted draft manifest/table options.
 - `docs/MODEL_PIPELINE_INVENTORY.md`: read-only inventory of processing scripts, model artifacts, SQLite artifact contracts, production coverage, and incremental workflow planning.

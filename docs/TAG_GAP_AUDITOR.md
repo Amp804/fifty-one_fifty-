@@ -19,13 +19,15 @@ Folder and path metadata are seed evidence only. Weak folders such as `idk`, `va
 
 ## Safety Model
 
-SQLite remains authoritative. The auditor writes only to `tag_audit_*` tables, and only when `--write-proposals` is supplied. The default runner mode is dry-run.
+SQLite remains authoritative. The auditor writes only to `tag_audit_*` tables, and only when `--write-proposals` is supplied. The default runner mode is dry-run. Legacy schema/proposal writes are now disabled by default and require the exact non-secret acknowledgement `LIBRARY_MANAGER_LEGACY_TAG_AUDIT_WRITE_ACKNOWLEDGEMENT=I_ACKNOWLEDGE_LEGACY_TAG_AUDIT_WRITES`.
 
 Schema setup is separate from scanning:
 
 - `tools/setup_tag_audit_tables.py --dry-run` prints and reports the planned DDL.
 - `tools/setup_tag_audit_tables.py --apply` creates only `tag_audit_*` tables and indexes.
 - unexpected database paths are refused unless `--allow-db-path` is supplied.
+
+The legacy setup allowlist still contains the historical workstation path `G:\Programs\scripts\library_index\library_index.sqlite`; it is operational configuration, not a durable identity or sufficient authorization. The explicit acknowledgement is required in addition to `--apply` or `--write-proposals`. These tools remain direct SQLite writers and are not part of either FastAPI application.
 
 The runner inserts proposal rows only. Every proposal includes evidence JSON, reason text, confidence, review status, and `auto_apply_allowed=0`.
 
@@ -49,6 +51,7 @@ This creates a timestamped report under `reports/tag_audit_schema/` and does not
 ## Apply Schema Setup
 
 ```powershell
+$env:LIBRARY_MANAGER_LEGACY_TAG_AUDIT_WRITE_ACKNOWLEDGEMENT = "I_ACKNOWLEDGE_LEGACY_TAG_AUDIT_WRITES"
 python tools/setup_tag_audit_tables.py --db-path "G:\Programs\scripts\library_index\library_index.sqlite" --apply
 ```
 
@@ -65,6 +68,7 @@ python tools/run_tag_gap_audit.py --db-path "G:\Programs\scripts\library_index\l
 Overnight proposal run:
 
 ```powershell
+$env:LIBRARY_MANAGER_LEGACY_TAG_AUDIT_WRITE_ACKNOWLEDGEMENT = "I_ACKNOWLEDGE_LEGACY_TAG_AUDIT_WRITES"
 python tools/run_tag_gap_audit.py --db-path "G:\Programs\scripts\library_index\library_index.sqlite" --profile non_ig_black_metadata_gap --exclude-root ig --write-proposals --export-html --export-csv --export-json
 ```
 

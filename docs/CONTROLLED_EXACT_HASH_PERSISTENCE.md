@@ -34,8 +34,18 @@ The production `asset_hashes` schema currently stores SHA-256 evidence with `sta
 
 ## API And CLI
 
-- `POST /ingestion/hashes/persist`
+- `POST /ingestion/hashes/persist` on the separately enabled writer application
 - `tools/persist_ingestion_hashes.py`
+
+The normal read-only application does not mount the API route. Start the writer application only on loopback and only after setting the exact non-secret acknowledgement:
+
+```powershell
+$env:PYTHONPATH = "G:\Programs\library_manager\src"
+$env:LIBRARY_MANAGER_WRITER_ACKNOWLEDGEMENT = "I_ACKNOWLEDGE_THIS_LOCAL_API_CAN_WRITE_PRODUCTION_SQLITE"
+python -m library_manager.api.writer_app --host 127.0.0.1 --port 8002
+```
+
+The writer application is not authenticated and must never be exposed to a LAN or the internet. The acknowledgement is enforced at startup and before every HTTP request. The CLI remains supported and uses the same exact-hash persistence service and transaction safeguards.
 
 Responses keep request provenance fields (`operation_id`, `requested_by`, `reason`, `source_type`, `source_reference`), report `dry_run` versus apply no-op versus committed writes, and include bounded sample rows plus timing/query diagnostics.
 

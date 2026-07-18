@@ -7,6 +7,7 @@ This repository contains the local Image Library Manager application through Pha
 Implemented:
 
 - read-only FastAPI/OpenAPI service over authoritative SQLite;
+- separate explicitly enabled, localhost-only controlled writer API for ingestion preflight, file registration, and exact-hash persistence;
 - strict production SQLite read-only adapter using URI `mode=ro` and `PRAGMA query_only=ON`;
 - root, file, schema, processing, People evidence, duplicate, dataset, model inventory, provider, routing, relocation, and face-search endpoints;
 - read-only Search Capability Inventory endpoints for available, partial, and blocked search modes;
@@ -41,7 +42,7 @@ Implemented:
 
 Not implemented:
 
-- production migrations or production writes;
+- production migrations or general production writes beyond the narrowly controlled registration, exact-hash, and legacy tag-audit proposal operations;
 - applying Tag Gap Auditor proposals to existing tag tables;
 - write-enabled FiftyOne operators;
 - production relocation apply/rollback;
@@ -63,6 +64,8 @@ Not implemented:
 ## Safety Rules
 
 - SQLite production data remains authoritative and read-only by default.
+- The normal API is structurally read-only. Controlled registration and exact-hash API routes exist only in the separately enabled writer application.
+- The writer API is unauthenticated, accepts only loopback startup hosts, and must never be exposed to a LAN or the internet.
 - Do not commit production SQLite databases, WAL/SHM files, source images, model weights, generated reports, local configs, API keys, or caches.
 - Generated reports live under `reports/` and are ignored.
 - Machine-local configuration defaults to `%LOCALAPPDATA%\FiftyOneFifty\config.json` or `LIBRARY_MANAGER_CONFIG`.
@@ -77,7 +80,7 @@ $env:PYTHONPATH = "G:\Programs\library_manager\src"
 python -m unittest discover -s tests
 ```
 
-Latest local result: 253 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-17 LLM search tool-server validation pass. The read-only controlled hash-persistence smoke succeeded against `erome_new/black\\New black\\Drekacakez -`, the production `asset_hashes` rows remained unchanged during dry-run validation, the read-only model pipeline inventory smoke still classifies pose as historical/quarantined rather than an active workflow stage, and the new relocation preflight smoke completed read-only against `decided_people` with an ignored Markdown report under `reports\\relocation\\decided_people_plan.md`. After PR #20 merged, the owner ran the gated production apply for registered file IDs `715250` through `715259`: 10 SHA-256 rows were inserted with zero conflicts, the final idempotency check passed, and exact-hash coverage reached 715,259 of 715,259 registered files. The local apply report is `reports\\hash_persistence\\drekacakez_20260715_220711_apply.md`.
+Latest local result: 271 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-18 writer request-guard validation pass. The read-only controlled hash-persistence smoke succeeded against `erome_new/black\\New black\\Drekacakez -`, the production `asset_hashes` rows remained unchanged during dry-run validation, the read-only model pipeline inventory smoke still classifies pose as historical/quarantined rather than an active workflow stage, and the new relocation preflight smoke completed read-only against `decided_people` with an ignored Markdown report under `reports\\relocation\\decided_people_plan.md`. After PR #20 merged, the owner ran the gated production apply for registered file IDs `715250` through `715259`: 10 SHA-256 rows were inserted with zero conflicts, the final idempotency check passed, and exact-hash coverage reached 715,259 of 715,259 registered files. The local apply report is `reports\\hash_persistence\\drekacakez_20260715_220711_apply.md`.
 
 ## LLM Tool Decision
 
@@ -91,3 +94,17 @@ python -m library_manager.api.app
 ```
 
 Default bind is `127.0.0.1:8000`.
+
+This normal application includes `POST /ingestion/preflight` but does not mount controlled registration or exact-hash persistence.
+
+## Controlled Writer Service
+
+The controlled writer application is separate and unauthenticated. Startup and every HTTP request fail closed until the operator supplies the exact non-secret acknowledgement value:
+
+```powershell
+$env:PYTHONPATH = "G:\Programs\library_manager\src"
+$env:LIBRARY_MANAGER_WRITER_ACKNOWLEDGEMENT = "I_ACKNOWLEDGE_THIS_LOCAL_API_CAN_WRITE_PRODUCTION_SQLITE"
+python -m library_manager.api.writer_app --host 127.0.0.1 --port 8002
+```
+
+The supported startup accepts only `127.0.0.1`, `localhost`, or `::1`. Request-time enforcement prevents ASGI clients that skip lifespan from reaching ingestion services without the acknowledgement. The acknowledgement is a safety guard, not authentication, and does not justify LAN or internet exposure. CLI registration and exact-hash workflows remain supported independently of this API.

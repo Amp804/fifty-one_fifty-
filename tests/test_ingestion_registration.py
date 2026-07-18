@@ -14,7 +14,7 @@ from unittest import mock
 
 from fastapi.testclient import TestClient
 
-from library_manager.api.app import create_app
+from library_manager.api.writer_app import ACKNOWLEDGEMENT_ENV_VAR, ACKNOWLEDGEMENT_VALUE, create_app
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.ingestion_preflight import IngestionPreflightService
 from library_manager.ingestion_registration import (
@@ -80,16 +80,17 @@ class IngestionRegistrationTests(unittest.TestCase):
 
     def test_dry_run_default_and_api_surface_are_no_write(self) -> None:
         client = TestClient(create_app())
-        response = client.post(
-            "/ingestion/register?profile=fixture",
-            json={
-                "root_id": "ingest_root",
-                "relative_path": "",
-                "recursive": True,
-                "compute_hashes": False,
-                "sample_limit": 5,
-            },
-        )
+        with mock.patch.dict(os.environ, {ACKNOWLEDGEMENT_ENV_VAR: ACKNOWLEDGEMENT_VALUE}):
+            response = client.post(
+                "/ingestion/register?profile=fixture",
+                json={
+                    "root_id": "ingest_root",
+                    "relative_path": "",
+                    "recursive": True,
+                    "compute_hashes": False,
+                    "sample_limit": 5,
+                },
+            )
         self.assertEqual(response.status_code, 200)
         payload = response.json()["data"]
         self.assertFalse(payload["apply_requested"])
@@ -119,14 +120,15 @@ class IngestionRegistrationTests(unittest.TestCase):
 
     def test_api_apply_requires_nonempty_scope(self) -> None:
         client = TestClient(create_app())
-        response = client.post(
-            "/ingestion/register?profile=fixture",
-            json={
-                "root_id": "ingest_root",
-                "apply": True,
-                "confirmation_token": self.confirmation,
-            },
-        )
+        with mock.patch.dict(os.environ, {ACKNOWLEDGEMENT_ENV_VAR: ACKNOWLEDGEMENT_VALUE}):
+            response = client.post(
+                "/ingestion/register?profile=fixture",
+                json={
+                    "root_id": "ingest_root",
+                    "apply": True,
+                    "confirmation_token": self.confirmation,
+                },
+            )
         self.assertEqual(response.status_code, 200)
         payload = response.json()["data"]
         self.assertEqual(payload["status"], "blocked")
