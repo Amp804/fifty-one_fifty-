@@ -29,3 +29,5 @@ Review actions remain disabled:
 No production identity decisions are written.
 
 Compatible face search can use the same review output through `POST /face-search/compatible/review-html`. It shows visual similarity rankings inside the configured compatibility band only; it does not claim identity and does not persist review decisions.
+
+The review endpoints call the same bounded repository service as JSON and legacy GET face search. Estimate-only and threshold-blocked requests render sizing, blocked reasons, warnings, and suggestions rather than a successful candidate table. They do not generate thumbnails or face crops even when `include_images=true`. A partial bounded execution labels the pool truncation and is not exhaustive.

@@ -225,6 +225,9 @@ Request fields:
   "face_index": 0,
   "top_k": 25,
   "candidate_limit": null,
+  "estimate_only": false,
+  "large_search_threshold": 50000,
+  "allow_large_search": false,
   "minimum_similarity": 0.0,
   "maximum_similarity": null,
   "exclude_same_file": true,
@@ -238,6 +241,10 @@ Request fields:
 ```
 
 Responses include candidate file ID, face ID/index, root, relative path, absolute path, display path, similarity, detection confidence, face bbox, quality metrics, identity evidence, duplicate evidence, same-folder flag, embedding model, and processing status.
+
+Both similar and compatible face search use one repository-level preflight boundary. The service first loads anchor metadata without the embedding BLOB, counts the eligible pre-score pool with the existing model/dimension, root, same-file, same-folder, exact-duplicate, confirmed-identity, and unassigned filters, and then either estimates, blocks, or executes. `estimate_only=true` returns the exact SQLite candidate count with `scanned=0` and `returned=0`; it does not load or decode embeddings, run cosine/compatibility scoring, or generate review images. The effective default `large_search_threshold` is 50,000. A larger pool blocks unless `allow_large_search=true`.
+
+`candidate_limit` is a hard pre-score scan cap and defaults to 10,000 when omitted. It cannot exceed 10,000, `top_k` cannot exceed the effective cap, and `allow_large_search` never removes the cap. Candidate rows are selected deterministically with ascending `files.file_id` before `LIMIT`. When the eligible pool is larger than the cap, the response reports the full `candidate_count`, the actual `scanned` count, `candidate_pool_truncated=true`, and `status=partial`; those bounded results are not exhaustive. The legacy `candidates_scanned` and `candidates_returned` fields remain available alongside `scanned` and `returned`.
 
 No similarity threshold confirms identity automatically.
 

@@ -14,6 +14,8 @@ The library manager itself does not embed an LLM client, a model provider SDK, o
 
 The tool server is intentionally smaller than the main API.
 
+The separate legacy `/face-search/*` and `/faces/*` operator routes are not exposed through this LLM tool server. Face-search tool exposure remains deferred pending a separately reviewed request and redacted response contract.
+
 It exposes only:
 
 - library-search context

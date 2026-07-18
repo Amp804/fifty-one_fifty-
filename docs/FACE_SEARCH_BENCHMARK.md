@@ -15,6 +15,8 @@ $env:PYTHONPATH='G:\Programs\library_manager\src'; python tools\benchmark_face_s
 
 The benchmark uses two IG anchors and bounds each case to 5,000 candidate rows.
 
+The benchmark harness remains separately bounded by `max_candidates`. Public/direct face-search execution now independently enforces count-only preflight, a default 50,000-candidate threshold, and a 10,000-candidate hard cap; the benchmark is not the service safety boundary.
+
 | case | scanned | elapsed |
 | --- | ---: | ---: |
 | top 10, no extra filters, pre-optimization | 5,000 | about 216-224 ms |

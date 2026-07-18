@@ -30,8 +30,8 @@ Implemented:
 - controlled file-registration previews and apply transactions for approved roots, with dry-run default behavior and explicit confirmation gating before any production SQLite writes;
 - controlled exact SHA-256 persistence for already-registered files, with dry-run-first scope checks, idempotent inserts, and no source-file modifications;
 - read-only relocation preflight inventory and destination validation for logical roots, proposed mappings, overlap/collision analysis, and bounded source/destination samples, with explicit complete-versus-sampled reporting and separate exact-path versus Windows case-only collisions;
-- deterministic exact-cosine face search over existing Buffalo-L embeddings;
-- read-only compatible-face search using configurable exact-cosine similarity bands;
+- deterministic exact-cosine face search over existing Buffalo-L embeddings, with count-only estimates, a 50,000-row large-search threshold, and a 10,000-row hard candidate cap;
+- read-only compatible-face search using configurable exact-cosine similarity bands and the same bounded service-level preflight as similar-face search;
 - batched exact face-search filter evidence retrieval without per-candidate duplicate-family lookups;
 - external machine-local configuration resolver with stable logical root operations;
 - GitHub Actions CI and Windows portable artifact workflow definitions;
@@ -55,7 +55,8 @@ Not implemented:
 - EXIF writeback;
 - caption rewrites;
 - universal model inference;
-- ANN index creation.
+- ANN index creation;
+- LLM-tool exposure for the separate legacy face-search contract.
 - hosted workflow artifacts are defined but must be verified in GitHub Actions for each branch/tag build.
 
 ## Future High-Priority Scope
@@ -95,6 +96,8 @@ Current legacy tag-audit quarantine validation: 298 tests passed with `LIBRARY_M
 Current literal ingestion-scope validation: 303 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1`. A bounded read-only production preflight for `ig/120901_` discovered and retained 32 files, completed missing-file assessment with zero missing rows, returned only exact-scope descendants, executed the explicit escaped `LIKE` query, wrote no reports, and left the production SQLite size and modification timestamp unchanged. No registration or hash apply was performed.
 
 Current unified search-request validation: 309 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1`. One capability-backed semantic validator now gates direct execution, POST, legacy GET, CLI, HTML review, and bounded LLM tool requests before mode work. Direct normalization failures return safe `invalid_request` blocks without mode execution. CLI validation failures exit `2` and retain structured codes in summaries, internal errors exit `1`, and ordinary preflight blocks remain exit `0`. A read-only production smoke under `ig/120901_` kept estimate scanning at zero, blocked an unsupported option with zero scanned and returned rows, returned five rows from a 250-row bounded body-crop pool, exposed exactly the three approved LLM tool routes, wrote no reports, and left the production SQLite size and timestamp unchanged.
+
+Current bounded legacy face-search validation: 322 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1`. Similar, compatible, legacy GET, HTML review, and direct repository calls now share count-only preflight, a maximum 50,000-candidate threshold, and a 10,000-candidate hard scan cap with deterministic ascending file-ID selection. Production count-only smoke found 592,870 eligible Buffalo-L rows for the sampled anchor, blocked execution with zero scanned/returned rows, selected no embedding BLOBs, ran no cosine scoring, wrote no reports, and left the production SQLite size and timestamp unchanged.
 
 ## LLM Tool Decision
 

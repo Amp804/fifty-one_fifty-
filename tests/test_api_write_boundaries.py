@@ -47,6 +47,20 @@ class ApiWriteBoundaryTests(unittest.TestCase):
         self.assertFalse(paths & KNOWN_MUTATION_PATHS)
         self.assertFalse({path for path in paths if path.endswith("/apply")})
 
+    def test_face_search_remains_only_on_read_only_operator_api(self) -> None:
+        read_only_inventory = route_inventory(create_read_only_app())
+        face_routes = {
+            ("POST", "/face-search/similar"),
+            ("POST", "/face-search/compatible"),
+            ("POST", "/face-search/similar/review-html"),
+            ("POST", "/face-search/compatible/review-html"),
+            ("GET", "/faces/{face_id}/neighbors"),
+            ("GET", "/faces/{face_id}/compatible"),
+        }
+        self.assertTrue(face_routes <= read_only_inventory)
+        self.assertFalse(face_routes & route_inventory(writer_app.create_app()))
+        self.assertFalse(face_routes & route_inventory(llm_tool_app.create_app(profile="fixture")))
+
     def test_default_app_returns_404_for_writer_routes(self) -> None:
         client = TestClient(create_read_only_app())
         self.assertEqual(client.post("/ingestion/register?profile=fixture", json={}).status_code, 404)

@@ -4,6 +4,10 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import HTMLResponse
 
 from library_manager.config import load_config
+from library_manager.db.query_limits import (
+    DEFAULT_FACE_SEARCH_LARGE_SEARCH_THRESHOLD,
+    MAX_FACE_SEARCH_CANDIDATES,
+)
 from library_manager.face_search.artifacts import attach_review_artifacts
 from library_manager.face_search.repository import FaceSearchRepository
 from library_manager.face_search.review_html import face_search_result_to_html
@@ -44,7 +48,7 @@ def similar_faces_review_html(
         result = FaceSearchRepository(get_db(profile)).find_similar(request)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if include_images:
+    if include_images and result.get("status") in {"ok", "partial"}:
         output_dir = load_config().paths.reports_dir / "face_search_review" / f"anchor_{request.anchor_file_id or 'path'}"
         result = attach_review_artifacts(result, output_dir)
     return face_search_result_to_html(result)
@@ -60,7 +64,7 @@ def compatible_faces_review_html(
         result = FaceSearchRepository(get_db(profile)).find_compatible(request)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if include_images:
+    if include_images and result.get("status") in {"ok", "partial"}:
         output_dir = load_config().paths.reports_dir / "face_search_review" / f"compatible_anchor_{request.anchor_file_id or 'path'}"
         result = attach_review_artifacts(result, output_dir)
     return face_search_result_to_html(result)
@@ -70,10 +74,26 @@ def compatible_faces_review_html(
 def face_neighbors(
     face_id: int,
     top_k: int = Query(25, ge=1, le=100),
+    candidate_limit: int | None = Query(None, ge=1, le=MAX_FACE_SEARCH_CANDIDATES),
+    estimate_only: bool = Query(False),
+    large_search_threshold: int = Query(
+        DEFAULT_FACE_SEARCH_LARGE_SEARCH_THRESHOLD,
+        ge=0,
+        le=DEFAULT_FACE_SEARCH_LARGE_SEARCH_THRESHOLD,
+    ),
+    allow_large_search: bool = Query(False),
     minimum_similarity: float = Query(0.0, ge=-1.0, le=1.0),
     profile: str = Query("production", pattern="^(production|fixture)$"),
 ):
-    request = SimilarFaceRequest(anchor_file_id=face_id, top_k=top_k, minimum_similarity=minimum_similarity)
+    request = SimilarFaceRequest(
+        anchor_file_id=face_id,
+        top_k=top_k,
+        candidate_limit=candidate_limit,
+        estimate_only=estimate_only,
+        large_search_threshold=large_search_threshold,
+        allow_large_search=allow_large_search,
+        minimum_similarity=minimum_similarity,
+    )
     try:
         result = FaceSearchRepository(get_db(profile)).find_similar(request)
     except ValueError as exc:
@@ -85,7 +105,14 @@ def face_neighbors(
 def face_compatible_neighbors(
     face_id: int,
     top_k: int = Query(25, ge=1, le=100),
-    candidate_limit: int | None = Query(None, ge=1, le=1_000_000),
+    candidate_limit: int | None = Query(None, ge=1, le=MAX_FACE_SEARCH_CANDIDATES),
+    estimate_only: bool = Query(False),
+    large_search_threshold: int = Query(
+        DEFAULT_FACE_SEARCH_LARGE_SEARCH_THRESHOLD,
+        ge=0,
+        le=DEFAULT_FACE_SEARCH_LARGE_SEARCH_THRESHOLD,
+    ),
+    allow_large_search: bool = Query(False),
     minimum_similarity: float = Query(0.55, ge=-1.0, le=1.0),
     maximum_similarity: float | None = Query(0.92, ge=-1.0, le=1.0),
     exclude_same_file: bool = Query(True),
@@ -101,6 +128,9 @@ def face_compatible_neighbors(
         anchor_file_id=face_id,
         top_k=top_k,
         candidate_limit=candidate_limit,
+        estimate_only=estimate_only,
+        large_search_threshold=large_search_threshold,
+        allow_large_search=allow_large_search,
         minimum_similarity=minimum_similarity,
         maximum_similarity=maximum_similarity,
         exclude_same_file=exclude_same_file,
