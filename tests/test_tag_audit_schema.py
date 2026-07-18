@@ -22,6 +22,8 @@ from library_manager.tag_audit.schema import (
     TAG_AUDIT_INDEXES,
     TAG_AUDIT_TABLES,
     ensure_write_targets_tag_audit,
+    execute_audit_write,
+    executemany_audit_write,
     setup_tag_audit_schema,
 )
 
@@ -183,6 +185,95 @@ class TagAuditSchemaTests(unittest.TestCase):
         for path in executable_files:
             with self.subTest(path=path):
                 self.assertNotIn(forbidden, path.read_text(encoding="utf-8").lower())
+
+    def test_direct_execute_helper_quarantines_configured_production_connection(self) -> None:
+        self._create_write_guard_table(self.production_db_path)
+        with sqlite3.connect(self.production_db_path) as conn:
+            statements: list[str] = []
+            conn.set_trace_callback(statements.append)
+            with self.assertRaises(LegacyTagAuditProductionWriteQuarantined):
+                execute_audit_write(
+                    conn,
+                    "INSERT INTO tag_audit_write_guard (value) VALUES (?)",
+                    ("blocked",),
+                )
+            count = int(conn.execute("SELECT COUNT(*) FROM tag_audit_write_guard").fetchone()[0])
+        self.assertEqual(count, 0)
+        self.assertFalse(any(statement.lstrip().upper().startswith("INSERT") for statement in statements))
+
+    def test_direct_executemany_helper_quarantines_configured_production_connection(self) -> None:
+        self._create_write_guard_table(self.production_db_path)
+        with sqlite3.connect(self.production_db_path) as conn:
+            statements: list[str] = []
+            conn.set_trace_callback(statements.append)
+            with self.assertRaises(LegacyTagAuditProductionWriteQuarantined):
+                executemany_audit_write(
+                    conn,
+                    "INSERT INTO tag_audit_write_guard (value) VALUES (?)",
+                    [("blocked-1",), ("blocked-2",)],
+                )
+            count = int(conn.execute("SELECT COUNT(*) FROM tag_audit_write_guard").fetchone()[0])
+        self.assertEqual(count, 0)
+        self.assertFalse(any(statement.lstrip().upper().startswith("INSERT") for statement in statements))
+
+    def test_attached_configured_production_database_cannot_bypass_direct_helper_quarantine(self) -> None:
+        self._create_write_guard_table(self.production_db_path)
+        with sqlite3.connect(":memory:") as conn:
+            conn.execute("ATTACH DATABASE ? AS configured_production", (str(self.production_db_path),))
+            statements: list[str] = []
+            conn.set_trace_callback(statements.append)
+            with self.assertRaises(LegacyTagAuditProductionWriteQuarantined):
+                execute_audit_write(
+                    conn,
+                    "INSERT INTO tag_audit_write_guard (value) VALUES (?)",
+                    ("blocked-attached",),
+                )
+        with sqlite3.connect(self.production_db_path) as conn:
+            count = int(conn.execute("SELECT COUNT(*) FROM tag_audit_write_guard").fetchone()[0])
+        self.assertEqual(count, 0)
+        self.assertFalse(any(statement.lstrip().upper().startswith("INSERT") for statement in statements))
+
+    def test_direct_helpers_allow_fixture_and_in_memory_connections_with_existing_guards(self) -> None:
+        self._create_write_guard_table(self.db_path)
+        with sqlite3.connect(self.db_path) as conn:
+            execute_audit_write(
+                conn,
+                "INSERT INTO tag_audit_write_guard (value) VALUES (?)",
+                ("fixture-one",),
+            )
+            executemany_audit_write(
+                conn,
+                "INSERT INTO tag_audit_write_guard (value) VALUES (?)",
+                [("fixture-two",), ("fixture-three",)],
+            )
+            conn.commit()
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM tag_audit_write_guard").fetchone()[0], 3)
+
+        with sqlite3.connect(":memory:") as conn:
+            conn.execute("CREATE TABLE tag_audit_write_guard (value TEXT NOT NULL)")
+            execute_audit_write(
+                conn,
+                "INSERT INTO tag_audit_write_guard (value) VALUES (?)",
+                ("memory",),
+            )
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM tag_audit_write_guard").fetchone()[0], 1)
+
+    def test_direct_helper_still_rejects_non_audit_sql_before_mutation(self) -> None:
+        with sqlite3.connect(self.db_path) as conn:
+            before = int(conn.execute("SELECT COUNT(*) FROM files").fetchone()[0])
+            statements: list[str] = []
+            conn.set_trace_callback(statements.append)
+            with self.assertRaises(ValueError):
+                execute_audit_write(conn, "INSERT INTO files (file_id, path) VALUES (?, ?)", (999999, "blocked"))
+            after = int(conn.execute("SELECT COUNT(*) FROM files").fetchone()[0])
+        self.assertEqual(before, after)
+        self.assertFalse(any(statement.lstrip().upper().startswith("INSERT") for statement in statements))
+
+    @staticmethod
+    def _create_write_guard_table(db_path: Path) -> None:
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS tag_audit_write_guard (value TEXT NOT NULL)")
+            conn.commit()
 
     def test_write_guard_rejects_non_audit_tables(self) -> None:
         ensure_write_targets_tag_audit("INSERT INTO tag_audit_runs (run_key) VALUES (?)")

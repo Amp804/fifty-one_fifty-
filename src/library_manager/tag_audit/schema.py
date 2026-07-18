@@ -399,15 +399,29 @@ def ensure_write_targets_tag_audit(sql: str) -> None:
 
 
 def execute_audit_write(conn: sqlite3.Connection, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
+    quarantine_legacy_tag_audit_connection_write(conn)
     require_legacy_tag_audit_write_acknowledgement()
     ensure_write_targets_tag_audit(sql)
     return conn.execute(sql, tuple(params))
 
 
 def executemany_audit_write(conn: sqlite3.Connection, sql: str, rows: Iterable[Iterable[Any]]) -> sqlite3.Cursor:
+    quarantine_legacy_tag_audit_connection_write(conn)
     require_legacy_tag_audit_write_acknowledgement()
     ensure_write_targets_tag_audit(sql)
     return conn.executemany(sql, [tuple(row) for row in rows])
+
+
+def quarantine_legacy_tag_audit_connection_write(conn: sqlite3.Connection) -> None:
+    configured_production_path = load_config().database.production_path
+    database_rows = conn.execute("PRAGMA database_list").fetchall()
+    for row in database_rows:
+        database_name = str(row[1] or "")
+        database_path = str(row[2] or "").strip()
+        if database_name == "temp" or not database_path:
+            continue
+        if _paths_refer_to_same_database(Path(database_path), configured_production_path):
+            raise LegacyTagAuditProductionWriteQuarantined()
 
 
 def _ensure_safe_run_lifecycle_update(normalized: str, original_sql: str) -> None:

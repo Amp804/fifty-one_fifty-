@@ -28,6 +28,7 @@ Legacy direct production writes are quarantined:
 - the block occurs before a writable connection, transaction, DDL statement, or proposal write;
 - the configured production target is resolved through `library_manager.config.load_config`, not a hard-coded drive/path allowlist;
 - normalized path aliases and filesystem aliases of the configured production file are treated as the same target where the platform can prove equivalence;
+- shared audit write primitives inspect live `PRAGMA database_list` evidence and quarantine both main and attached configured-production databases before executing mutation SQL;
 - the legacy acknowledgement `LIBRARY_MANAGER_LEGACY_TAG_AUDIT_WRITE_ACKNOWLEDGEMENT=I_ACKNOWLEDGE_LEGACY_TAG_AUDIT_WRITES` is not authorization to bypass the production quarantine.
 
 Fixture and temporary-database writes remain available for tests. They still require explicit `--apply` or `--write-proposals`, the exact legacy acknowledgement, the existing table/SQL checks, and `--allow-db-path` where schema setup requires it. These tools remain outside both FastAPI applications and are not a replacement controlled metadata writer.

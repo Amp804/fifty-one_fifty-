@@ -88,7 +88,7 @@ Latest local result: 278 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROB
 
 Current LLM tool projection validation: 285 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1`. A bounded production tool smoke exposed only the three approved routes, returned nine callable modes without physical/configuration details, kept estimate-only scanning at zero, returned five projected rows from a 250-row bounded body-crop scan, found no paths or known schema identifiers recursively, wrote no reports, and left the production SQLite file size and timestamp unchanged.
 
-Current legacy tag-audit quarantine validation: 293 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1`. Production blocking smoke rejected both schema setup and proposal-runner writes with and without the legacy acknowledgement before database connections, schema statements, or proposal stores were reached. Production SQLite size/timestamp, existing WAL/SHM files, and the report inventory remained unchanged.
+Current legacy tag-audit quarantine validation: 298 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1`. Production blocking smoke rejected schema setup and proposal-runner writes before database connections, schema statements, or proposal stores were reached. Shared write-helper smoke used a read-only connection and blocked both direct and bulk helpers after `PRAGMA database_list`, before a transaction or mutation SQL. Production SQLite and WAL size/timestamps, SHM size, and the report inventory remained unchanged; opening the read-only WAL connection refreshed the existing SHM modification timestamp.
 
 ## LLM Tool Decision
 
