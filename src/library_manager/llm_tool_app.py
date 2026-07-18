@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 from library_manager.api.deps import get_db
 from library_manager.api.envelope import envelope
 from library_manager.config import load_config
+from library_manager.llm_tool_projection import project_executor_result, project_tool_response
 from library_manager.search_capabilities import get_search_capability, search_capability_registry, search_request_contract
 from library_manager.search_execution import execute_search
 from library_manager.search_request import (
@@ -55,21 +56,21 @@ def create_app(*, profile: str | None = None, allowed_origins: Sequence[str] | N
     @app.exception_handler(RequestValidationError)
     async def request_validation_error_handler(request: Request, exc: RequestValidationError):  # noqa: ARG001
         payload, errors = _validation_error_payload(exc)
-        return JSONResponse(status_code=200, content=envelope(payload, errors=errors))
+        return JSONResponse(status_code=200, content=_tool_envelope("result", payload, errors))
 
     @app.get("/tools/library-search/context", operation_id="get_library_search_context")
     def library_search_context():
-        return envelope(_build_context(selected_profile))
+        return _tool_envelope("context", _build_context(selected_profile))
 
     @app.post("/tools/library-search/estimate", operation_id="estimate_library_search")
     def estimate_library_search(body: LibrarySearchEstimateBody):
         result, errors = _estimate_search(selected_profile, body)
-        return envelope(result, errors=errors)
+        return _tool_envelope("result", result, errors)
 
     @app.post("/tools/library-search/execute-small", operation_id="execute_small_library_search")
     def execute_small_library_search(body: LibrarySearchExecuteSmallBody):
         result, errors = _execute_small_search(selected_profile, body)
-        return envelope(result, errors=errors)
+        return _tool_envelope("result", result, errors)
 
     return app
 
@@ -136,6 +137,15 @@ def _build_context(profile: str) -> dict[str, Any]:
     }
 
 
+def _tool_envelope(
+    kind: str,
+    payload: dict[str, Any],
+    errors: Sequence[dict[str, Any] | str] | None = None,
+) -> dict[str, Any]:
+    projection = project_tool_response(kind, payload, errors)
+    return envelope(projection.data, errors=projection.errors)
+
+
 def _estimate_search(profile: str, body: SearchRequestBase) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     validation = _validate_tool_request(body, None)
     if validation:
@@ -182,7 +192,7 @@ def _execute_small_search(profile: str, body: SearchRequestBase) -> tuple[dict[s
         allow_large_search=False,
         estimate_only=True,
     )
-    estimate = _normalize_tool_result(execute_search(db, preflight_options))
+    estimate = project_executor_result(_normalize_tool_result(execute_search(db, preflight_options)))
     allowed, reasons, candidate_count = _preflight_allows_execution(estimate, resolved_threshold)
     if not allowed:
         payload, errors = _blocked_tool_payload(body, reasons)
@@ -370,20 +380,16 @@ def _tool_deferred_mode(capability: dict[str, Any]) -> dict[str, Any]:
 
 def _tag_storage_summary(db: Any) -> dict[str, Any]:
     has_image_tags = db.table_exists("image_tags")
-    has_files = db.table_exists("files")
     if has_image_tags:
         return {
             "available": True,
             "status": "available",
-            "reason": "image_tags table is present in SQLite and can support stored tag criteria.",
+            "reason": "Stored tag evidence is available for search criteria.",
         }
-    missing_requirements = ["image_tags"]
-    if not has_files:
-        missing_requirements.append("files")
     return {
         "available": False,
         "status": "unavailable",
-        "reason": "Tag storage is unavailable because " + ", ".join(missing_requirements) + " table(s) are missing.",
+        "reason": "Stored tag evidence is unavailable for search criteria.",
     }
 
 
@@ -469,16 +475,17 @@ def _coerce_threshold(body: SearchRequestBase) -> int | None:
 
 
 def _normalized_criteria(body: SearchRequestBase) -> dict[str, Any]:
+    roots = [*(body.root_ids or [])]
+    if body.root_id:
+        roots.append(body.root_id)
     return {
-        "root_ids": list(body.root_ids),
+        "root_ids": list(dict.fromkeys(roots)),
         "path_filter": body.path_filter,
         "folder_filter": body.folder_filter,
         "include_tags": list(body.include_tags),
         "include_all_tags": list(body.include_all_tags),
         "include_any_tags": list(body.include_any_tags),
         "exclude_tags": list(body.exclude_tags),
-        "estimate_only": bool(getattr(body, "estimate_only", False)),
-        "large_search_threshold": getattr(body, "large_search_threshold", None),
     }
 
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sqlite3
 import tempfile
@@ -13,6 +14,14 @@ from unittest import mock
 from fastapi.testclient import TestClient
 
 import library_manager.llm_tool_app as llm_tool_app
+from library_manager.api.app import create_app as create_main_app
+from library_manager.llm_tool_projection import (
+    SAFE_METADATA_FIELDS,
+    TOOL_CRITERIA_FIELDS,
+    TOOL_RESULT_FIELDS,
+    TOOL_RESULT_ROW_FIELDS,
+    project_tool_response,
+)
 
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "synthetic_library_fixture.sqlite"
@@ -194,19 +203,108 @@ class LLMSearchToolApiTests(unittest.TestCase):
             ],
         )
         self.assertEqual([item["id"] for item in data["deferred_modes"]], ["pose_similarity_search"])
-        self.assertTrue(any(item["root_id"] == "ig" for item in data["configured_roots"]))
-        self.assertTrue(any(item["root_name"] == "Instagram" for item in data["configured_roots"]))
+        self.assertTrue(any(item["logical_root_id"] == "ig" for item in data["configured_roots"]))
+        self.assertTrue(any(item["display_name"] == "Instagram" for item in data["configured_roots"]))
         for root in data["configured_roots"]:
             self.assertNotIn("path", root)
             self.assertNotIn("absolute_path", root)
         self.assertNotIn("db_path", data)
         self.assertNotIn("production_database", data)
         self.assertTrue(data["tag_storage"]["available"])
-        self.assertIn("image_tags", data["tag_storage"]["reason"])
+        self.assertEqual(data["tag_storage"]["reason"], "Stored tag evidence is available for search criteria.")
         self.assertNotIn("not executable", data["tag_storage"]["reason"].lower())
         body_crop = next(item for item in data["execution_modes"] if item["id"] == "body_crop_candidate_search")
         self.assertEqual(body_crop["request_contract"]["body_crop_result_window"]["requested_window"], "offset + limit")
         self.assertIn("would_run=false", body_crop["request_contract"]["body_crop_result_window"]["estimate_only_behavior"])
+        self.assertEqual(
+            set(data),
+            {
+                "read_only",
+                "database_written",
+                "execution_mode_count",
+                "execution_modes",
+                "deferred_modes",
+                "configured_roots",
+                "tag_storage",
+                "hard_caps",
+                "criteria_policy",
+                "read_only_rules",
+            },
+        )
+        for mode in data["execution_modes"]:
+            request_contract = mode["request_contract"]
+            self.assertNotIn("anchor_path", request_contract["request_options"])
+            self.assertNotIn("allow_large_search", request_contract["request_options"])
+            self.assertNotIn("estimate_only", request_contract["request_options"])
+            self.assertNotIn("export_manifest", request_contract["request_options"])
+        self.assertEqual(
+            data["deferred_modes"][0]["execution_reason"],
+            "This mode is deferred and is not callable through the tool API.",
+        )
+        _assert_projected_safe(self, payload, physical_paths=_configured_physical_paths(self.tmp.name, self.db_path))
+
+    def test_context_projection_replaces_hostile_capability_and_storage_details(self) -> None:
+        hostile_context = {
+            "profile": "production",
+            "read_only": True,
+            "database_written": False,
+            "execution_modes": [
+                {
+                    "id": "global_image_similarity_search",
+                    "name": "G:\\private\\name",
+                    "description": "SELECT * FROM image_embeddings",
+                    "execution_supported": True,
+                    "execution_state": "available",
+                    "execution_reason": "C:\\private\\library.sqlite",
+                    "can_estimate_without_scoring": True,
+                    "supports_large_search_preflight": True,
+                    "request_contract": {
+                        "request_options": ["anchor_file_id", "anchor_path", "allow_large_search", "estimate_only"],
+                        "hard_caps": {"limit": 100, "candidate_limit": 10000},
+                    },
+                }
+            ],
+            "deferred_modes": [
+                {
+                    "id": "pose_similarity_search",
+                    "name": "pose_derived_regions",
+                    "description": "\\\\server\\share\\private",
+                    "execution_state": "deferred",
+                    "execution_reason": "missing object: pose_derived_regions",
+                }
+            ],
+            "configured_roots": [
+                {
+                    "root_id": "ig",
+                    "root_name": "Instagram",
+                    "display_name": "Instagram",
+                    "path": "G:\\photo_data\\working_sets\\ig",
+                    "enabled": True,
+                }
+            ],
+            "tag_storage": {
+                "available": True,
+                "reason": "image_tags table is present in C:\\private\\library.sqlite",
+            },
+            "hard_caps": {"limit": 100, "candidate_limit": 10000},
+            "criteria_policy": ["PRAGMA table_info(image_tags)"],
+            "read_only_rules": ["file:///G:/private"],
+        }
+        with mock.patch("library_manager.llm_tool_app._build_context", return_value=hostile_context):
+            client = TestClient(llm_tool_app.create_app(profile="fixture"))
+            response = client.get("/tools/library-search/context")
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertTrue(payload["ok"])
+        data = payload["data"]
+        self.assertEqual(data["execution_modes"][0]["name"], "Global Image Similarity Search")
+        self.assertEqual(data["configured_roots"][0]["logical_root_id"], "ig")
+        self.assertEqual(data["tag_storage"]["reason"], "Stored tag evidence is available for search criteria.")
+        _assert_projected_safe(
+            self,
+            payload,
+            physical_paths=("G:\\private", "C:\\private", "\\\\server\\share", "G:\\photo_data"),
+        )
 
     def test_estimate_forces_estimate_only_and_never_scores(self) -> None:
         client = TestClient(llm_tool_app.create_app(profile="fixture"))
@@ -230,6 +328,41 @@ class LLMSearchToolApiTests(unittest.TestCase):
         self.assertIn("candidate_count_estimate", data)
         self.assertTrue(data["would_run"])
         self.assertNotIn("profile", data.get("criteria", {}))
+        self.assertEqual(set(data), set(TOOL_RESULT_FIELDS))
+        self.assertEqual(set(data["criteria"]), set(TOOL_CRITERIA_FIELDS))
+        _assert_projected_safe(self, payload, physical_paths=_configured_physical_paths(self.tmp.name, self.db_path))
+
+    def test_estimate_projects_blocked_and_partially_available_results(self) -> None:
+        client = TestClient(llm_tool_app.create_app(profile="fixture"))
+        for status in ("blocked", "partially_available"):
+            with self.subTest(status=status):
+                raw = _executor_result(status=status, returned=0, scanned=0, results=[])
+                raw.update(
+                    {
+                        "method": "read_only_exact_cosine_global_image",
+                        "parameters": {"anchor_path": "G:\\private\\anchor.jpg", "profile": "production"},
+                        "capability": {"missing_requirements": ["image_embeddings"]},
+                        "blocked_reasons": ["SELECT * FROM image_embeddings at G:\\private\\library.sqlite"],
+                        "warnings": ["\\\\server\\share\\private"],
+                    }
+                )
+                with mock.patch("library_manager.llm_tool_app.execute_search", return_value=raw):
+                    response = client.post(
+                        "/tools/library-search/estimate",
+                        json={
+                            "search_mode": "global_image_similarity_search",
+                            "anchor_file_id": 101,
+                            "candidate_limit": 10,
+                            "limit": 5,
+                        },
+                    )
+                self.assertEqual(response.status_code, 200)
+                payload = response.json()
+                self.assertFalse(payload["ok"])
+                self.assertEqual(payload["data"]["status"], status)
+                self.assertEqual(payload["data"]["returned"], 0)
+                self.assertEqual(payload["data"]["scanned"], 0)
+                _assert_projected_safe(self, payload, physical_paths=("G:\\private", "\\\\server\\share"))
 
     def test_execute_small_estimates_before_execution_and_caps_limits(self) -> None:
         client = TestClient(llm_tool_app.create_app(profile="fixture"))
@@ -293,6 +426,171 @@ class LLMSearchToolApiTests(unittest.TestCase):
         self.assertEqual(second_opts.limit, 5)
         self.assertEqual(second_opts.candidate_limit, 250)
 
+    def test_execute_small_projects_safe_rows_and_preserves_preflight_bounds(self) -> None:
+        client = TestClient(llm_tool_app.create_app(profile="fixture"))
+        estimate_result = _executor_result(
+            search_id="body_crop_candidate_search",
+            status="ok",
+            returned=0,
+            scanned=0,
+            results=[],
+            candidate_count_estimate=2,
+        )
+        final_result = _executor_result(
+            search_id="body_crop_candidate_search",
+            status="ok",
+            returned=2,
+            scanned=2,
+            results=[
+                {
+                    "file_id": 101,
+                    "path": "G:\\private\\ig\\person\\safe.jpg",
+                    "root_name": "ig",
+                    "relative_path": "person\\safe.jpg",
+                    "parent_folder": "G:\\private\\ig\\person",
+                    "display_path": "G:\\private\\ig\\person\\safe.jpg",
+                    "filename": "safe.jpg",
+                    "width": 1024,
+                    "height": 1536,
+                    "missing": 0,
+                    "score": 0.91,
+                    "similarity": 0.91,
+                    "reason": "Safe public result reason.",
+                    "metadata": {
+                        "region_id": 7,
+                        "region_type": "upper_body",
+                        "bbox": {"x1": 1.0, "y1": 2.0, "x2": 30.0, "y2": 40.0},
+                        "crop_width": 29,
+                        "crop_height": 38,
+                        "confidence": 0.88,
+                        "region_truncated": False,
+                        "usable_for_embedding": True,
+                        "embedding_source": "image_embeddings",
+                        "source_path": "G:\\private\\source.jpg",
+                        "raw": {"sql": "SELECT * FROM pose_derived_regions"},
+                    },
+                },
+                {
+                    "file_id": 103,
+                    "path": "\\\\server\\share\\private.jpg",
+                    "root_name": "decided",
+                    "relative_path": "..\\escape.jpg",
+                    "parent_folder": "/private/folder",
+                    "display_path": "file:///G:/private/escape.jpg",
+                    "filename": "escape.jpg",
+                    "width": 800,
+                    "height": 1200,
+                    "missing": False,
+                    "score": 0.75,
+                    "similarity": 0.75,
+                    "reason": "SELECT * FROM image_embeddings at C:\\private\\library.sqlite",
+                    "metadata": {"region_id": 8, "region_type": "torso"},
+                },
+            ],
+            candidate_count=2,
+        )
+        final_result.update(
+            {
+                "method": "read_only_body_crop_candidates",
+                "parameters": {"profile": "production", "allow_large_search": True},
+                "writes_to": ["image_tags"],
+                "capability": {"table": "pose_derived_regions"},
+                "warnings": ["Skipped G:\\private\\bad.jpg after SELECT from image_embeddings"],
+                "blocked_reasons": ["\\\\server\\share\\private"],
+                "requested_window": 5,
+                "effective_candidate_cap": 250,
+                "result_window_within_cap": True,
+            }
+        )
+        with mock.patch(
+            "library_manager.llm_tool_app.execute_search",
+            side_effect=[estimate_result, final_result],
+        ):
+            response = client.post(
+                "/tools/library-search/execute-small",
+                json={
+                    "search_mode": "body_crop_candidate_search",
+                    "root_id": "ig",
+                    "path_filter": "person",
+                    "limit": 5,
+                    "candidate_limit": 250,
+                },
+            )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertTrue(payload["ok"])
+        data = payload["data"]
+        self.assertEqual(set(data), set(TOOL_RESULT_FIELDS))
+        self.assertEqual(data["returned"], 2)
+        self.assertEqual(data["scanned"], 2)
+        self.assertEqual(len(data["results"]), 2)
+        safe_row, unsafe_relative_row = data["results"]
+        self.assertEqual(set(safe_row), set(TOOL_RESULT_ROW_FIELDS))
+        self.assertEqual(safe_row["file_id"], 101)
+        self.assertEqual(safe_row["logical_root"], "ig")
+        self.assertEqual(safe_row["relative_path"], "person/safe.jpg")
+        self.assertEqual(safe_row["filename"], "safe.jpg")
+        self.assertEqual((safe_row["width"], safe_row["height"]), (1024, 1536))
+        self.assertEqual(safe_row["score"], 0.91)
+        self.assertEqual(safe_row["reason"], "Safe public result reason.")
+        self.assertEqual(safe_row["metadata"]["region_id"], 7)
+        self.assertEqual(safe_row["metadata"]["crop_width"], 29)
+        self.assertNotIn("embedding_source", safe_row["metadata"])
+        self.assertNotIn("source_path", safe_row["metadata"])
+        self.assertNotIn("raw", safe_row["metadata"])
+        self.assertEqual(unsafe_relative_row["file_id"], 103)
+        self.assertNotIn("relative_path", unsafe_relative_row)
+        self.assertEqual(
+            unsafe_relative_row["reason"],
+            "An existing stored body crop candidate matched the request.",
+        )
+        self.assertEqual(data["requested_window"], 5)
+        self.assertEqual(data["effective_candidate_cap"], 250)
+        self.assertTrue(data["result_window_within_cap"])
+        self.assertEqual(data["preflight"]["candidate_count_estimate"], 2)
+        self.assertTrue(data["preflight"]["would_run"])
+        self.assertTrue(any("relative path was omitted" in warning for warning in data["warnings"]))
+        _assert_projected_safe(
+            self,
+            payload,
+            physical_paths=("G:\\private", "C:\\private", "\\\\server\\share", "/private/folder"),
+        )
+
+    def test_projector_metadata_allowlist_covers_all_callable_modes(self) -> None:
+        metadata_by_mode = {
+            "global_image_similarity_search": ({"embedding_source": "image_embeddings"}, set()),
+            "outfit_similarity_search": ({"region_id": 1, "region_type": "outfit", "embedding_model": "private"}, {"region_id", "region_type"}),
+            "setting_similarity_search": ({"embedding_dim": 768}, set()),
+            "body_framing_search": ({"person_instance_id": 2, "visible_body_coverage": 0.8, "pose_label": "standing"}, {"person_instance_id", "visible_body_coverage", "pose_label"}),
+            "person_bbox_search": ({"region_id": 3, "confidence": 0.9, "bbox": {"x1": 1, "y1": 2, "x2": 3, "y2": 4}, "detector_model": "private"}, {"region_id", "confidence", "bbox"}),
+            "full_body_candidate_search": ({"candidate_id": 4, "usable_for_full_person": True, "overall_confidence": 0.7}, {"candidate_id", "usable_for_full_person", "overall_confidence"}),
+            "body_crop_candidate_search": ({"region_id": 5, "crop_width": 100, "crop_height": 200, "region_truncated": False, "usable_for_embedding": True, "body_crop_region_priority": 90}, {"region_id", "crop_width", "crop_height", "region_truncated", "usable_for_embedding"}),
+            "watermark_filter": ({"tag": "watermark", "status": "reviewed", "confidence": 0.95, "threshold": {"min_score": 0.5, "max_score": None}, "source": "private"}, {"tag", "status", "confidence", "threshold"}),
+            "label_propagation_queue": ({"seed_tag": "portrait", "seed_file_ids": [101, 103], "score_basis": "private", "embedding_source": "image_embeddings"}, {"seed_tag", "seed_file_ids"}),
+        }
+        for search_id, (metadata, expected_keys) in metadata_by_mode.items():
+            with self.subTest(search_id=search_id):
+                raw = _executor_result(
+                    search_id=search_id,
+                    results=[
+                        {
+                            "file_id": 101,
+                            "root_name": "ig",
+                            "relative_path": "person/safe.jpg",
+                            "filename": "safe.jpg",
+                            "reason": "Safe public reason.",
+                            "metadata": metadata,
+                        }
+                    ],
+                    returned=1,
+                    scanned=1,
+                )
+                projection = project_tool_response("result", raw)
+                projected_metadata = projection.data["results"][0]["metadata"]
+                self.assertEqual(set(projected_metadata), expected_keys)
+                self.assertTrue(set(projected_metadata).issubset(SAFE_METADATA_FIELDS))
+                _assert_projected_safe(self, {"data": projection.data, "errors": projection.errors})
+
     def test_execute_small_caps_limit_and_candidate_limit_and_rejects_allow_large_search(self) -> None:
         client = TestClient(llm_tool_app.create_app(profile="fixture"))
         response = client.post(
@@ -355,7 +653,10 @@ class LLMSearchToolApiTests(unittest.TestCase):
         self.assertEqual(data["scanned"], 0)
         self.assertEqual(data["returned"], 0)
         self.assertFalse(data["database_written"])
-        self.assertTrue(any("offset cannot enlarge" in reason for reason in data["blocked_reasons"]))
+        self.assertEqual(
+            data["blocked_reasons"],
+            ["Requested body-crop result window exceeds the effective candidate cap."],
+        )
         self.assertEqual(len(executed_options), 1)
         self.assertTrue(executed_options[0].estimate_only)
 
@@ -608,6 +909,110 @@ class LLMSearchToolApiTests(unittest.TestCase):
         self.assertTrue(payload["data"]["would_exceed_threshold"])
         self.assertEqual(mocked_execute.call_count, 1)
         self.assertFalse(payload["data"]["would_run"])
+        _assert_projected_safe(self, payload)
+
+    def test_execute_small_projects_execution_time_block_and_partial(self) -> None:
+        client = TestClient(llm_tool_app.create_app(profile="fixture"))
+        estimate_result = _executor_result(
+            status="ok",
+            returned=0,
+            scanned=0,
+            results=[],
+            candidate_count_estimate=1,
+        )
+        for status in ("blocked", "partially_available"):
+            with self.subTest(status=status):
+                partial_rows = (
+                    [{"file_id": 101, "root_name": "ig", "relative_path": "safe/partial.jpg"}]
+                    if status == "partially_available"
+                    else []
+                )
+                final_result = _executor_result(
+                    status=status,
+                    returned=len(partial_rows),
+                    scanned=len(partial_rows),
+                    results=partial_rows,
+                )
+                final_result.update(
+                    {
+                        "blocked_reasons": ["missing object: pose_derived_regions at G:\\private\\library.sqlite"],
+                        "warnings": ["SELECT * FROM pose_derived_regions"],
+                        "method": "read_only_body_crop_candidates",
+                        "parameters": {"profile": "production"},
+                    }
+                )
+                with mock.patch(
+                    "library_manager.llm_tool_app.execute_search",
+                    side_effect=[estimate_result, final_result],
+                ) as mocked_execute:
+                    response = client.post(
+                        "/tools/library-search/execute-small",
+                        json={
+                            "search_mode": "body_crop_candidate_search",
+                            "limit": 5,
+                            "candidate_limit": 250,
+                        },
+                    )
+                self.assertEqual(response.status_code, 200)
+                payload = response.json()
+                self.assertFalse(payload["ok"])
+                self.assertEqual(payload["data"]["status"], status)
+                self.assertEqual(payload["data"]["returned"], len(partial_rows))
+                self.assertEqual(payload["data"]["scanned"], len(partial_rows))
+                self.assertEqual(len(payload["data"]["results"]), len(partial_rows))
+                self.assertEqual(payload["data"]["preflight"]["candidate_count_estimate"], 1)
+                self.assertEqual(mocked_execute.call_count, 2)
+                _assert_projected_safe(self, payload, physical_paths=("G:\\private",))
+
+    def test_executor_safety_invariant_fails_closed(self) -> None:
+        client = TestClient(llm_tool_app.create_app(profile="fixture"))
+        unsafe_variants = (
+            {"read_only": False, "database_written": False},
+            {"read_only": True, "database_written": True},
+            {},
+        )
+        for safety_fields in unsafe_variants:
+            with self.subTest(safety_fields=safety_fields):
+                raw = _executor_result(
+                    results=[
+                        {
+                            "file_id": 101,
+                            "path": "G:\\private\\unsafe.jpg",
+                            "relative_path": "unsafe.jpg",
+                            "root_name": "ig",
+                        }
+                    ],
+                    returned=1,
+                    scanned=1,
+                )
+                raw.pop("read_only", None)
+                raw.pop("database_written", None)
+                raw.update(safety_fields)
+                with mock.patch("library_manager.llm_tool_app.execute_search", return_value=raw):
+                    response = client.post(
+                        "/tools/library-search/estimate",
+                        json={
+                            "search_mode": "global_image_similarity_search",
+                            "anchor_file_id": 101,
+                            "candidate_limit": 10,
+                            "limit": 5,
+                        },
+                    )
+                self.assertEqual(response.status_code, 200)
+                payload = response.json()
+                self.assertFalse(payload["ok"])
+                data = payload["data"]
+                self.assertEqual(data["status"], "blocked")
+                self.assertEqual(data["returned"], 0)
+                self.assertEqual(data["scanned"], 0)
+                self.assertFalse(data["would_run"])
+                self.assertEqual(data["results"], [])
+                self.assertEqual(payload["errors"][0]["code"], "unsafe_executor_result")
+                self.assertEqual(
+                    data["blocked_reasons"],
+                    ["Search result safety could not be verified; no results were returned."],
+                )
+                _assert_projected_safe(self, payload, physical_paths=("G:\\private",))
 
     def test_tool_estimate_rejects_non_executable_and_unsupported_requests(self) -> None:
         client = TestClient(llm_tool_app.create_app(profile="fixture"))
@@ -623,10 +1028,10 @@ class LLMSearchToolApiTests(unittest.TestCase):
         payload = response.json()
         self.assertFalse(payload["ok"])
         self.assertEqual(payload["data"]["status"], "blocked")
-        self.assertEqual(payload["data"]["execution_state"], "deferred")
         self.assertTrue(any(error["code"] == "search_mode_not_executable" for error in payload["errors"]))
         self.assertEqual(payload["data"]["warnings"], [])
         self.assertTrue(payload["data"]["suggestions"])
+        _assert_projected_safe(self, payload)
 
         with mock.patch("library_manager.llm_tool_app.execute_search", side_effect=AssertionError("execute_search should not run")):
             response = client.post(
@@ -642,6 +1047,22 @@ class LLMSearchToolApiTests(unittest.TestCase):
         self.assertFalse(payload["ok"])
         self.assertEqual(payload["data"]["status"], "blocked")
         self.assertTrue(any(error["code"] == "unsupported_request_option" for error in payload["errors"]))
+        _assert_projected_safe(self, payload)
+
+        with mock.patch("library_manager.llm_tool_app.execute_search", side_effect=AssertionError("execute_search should not run")):
+            response = client.post(
+                "/tools/library-search/estimate",
+                json={
+                    "search_mode": "not_a_real_mode",
+                    "limit": 5,
+                },
+            )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["data"]["status"], "blocked")
+        self.assertTrue(any(error["code"] == "unknown_search_mode" for error in payload["errors"]))
+        _assert_projected_safe(self, payload)
 
     def test_tool_search_calls_do_not_write_to_database(self) -> None:
         before = _count(self.db_path, "image_tags")
@@ -678,6 +1099,7 @@ class LLMSearchToolApiTests(unittest.TestCase):
         self.assertEqual(payload["data"]["returned"], 0)
         self.assertEqual(payload["data"]["scanned"], 0)
         self.assertTrue(payload["errors"])
+        _assert_projected_safe(self, payload)
 
     def test_tag_storage_unavailable_remains_clear(self) -> None:
         missing_tags_db = Path(self.tmp.name) / "missing_tags.sqlite"
@@ -702,6 +1124,7 @@ class LLMSearchToolApiTests(unittest.TestCase):
         os.environ["LIBRARY_MANAGER_CONFIG"] = str(missing_config)
         try:
             client = TestClient(llm_tool_app.create_app(profile="fixture"))
+            context_response = client.get("/tools/library-search/context")
             response = client.post(
                 "/tools/library-search/estimate",
                 json={
@@ -719,8 +1142,42 @@ class LLMSearchToolApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         payload = response.json()
         self.assertFalse(payload["ok"])
-        self.assertTrue(any("image_tags" in reason for reason in payload["data"]["blocked_reasons"]))
+        self.assertEqual(
+            payload["data"]["blocked_reasons"],
+            ["Search is blocked by the bounded read-only tool contract."],
+        )
         self.assertNotIn("not executable", " ".join(payload["data"]["blocked_reasons"]).lower())
+        self.assertEqual(context_response.status_code, 200)
+        context_payload = context_response.json()
+        self.assertFalse(context_payload["data"]["tag_storage"]["available"])
+        self.assertEqual(
+            context_payload["data"]["tag_storage"]["reason"],
+            "Stored tag evidence is unavailable for search criteria.",
+        )
+        _assert_projected_safe(self, payload, physical_paths=(str(missing_tags_db),))
+        _assert_projected_safe(self, context_payload, physical_paths=(str(missing_tags_db),))
+
+    def test_main_operator_api_retains_detailed_search_response(self) -> None:
+        client = TestClient(create_main_app())
+        response = client.post(
+            "/search/execute",
+            json={
+                "profile": "fixture",
+                "search_mode": "global_image_similarity_search",
+                "anchor_file_id": 101,
+                "candidate_limit": 10,
+                "limit": 1,
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        data = response.json()["data"]
+        self.assertEqual(data["status"], "ok")
+        self.assertIn("method", data)
+        self.assertIn("parameters", data)
+        self.assertIn("capability_status", data)
+        self.assertTrue(data["results"])
+        self.assertIn("path", data["results"][0])
+        self.assertIn("display_path", data["results"][0])
 
 
 def _blob(values: list[float]) -> bytes:
@@ -732,6 +1189,122 @@ def _blob(values: list[float]) -> bytes:
 def _count(path: Path, table: str) -> int:
     with closing(sqlite3.connect(path)) as conn:
         return int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+
+
+def _executor_result(
+    *,
+    search_id: str = "global_image_similarity_search",
+    status: str = "ok",
+    returned: int = 0,
+    scanned: int = 0,
+    results: list[dict[str, object]] | None = None,
+    candidate_count: int | None = None,
+    candidate_count_estimate: int | None = None,
+) -> dict[str, object]:
+    return {
+        "search_id": search_id,
+        "status": status,
+        "read_only": True,
+        "database_written": False,
+        "returned": returned,
+        "scanned": scanned,
+        "would_run": status == "ok",
+        "would_exceed_threshold": False,
+        "candidate_count": candidate_count,
+        "candidate_count_estimate": candidate_count_estimate,
+        "limit": 5,
+        "offset": 0,
+        "candidate_limit": 250,
+        "criteria": {
+            "root_ids": ["ig"],
+            "path_filter": "120901_",
+            "folder_filter": None,
+            "include_tags": [],
+            "include_all_tags": [],
+            "include_any_tags": [],
+            "exclude_tags": [],
+        },
+        "results": results or [],
+        "blocked_reasons": [],
+        "warnings": [],
+        "suggestions": [],
+        "timing_ms": {"total": 1.0},
+    }
+
+
+def _configured_physical_paths(tmp_name: str, db_path: Path) -> tuple[str, ...]:
+    return (
+        tmp_name,
+        str(db_path),
+        str(Path(tmp_name) / "roots" / "ig"),
+        str(Path(tmp_name) / "roots" / "decided"),
+    )
+
+
+def _assert_projected_safe(
+    test: unittest.TestCase,
+    value: object,
+    *,
+    physical_paths: tuple[str, ...] = (),
+) -> None:
+    forbidden_keys = {
+        "parameters",
+        "writes_to",
+        "capability",
+        "capability_status",
+        "method",
+        "internal_method",
+        "profile",
+        "allow_large_search",
+        "estimate_only",
+        "export_manifest",
+        "anchor_path",
+        "path",
+        "parent_folder",
+        "display_path",
+        "source_path",
+        "database_path",
+        "database_uri",
+        "sql",
+    }
+    internal_markers = (
+        "pose_derived_regions",
+        "pose_derived_person_metrics",
+        "image_regions",
+        "region_embeddings",
+        "image_embeddings",
+        "file_visual_embeddings",
+        "image_tags",
+        "watermark_annotations",
+        "sqlite_schema",
+    )
+    windows_path = re.compile(r"(?i)(?:^|[\s\"'(])[a-z]:[\\/]")
+    unc_path = re.compile(r"(?:^|[\s\"'(])(?:\\\\|//)[^\s]")
+    posix_path = re.compile(r"(?:^|[\s\"'(])/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+")
+    sql_fragment = re.compile(r"(?i)(?:^|\s)(select|pragma|insert|update|delete|drop|alter|vacuum)(?:\s|$)")
+    normalized_paths = tuple(path.replace("\\", "/").lower() for path in physical_paths)
+
+    def inspect(item: object) -> None:
+        if isinstance(item, dict):
+            for key, child in item.items():
+                test.assertNotIn(str(key), forbidden_keys)
+                inspect(child)
+        elif isinstance(item, list):
+            for child in item:
+                inspect(child)
+        elif isinstance(item, str):
+            normalized = item.replace("\\", "/").lower()
+            test.assertIsNone(windows_path.search(item), item)
+            test.assertIsNone(unc_path.search(item), item)
+            test.assertIsNone(posix_path.search(item), item)
+            test.assertNotIn("file://", item.lower())
+            test.assertIsNone(sql_fragment.search(item), item)
+            for marker in internal_markers:
+                test.assertNotIn(marker, item.lower())
+            for path in normalized_paths:
+                test.assertNotIn(path, normalized)
+
+    inspect(value)
 
 
 if __name__ == "__main__":
