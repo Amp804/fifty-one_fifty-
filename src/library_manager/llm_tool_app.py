@@ -192,6 +192,16 @@ def _execute_small_search(profile: str, body: SearchRequestBase) -> tuple[dict[s
             "would_exceed_threshold": estimate.get("would_exceed_threshold"),
             "would_run": estimate.get("would_run"),
         }
+        for field in (
+            "offset",
+            "limit",
+            "candidate_limit",
+            "requested_window",
+            "effective_candidate_cap",
+            "result_window_within_cap",
+        ):
+            if field in estimate:
+                payload[field] = estimate[field]
         if candidate_count is not None:
             payload["candidate_count_estimate"] = candidate_count
         if estimate.get("would_exceed_threshold") is True or (candidate_count is not None and candidate_count > resolved_threshold):
@@ -308,6 +318,17 @@ def _non_executable_tool_payload(body: SearchRequestBase, capability: dict[str, 
 
 def _tool_mode_info(capability: dict[str, Any]) -> dict[str, Any]:
     request_contract = capability.get("request_contract") or {}
+    tool_request_contract = {
+        "supported_criteria": request_contract.get("supported_criteria", []),
+        "common_request_options": request_contract.get("common_request_options", []),
+        "mode_specific_options": request_contract.get("mode_specific_options", []),
+        "request_options": request_contract.get("request_options", []),
+        "anchor_input": request_contract.get("anchor_input", {"required": False, "one_of": []}),
+        "hard_caps": request_contract.get("hard_caps", {}),
+        "read_only": request_contract.get("read_only", True),
+    }
+    if request_contract.get("body_crop_result_window") is not None:
+        tool_request_contract["body_crop_result_window"] = request_contract["body_crop_result_window"]
     return {
         "id": capability["id"],
         "name": capability["name"],
@@ -317,15 +338,7 @@ def _tool_mode_info(capability: dict[str, Any]) -> dict[str, Any]:
         "execution_reason": capability["execution_reason"],
         "can_estimate_without_scoring": request_contract.get("can_estimate_without_scoring", False),
         "supports_large_search_preflight": request_contract.get("supports_large_search_preflight", False),
-        "request_contract": {
-            "supported_criteria": request_contract.get("supported_criteria", []),
-            "common_request_options": request_contract.get("common_request_options", []),
-            "mode_specific_options": request_contract.get("mode_specific_options", []),
-            "request_options": request_contract.get("request_options", []),
-            "anchor_input": request_contract.get("anchor_input", {"required": False, "one_of": []}),
-            "hard_caps": request_contract.get("hard_caps", {}),
-            "read_only": request_contract.get("read_only", True),
-        },
+        "request_contract": tool_request_contract,
         "read_only": capability.get("read_only", True),
     }
 
@@ -480,7 +493,12 @@ def _preflight_allows_execution(estimate: dict[str, Any], threshold: int) -> tup
     if status != "ok":
         reasons.extend(_result_reasons(estimate, fallback=f"Preflight returned status {status or 'unknown'}."))
     if estimate.get("would_run") is not True:
-        reasons.append("Preflight did not prove the request was runnable within the bounded tool contract.")
+        reasons.extend(
+            _result_reasons(
+                estimate,
+                fallback="Preflight did not prove the request was runnable within the bounded tool contract.",
+            )
+        )
     if estimate.get("would_exceed_threshold") is True:
         reasons.append(f"Estimated candidate count exceeds the tool threshold of {threshold}.")
     if candidate_count is None:

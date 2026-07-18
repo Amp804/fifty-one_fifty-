@@ -492,6 +492,8 @@ def _body_crop(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dic
                 f"{', '.join(invalid_region_types)}. Allowed values: {', '.join(BODY_CROP_REGION_TYPES)}"
             ],
         )
+    if not opts.estimate_only and not _body_crop_window_within_cap(opts):
+        return _body_crop_window_block(opts, capability)
     region_type_placeholders = ",".join("?" for _ in requested_region_types)
     where = [
         "COALESCE(pr.region_usable, 0) = 1",
@@ -511,7 +513,13 @@ def _body_crop(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dic
     _append_file_filters(where, params, opts, "f")
     candidate_count = _count_body_crop_candidates(db, where, params)
     if opts.estimate_only:
-        return _estimated(opts, capability, candidate_count=candidate_count, method="read_only_body_crop_candidates_estimate")
+        result = _estimated(opts, capability, candidate_count=candidate_count, method="read_only_body_crop_candidates_estimate")
+        _add_body_crop_window_details(result, opts)
+        if not _body_crop_window_within_cap(opts):
+            result["would_run"] = False
+            result["warnings"] = [_body_crop_window_reason(opts)]
+            result["suggestions"] = [_body_crop_window_suggestion()]
+        return result
     if _preflight_enabled(opts) and _candidate_count_threshold_exceeded(candidate_count, opts) and not opts.allow_large_search:
         return {
             **_large_search_block(opts, capability, candidate_count),
@@ -581,7 +589,9 @@ def _body_crop(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dic
         )
         for row in rows
     ]
-    return _complete(opts, capability, results, scanned=scanned, method="read_only_body_crop_candidates")
+    result = _complete(opts, capability, results, scanned=scanned, method="read_only_body_crop_candidates")
+    _add_body_crop_window_details(result, opts)
+    return result
 
 
 def _count_body_crop_candidates(db: ReadOnlySQLite, where: Sequence[str], params: Sequence[Any]) -> int:
@@ -598,10 +608,48 @@ def _count_body_crop_candidates(db: ReadOnlySQLite, where: Sequence[str], params
 
 
 def _body_crop_pool_limit(opts: SearchExecutionOptions) -> int:
-    requested = max(opts.limit + opts.offset, (opts.limit + opts.offset) * 25, 250)
-    if opts.candidate_limit is not None:
-        requested = min(requested, opts.candidate_limit)
-    return max(opts.limit + opts.offset, min(requested, MAX_CANDIDATE_LIMIT))
+    requested_window = opts.limit + opts.offset
+    requested = max(requested_window, requested_window * 25, 250)
+    return min(requested, _effective_body_crop_pool_cap(opts))
+
+
+def _effective_body_crop_pool_cap(opts: SearchExecutionOptions) -> int:
+    if opts.candidate_limit is None:
+        return MAX_CANDIDATE_LIMIT
+    return min(int(opts.candidate_limit), MAX_CANDIDATE_LIMIT)
+
+
+def _body_crop_window_within_cap(opts: SearchExecutionOptions) -> bool:
+    return opts.offset + opts.limit <= _effective_body_crop_pool_cap(opts)
+
+
+def _body_crop_window_reason(opts: SearchExecutionOptions) -> str:
+    requested_window = opts.offset + opts.limit
+    effective_cap = _effective_body_crop_pool_cap(opts)
+    return (
+        f"Body-crop requested_window={requested_window} exceeds effective_candidate_cap={effective_cap}; "
+        "offset cannot enlarge the bounded candidate pool."
+    )
+
+
+def _body_crop_window_suggestion() -> str:
+    return (
+        "Lower offset or limit, or raise candidate_limit within "
+        f"the hard cap of {MAX_CANDIDATE_LIMIT}."
+    )
+
+
+def _add_body_crop_window_details(payload: dict[str, Any], opts: SearchExecutionOptions) -> None:
+    payload["requested_window"] = opts.offset + opts.limit
+    payload["effective_candidate_cap"] = _effective_body_crop_pool_cap(opts)
+    payload["result_window_within_cap"] = _body_crop_window_within_cap(opts)
+
+
+def _body_crop_window_block(opts: SearchExecutionOptions, capability: dict[str, Any]) -> dict[str, Any]:
+    payload = _blocked(opts, capability, [_body_crop_window_reason(opts)])
+    payload["suggestions"] = [_body_crop_window_suggestion()]
+    _add_body_crop_window_details(payload, opts)
+    return payload
 
 
 def _body_crop_priority_case() -> str:

@@ -84,6 +84,8 @@ Historical or deferred registry entries, including pose-related records, are sho
 - No model execution.
 - No allow-large-search bypass in the tool surface.
 - Large candidate pools are blocked unless the request is narrow enough for the bounded tool contract.
+- The execute-small schema still enforces `limit <= 25` and `candidate_limit <= 1000`; for body-crop searches, `offset + limit` must also fit within the supplied candidate limit, or within the core 10000 hard cap when no candidate limit is supplied.
+- Body-crop estimates remain count-only and report `would_run=false` for an impossible result window, so execute-small stops after preflight without fetching candidate rows.
 - Race, ethnicity, age, identity, NSFW, watermark, country, and style criteria may only use existing user-provided metadata, tags, paths, folders, or stored evidence.
 
 ## Browser and deployment notes

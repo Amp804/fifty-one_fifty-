@@ -116,6 +116,11 @@ class SearchCapabilityInventoryTests(unittest.TestCase):
         self.assertIn("anchor_path", similarity["request_options"])
         self.assertNotIn("required_anchor_inputs", similarity)
 
+        body_crop = items["body_crop_candidate_search"]["request_contract"]
+        self.assertEqual(body_crop["body_crop_result_window"]["requested_window"], "offset + limit")
+        self.assertIn("candidate_limit when supplied", body_crop["body_crop_result_window"]["effective_candidate_cap"])
+        self.assertIn("blocked before", body_crop["body_crop_result_window"]["impossible_window_behavior"])
+
     def test_inventory_uses_read_only_queries(self) -> None:
         before = self.db.fetch_one("SELECT COUNT(*) AS n FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")["n"]
         registry = self._registry()

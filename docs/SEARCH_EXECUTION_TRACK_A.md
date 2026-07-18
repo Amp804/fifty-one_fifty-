@@ -58,6 +58,8 @@ export_manifest
 
 Similarity scans require an explicit `candidate_limit` so production work stays bounded. `limit` is capped at 100 and `candidate_limit` is capped at 10000.
 
+`body_crop_candidate_search` also bounds the requested result window. Its `requested_window` is `offset + limit`; its effective candidate cap is the supplied normalized `candidate_limit`, or 10000 when `candidate_limit` is absent. The executor blocks any larger window before fetching body-crop result rows. Offset never enlarges either the supplied cap or the hard cap, and impossible windows are not silently clamped. The same rule applies to direct SQL pagination and to the `distinct_files`, `diversify_by_folder`, and `diversify_by_person` post-filter paths.
+
 `require_file_exists` uses stored path and `missing` metadata only; it does not open source images or stat source paths.
 
 ## CLI
@@ -185,6 +187,8 @@ Similarity-capable modes express anchor requirements as `anchor_input.required=t
 `body_crop_candidate_search` reads stored usable body/person crop regions from `pose_derived_regions`. It is region-level by default, so one file may return multiple body crop rows. Use `distinct_files=true` to return only the best ranked body crop per file. It only returns explicit body/person region types observed in production: `full_person`, `upper_body`, `torso`, `chest`, `waist`, `pelvis_hips`, `pelvis_buttocks_candidate`, `legs`, `both_thighs`, `left_thigh`, and `right_thigh`. It intentionally excludes generic face/head crops such as `face` and `head`; if a profile only has face/head regions or the requested filters have no matching rows, the mode returns `partially_available` instead of presenting unrelated crops.
 
 `body_crop_candidate_search` supports additional read-only filters: `region_type` or repeated/comma-separated `region_types`, `exclude_truncated`, `usable_for_embedding_only`, `min_crop_width`, `min_crop_height`, `distinct_files`, and `diversify_by_folder`. Invalid region types return a blocked response with the allowed values. Ranking prefers rows marked `usable_for_embedding`, then non-truncated rows, then larger crop area, then more complete/body-useful region types. Summary CLI output includes body crop metadata such as `region_id`, `region_type`, crop dimensions, truncation, embedding usability, and candidate preflight counts when `estimate_only` is used.
+
+Body-crop estimate-only execution runs only the candidate-count sizing query. It does not fetch the ranked result pool or perform Python post-filtering. An impossible display window remains inexpensive to estimate and deterministically returns `would_run=false`, the requested window, and the effective candidate cap so API, CLI, HTML review, and LLM tool callers can narrow the page before execution.
 
 `watermark_filter` reads stored watermark annotations and thresholds.
 

@@ -48,6 +48,13 @@ SEARCH_HARD_CAPS = {
     "large_search_threshold_default": 50_000,
 }
 
+BODY_CROP_RESULT_WINDOW_CONTRACT = {
+    "requested_window": "offset + limit",
+    "effective_candidate_cap": "candidate_limit when supplied, otherwise hard_caps.candidate_limit",
+    "impossible_window_behavior": "blocked before body-crop result rows are fetched",
+    "estimate_only_behavior": "candidate sizing only; impossible windows report would_run=false",
+}
+
 EXECUTION_MODES = (
     "global_image_similarity_search",
     "outfit_similarity_search",
@@ -380,6 +387,7 @@ def search_request_contract() -> dict[str, Any]:
             "allow_large_search_is_explicit": True,
             "candidate_limit_is_separate": True,
         },
+        "body_crop_result_window": dict(BODY_CROP_RESULT_WINDOW_CONTRACT),
         "read_only": True,
         "database_written": False,
         "criteria_notes": [
@@ -393,7 +401,7 @@ def capability_request_contract(spec: CapabilitySpec) -> dict[str, Any]:
     mode_options = tuple(dict.fromkeys((*COMMON_REQUEST_OPTIONS, *MODE_REQUEST_OPTIONS.get(spec.id, ()))))
     anchor_required = spec.id in SIMILARITY_EXECUTION_MODES
     execution_supported = spec.id in EXECUTION_MODE_SET
-    return {
+    contract = {
         "supported_criteria": list(COMMON_SEARCH_CRITERIA),
         "common_request_options": list(COMMON_REQUEST_OPTIONS),
         "mode_specific_options": list(MODE_REQUEST_OPTIONS.get(spec.id, ())),
@@ -409,6 +417,9 @@ def capability_request_contract(spec: CapabilitySpec) -> dict[str, Any]:
         "hard_caps": dict(SEARCH_HARD_CAPS),
         "read_only": True,
     }
+    if spec.id == "body_crop_candidate_search":
+        contract["body_crop_result_window"] = dict(BODY_CROP_RESULT_WINDOW_CONTRACT)
+    return contract
 
 
 def _execution_state(search_id: str, status: str) -> str:
