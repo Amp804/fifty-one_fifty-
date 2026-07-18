@@ -3,30 +3,20 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 import html
 import json
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 from time import perf_counter
 
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.db.repositories import display_path
 from library_manager.db.schema_catalog import quote_identifier
 from library_manager.face_search.similarity import cosine_similarity, decode_float32_vector, normalize
-from library_manager.search_capabilities import get_search_capability
+from library_manager.search_capabilities import EXECUTION_MODE_SET, get_search_capability
+
+if TYPE_CHECKING:
+    from library_manager.search_request import SearchRequestCommon
 
 
-EXECUTABLE_SEARCH_IDS = frozenset(
-    {
-        "global_image_similarity_search",
-        "outfit_similarity_search",
-        "setting_similarity_search",
-        "pose_similarity_search",
-        "body_framing_search",
-        "person_bbox_search",
-        "full_body_candidate_search",
-        "body_crop_candidate_search",
-        "watermark_filter",
-        "label_propagation_queue",
-    }
-)
+EXECUTABLE_SEARCH_IDS = EXECUTION_MODE_SET
 SIMILARITY_SEARCH_IDS = frozenset(
     {
         "global_image_similarity_search",
@@ -103,6 +93,18 @@ class SearchExecutionOptions:
     allow_large_search: bool = False
 
     def normalized(self) -> "SearchExecutionOptions":
+        search_id = str(self.search_id or "").strip()
+        anchor_path = str(self.anchor_path).strip() if self.anchor_path is not None else None
+        path_filter = str(self.path_filter).strip() if self.path_filter is not None else None
+        folder_filter = str(self.folder_filter).strip() if self.folder_filter is not None else None
+        seed_tag = str(self.seed_tag).strip() if self.seed_tag is not None else None
+        root_ids = tuple(
+            dict.fromkeys(
+                normalized
+                for raw in self.root_ids
+                if (normalized := str(raw).strip())
+            )
+        )
         region_types = tuple(
             dict.fromkeys(
                 part.strip()
@@ -116,12 +118,12 @@ class SearchExecutionOptions:
         include_any_tags = _normalized_criteria_terms(self.include_any_tags)
         exclude_tags = _normalized_criteria_terms(self.exclude_tags)
         return SearchExecutionOptions(
-            search_id=self.search_id,
+            search_id=search_id,
             anchor_file_id=self.anchor_file_id,
-            anchor_path=self.anchor_path,
-            root_ids=tuple(root for root in self.root_ids if root),
-            path_filter=self.path_filter,
-            folder_filter=self.folder_filter,
+            anchor_path=anchor_path or None,
+            root_ids=root_ids,
+            path_filter=path_filter or None,
+            folder_filter=folder_filter or None,
             include_tags=include_tags,
             include_all_tags=include_all_tags,
             include_any_tags=include_any_tags,
@@ -138,7 +140,7 @@ class SearchExecutionOptions:
             diversify_by_folder=self.diversify_by_folder,
             diversify_by_person=self.diversify_by_person,
             unassigned_only=self.unassigned_only,
-            seed_tag=self.seed_tag,
+            seed_tag=seed_tag or None,
             distinct_files=self.distinct_files,
             region_types=region_types,
             exclude_truncated=self.exclude_truncated,
@@ -246,18 +248,40 @@ def _estimated(
     return payload
 
 
-def execute_search(db: ReadOnlySQLite, options: SearchExecutionOptions) -> dict[str, Any]:
+def execute_search(
+    db: ReadOnlySQLite,
+    request: SearchExecutionOptions | SearchRequestCommon,
+    *,
+    option_overrides: dict[str, Any] | None = None,
+    explicitly_requested_options: set[str] | None = None,
+) -> dict[str, Any]:
     started_at = perf_counter()
-    result = _ensure_response_defaults(_execute_search_impl(db, options))
+    from library_manager.search_request import validate_search_request
+
+    decision = validate_search_request(
+        db,
+        request,
+        option_overrides=option_overrides,
+        explicitly_requested_options=explicitly_requested_options,
+    )
+    if decision.errors:
+        result = _validation_block(decision.options, decision.capability, decision.errors)
+    else:
+        result = _execute_search_impl(db, decision.options, decision.capability)
+    result = _ensure_response_defaults(result)
     timing_ms = dict(result.get("timing_ms") or {})
     timing_ms["total"] = (perf_counter() - started_at) * 1000.0
     result["timing_ms"] = timing_ms
     return result
 
 
-def _execute_search_impl(db: ReadOnlySQLite, options: SearchExecutionOptions) -> dict[str, Any]:
+def _execute_search_impl(
+    db: ReadOnlySQLite,
+    options: SearchExecutionOptions,
+    capability: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     opts = options.normalized()
-    capability = get_search_capability(db, opts.search_id)
+    capability = capability or get_search_capability(db, opts.search_id)
     if capability is None:
         return _blocked(opts, None, [f"Unknown search capability: {opts.search_id}"])
     if opts.search_id not in EXECUTABLE_SEARCH_IDS:
@@ -1295,6 +1319,24 @@ def _blocked(opts: SearchExecutionOptions, capability: dict[str, Any] | None, re
         "suggestions": [],
         "capability": capability,
     }
+
+
+def _validation_block(
+    opts: SearchExecutionOptions,
+    capability: dict[str, Any] | None,
+    errors: Sequence[dict[str, str]],
+) -> dict[str, Any]:
+    payload = _blocked(opts, capability, [error["message"] for error in errors])
+    payload["validation_errors"] = [dict(error) for error in errors]
+    if capability is not None and not capability.get("execution_supported"):
+        payload["execution_state"] = capability.get("execution_state") or "not_implemented"
+        payload["execution_reason"] = capability.get("execution_reason")
+        payload["request_contract"] = capability.get("request_contract") or {}
+    if opts.search_id == "body_crop_candidate_search":
+        _add_body_crop_window_details(payload, opts)
+        if not payload["result_window_within_cap"]:
+            payload["suggestions"] = [_body_crop_window_suggestion()]
+    return payload
 
 
 def _public_options(opts: SearchExecutionOptions) -> dict[str, Any]:

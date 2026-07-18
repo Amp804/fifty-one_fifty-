@@ -176,7 +176,9 @@ Write an HTML report only when explicitly requested with `tools\run_search_capab
 
 `pose_similarity_search` is inventoried for historical reference but is deferred as an execution mode. Track A does not synthesize similarity from pose labels, does not estimate pose similarity, does not treat pose tables as trusted completion evidence, and does not run pose jobs.
 
-Similarity-capable modes express anchor requirements as `anchor_input.required=true` plus a one-of list of accepted inputs. They require either `anchor_file_id` or `anchor_path`, not both. Unsupported mode-specific POST fields are blocked before execution so the request contract and the validator remain aligned.
+Transport adapters keep their intentional public differences, but all executable Track A requests follow the same semantic flow: transport parsing, normalized `SearchExecutionOptions`, capability request-contract validation, then execution. The validator in `search_request.py` is authoritative for mode executability, supported and required options, anchors, and body-crop windows. `execute_search` enforces it for direct callers, so GET, CLI, HTML review, and other local helpers cannot bypass it. Invalid requests return stable validation codes with zero scanned and returned rows before scoring, embedding lookup, candidate-row fetching, or export generation. A CLI `--output` is not written for an invalid request, and HTML review identifies the result as blocked.
+
+Similarity-capable modes express anchor requirements as `anchor_input.required=true` plus a one-of list of accepted inputs. The operator API and CLI accept either `anchor_file_id` or `anchor_path`, not both. The bounded LLM tool intentionally accepts only `anchor_file_id`. Unsupported mode-specific fields are blocked before execution so the capability request contract and validator remain aligned.
 
 `body_framing_search` reads stored `pose_derived_person_metrics` scores and flags.
 

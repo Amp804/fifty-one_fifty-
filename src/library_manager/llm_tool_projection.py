@@ -546,11 +546,13 @@ def _project_request_contract(value: Any) -> dict[str, Any]:
         "common_request_options": _filter_request_options(raw.get("common_request_options")),
         "mode_specific_options": _filter_request_options(raw.get("mode_specific_options")),
         "request_options": _filter_request_options(raw.get("request_options")),
+        "required_request_options": _filter_request_options(raw.get("required_request_options")),
         "anchor_input": {
             "required": anchor.get("required") is True,
             "one_of": ["anchor_file_id"] if anchor.get("required") is True else [],
         },
         "hard_caps": _project_hard_caps(raw.get("hard_caps")),
+        "requires_candidate_limit": raw.get("requires_candidate_limit") is True,
         "read_only": True,
     }
     if raw.get("body_crop_result_window") is not None:

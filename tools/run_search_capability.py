@@ -136,7 +136,7 @@ def main(argv: list[str] | None = None) -> int:
         allow_large_search=args.allow_large_search,
     )
     result = execute_search(ReadOnlySQLite(db_path, query_timeout_ms=120_000), options)
-    if args.output:
+    if args.output and not result.get("validation_errors"):
         thumbnail_options = None
         if args.include_thumbnails:
             thumbnail_options = SearchThumbnailOptions(

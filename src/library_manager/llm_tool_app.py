@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import os
-from dataclasses import replace
 from typing import Any, Sequence
 from urllib.parse import urlparse
 
@@ -17,14 +16,13 @@ from library_manager.api.deps import get_db
 from library_manager.api.envelope import envelope
 from library_manager.config import load_config
 from library_manager.llm_tool_projection import project_executor_result, project_tool_response
-from library_manager.search_capabilities import get_search_capability, search_capability_registry, search_request_contract
+from library_manager.search_capabilities import search_capability_registry, search_request_contract
 from library_manager.search_execution import execute_search
 from library_manager.search_request import (
     LibrarySearchEstimateBody,
     LibrarySearchExecuteSmallBody,
-    SearchRequestBase,
+    SearchRequestCommon,
     clamp_large_search_threshold,
-    validate_search_request,
 )
 
 
@@ -146,53 +144,38 @@ def _tool_envelope(
     return envelope(projection.data, errors=projection.errors)
 
 
-def _estimate_search(profile: str, body: SearchRequestBase) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    validation = _validate_tool_request(body, None)
-    if validation:
-        return _blocked_tool_payload(body, _reason_messages(validation), code=_reason_code(validation))
-    search_id = body.resolved_search_id()
+def _estimate_search(profile: str, body: SearchRequestCommon) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     db = get_db(profile)
-    capability = get_search_capability(db, search_id)
-    if capability is None:
-        return _blocked_tool_payload(body, [f"Unknown search capability: {search_id}"], code="unknown_search_mode")
-    if not capability.get("execution_supported"):
-        return _non_executable_tool_payload(body, capability)
-    validation = _validate_tool_request(body, capability)
-    if validation:
-        return _blocked_tool_payload(body, _reason_messages(validation), code=_reason_code(validation))
-
-    options = body.to_options(
-        allow_large_search=False,
-        estimate_only=True,
-        large_search_threshold=_coerce_threshold(body),
+    result = _normalize_tool_result(
+        execute_search(
+            db,
+            body,
+            option_overrides={
+                "allow_large_search": False,
+                "estimate_only": True,
+                "large_search_threshold": clamp_large_search_threshold(_coerce_threshold(body)),
+            },
+        )
     )
-    result = _normalize_tool_result(execute_search(db, options))
     return result, _result_errors(result)
 
 
-def _execute_small_search(profile: str, body: SearchRequestBase) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    validation = _validate_tool_request(body, None)
-    if validation:
-        return _blocked_tool_payload(body, _reason_messages(validation), code=_reason_code(validation))
-    search_id = body.resolved_search_id()
+def _execute_small_search(profile: str, body: SearchRequestCommon) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     db = get_db(profile)
-    capability = get_search_capability(db, search_id)
-    if capability is None:
-        return _blocked_tool_payload(body, [f"Unknown search capability: {search_id}"], code="unknown_search_mode")
-    if not capability.get("execution_supported"):
-        return _non_executable_tool_payload(body, capability)
-    validation = _validate_tool_request(body, capability)
-    if validation:
-        return _blocked_tool_payload(body, _reason_messages(validation), code=_reason_code(validation))
-
     resolved_threshold = clamp_large_search_threshold(_coerce_threshold(body))
-    preflight_options = replace(
-        body.to_options(allow_large_search=False, estimate_only=True, large_search_threshold=resolved_threshold),
-        large_search_threshold=resolved_threshold,
-        allow_large_search=False,
-        estimate_only=True,
+    estimate = project_executor_result(
+        _normalize_tool_result(
+            execute_search(
+                db,
+                body,
+                option_overrides={
+                    "large_search_threshold": resolved_threshold,
+                    "allow_large_search": False,
+                    "estimate_only": True,
+                },
+            )
+        )
     )
-    estimate = project_executor_result(_normalize_tool_result(execute_search(db, preflight_options)))
     allowed, reasons, candidate_count = _preflight_allows_execution(estimate, resolved_threshold)
     if not allowed:
         payload, errors = _blocked_tool_payload(body, reasons)
@@ -218,8 +201,17 @@ def _execute_small_search(profile: str, body: SearchRequestBase) -> tuple[dict[s
             payload["would_exceed_threshold"] = True
         return payload, errors
 
-    execute_options = replace(preflight_options, estimate_only=False, allow_large_search=False, large_search_threshold=resolved_threshold)
-    result = _normalize_tool_result(execute_search(db, execute_options))
+    result = _normalize_tool_result(
+        execute_search(
+            db,
+            body,
+            option_overrides={
+                "large_search_threshold": resolved_threshold,
+                "allow_large_search": False,
+                "estimate_only": False,
+            },
+        )
+    )
     result["preflight"] = {
         "status": estimate.get("status"),
         "candidate_count_estimate": candidate_count,
@@ -229,12 +221,8 @@ def _execute_small_search(profile: str, body: SearchRequestBase) -> tuple[dict[s
     return result, _result_errors(result)
 
 
-def _validate_tool_request(body: SearchRequestBase, capability: dict[str, Any] | None) -> list[dict[str, str]]:
-    return validate_search_request(body, capability)
-
-
 def _blocked_tool_payload(
-    body: SearchRequestBase,
+    body: SearchRequestCommon,
     reasons: list[str],
     *,
     code: str = "invalid_request",
@@ -263,7 +251,7 @@ def _blocked_tool_payload(
 
 def _validation_error_payload(exc: RequestValidationError) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     reasons = _validation_error_messages(exc)
-    return _blocked_tool_payload(SearchRequestBase(), reasons, code="invalid_request")
+    return _blocked_tool_payload(SearchRequestCommon(), reasons, code="invalid_request")
 
 
 def _validation_error_messages(exc: RequestValidationError) -> list[str]:
@@ -284,28 +272,10 @@ def _normalize_tool_result(result: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def _reason_messages(errors: list[dict[str, Any]]) -> list[str]:
-    messages: list[str] = []
-    for error in errors:
-        if isinstance(error, dict):
-            message = error.get("message")
-            if isinstance(message, str) and message.strip():
-                messages.append(message.strip())
-        elif isinstance(error, str) and error.strip():
-            messages.append(error.strip())
-    return messages
-
-
-def _reason_code(errors: list[dict[str, Any]]) -> str:
-    for error in errors:
-        if isinstance(error, dict):
-            code = error.get("code")
-            if isinstance(code, str) and code.strip():
-                return code.strip()
-    return "invalid_request"
-
-
 def _result_errors(result: dict[str, Any]) -> list[dict[str, Any]]:
+    validation_errors = result.get("validation_errors")
+    if isinstance(validation_errors, list) and validation_errors:
+        return [dict(error) for error in validation_errors if isinstance(error, dict)]
     status = str(result.get("status") or "").strip().lower()
     if status == "ok":
         return []
@@ -316,16 +286,6 @@ def _result_errors(result: dict[str, Any]) -> list[dict[str, Any]]:
     return [{"code": code, "message": reason} for reason in reasons]
 
 
-def _non_executable_tool_payload(body: SearchRequestBase, capability: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    search_id = (body.search_id or body.search_mode or "unknown_search").strip() or "unknown_search"
-    execution_state = capability.get("execution_state") or "not_implemented"
-    execution_reason = capability.get("execution_reason") or f"Search mode {search_id} is not executable in Track A"
-    payload, errors = _blocked_tool_payload(body, [execution_reason], code="search_mode_not_executable")
-    payload["execution_state"] = execution_state
-    payload["execution_reason"] = execution_reason
-    return payload, errors
-
-
 def _tool_mode_info(capability: dict[str, Any]) -> dict[str, Any]:
     request_contract = capability.get("request_contract") or {}
     tool_request_contract = {
@@ -333,7 +293,9 @@ def _tool_mode_info(capability: dict[str, Any]) -> dict[str, Any]:
         "common_request_options": request_contract.get("common_request_options", []),
         "mode_specific_options": request_contract.get("mode_specific_options", []),
         "request_options": request_contract.get("request_options", []),
+        "required_request_options": request_contract.get("required_request_options", []),
         "anchor_input": request_contract.get("anchor_input", {"required": False, "one_of": []}),
+        "requires_candidate_limit": request_contract.get("requires_candidate_limit", False),
         "hard_caps": request_contract.get("hard_caps", {}),
         "read_only": request_contract.get("read_only", True),
     }
@@ -357,7 +319,7 @@ def _suggestions_from_reasons(reasons: list[str]) -> list[str]:
     combined = " ".join(reasons).lower()
     suggestions: list[str] = []
     if "anchor" in combined:
-        suggestions.append("Provide anchor_file_id or anchor_path.")
+        suggestions.append("Provide anchor_file_id.")
     if any(token in combined for token in ("root", "path", "folder")):
         suggestions.append("Narrow by root, path, or folder criteria.")
     if any(token in combined for token in ("tag", "large_search_threshold", "candidate")):
@@ -470,11 +432,11 @@ def _validate_origin(value: str) -> str:
     return candidate
 
 
-def _coerce_threshold(body: SearchRequestBase) -> int | None:
+def _coerce_threshold(body: SearchRequestCommon) -> int | None:
     return getattr(body, "large_search_threshold", None)
 
 
-def _normalized_criteria(body: SearchRequestBase) -> dict[str, Any]:
+def _normalized_criteria(body: SearchRequestCommon) -> dict[str, Any]:
     roots = [*(body.root_ids or [])]
     if body.root_id:
         roots.append(body.root_id)

@@ -291,6 +291,13 @@ def search_manifest_to_html(
             ".annotation-field{display:grid;grid-template-columns:110px minmax(120px,1fr);align-items:center;gap:6px}"
             ".annotation-field input[type=text]{width:100%;box-sizing:border-box}"
         )
+    blocked_reasons = [str(reason) for reason in manifest.get("blocked_reasons") or () if str(reason).strip()]
+    validation_summary = "".join(f"<li>{_esc(reason)}</li>" for reason in blocked_reasons)
+    validation_section = (
+        f"<h2>Blocked</h2><ul class='warn'>{validation_summary}</ul>"
+        if validation_summary
+        else ""
+    )
     return (
         "<!doctype html><html><head><meta charset='utf-8'>"
         f"<title>{_esc(title)}</title>"
@@ -319,6 +326,7 @@ def search_manifest_to_html(
         f"<tr><th>scanned</th><td>{_esc(manifest.get('scanned'))}</td></tr>"
         f"<tr><th>safety</th><td>{_esc(safety_text)}</td></tr>"
         "</tbody></table>"
+        f"{validation_section}"
         "<h2>Parameters</h2>"
         f"<pre>{_esc(parameters)}</pre>"
         "<h2>Results</h2>"
