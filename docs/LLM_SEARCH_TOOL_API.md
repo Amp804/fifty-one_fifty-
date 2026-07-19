@@ -88,6 +88,8 @@ Preview status is reported separately from search status:
 
 When a review page exists, the response adds `preview_requested`, `preview_status`, `preview_result_count`, `preview_thumbnail_count`, and `review_url`. The URL is validated as explicit loopback HTTP and contains only the unpredictable preview identifier. Preview counts never exceed the execute-small result cap of 25 and do not change `returned`, `scanned`, or the search result rows.
 
+Every registered preview has a fixed 15-minute TTL. The active registry is capped at 32 previews. These values are server policy and are not caller-controlled fields in the OpenAPI request. Expiration is not sliding: opening HTML or a JPEG does not extend the deadline. Expired and unknown tokens both return the same safe `404 Preview not found` response and do not reveal artifact-path state.
+
 Only the nine callable execution modes are exposed as tool-callable modes:
 
 - `global_image_similarity_search`
@@ -126,7 +128,11 @@ Context uses the same projection boundary. It retains the nine callable modes, d
 
 The preview implementation reuses the existing Track A `attach_search_thumbnails()` and `search_manifest_to_html()` pipeline. Thumbnail generation operates on a transient internal manifest containing database-resolved source paths. The persisted HTML is rendered from a second allowlisted manifest containing only file IDs, logical roots, safe relative paths, approved metadata, and token-relative thumbnail links. Absolute source paths, the thumbnail directory, decoder exception text, and raw executor metadata are not written to the HTML.
 
-Artifacts live under the ignored repo-local path `reports/llm_search_previews/{preview_id}/`: `review.html` plus derivative JPEG files beneath `thumbnails/`. They are not SQLite truth and are not automatically deleted. Tokens are registered only for the current tool-server process, so artifacts from an earlier process are not automatically re-served after restart. Operators may remove old preview directories while the server is stopped.
+Artifacts live under the ignored repo-local path `reports/llm_search_previews/{preview_id}/`: `review.html` plus derivative JPEG files beneath `thumbnails/`. They are not SQLite truth. Maintenance runs at store startup, preview registration, and every HTML/JPEG lookup. It removes expired registrations first; if the 32-preview cap is still full, it evicts the oldest registration deterministically before registering the new preview. Expired or evicted artifact directories are removed automatically. A startup/maintenance sweep also removes unregistered 48-hex preview directories whose filesystem age exceeds the TTL, covering artifacts left by an earlier process.
+
+Registry mutation, maintenance, cleanup, and response-file reads share one re-entrant lock. Artifact generation occurs outside that lock and registration is atomic after generation, so a cleanup cannot remove a registered artifact while another request is reading it. This bounds active memory registrations without serializing image decoding.
+
+Cleanup accepts only internally generated direct children of the configured preview root whose names match the 48-hex token format. It rejects relative paths, dot/traversal segments, parents, siblings, arbitrary absolute targets, unresolved containment, and any symlink or Windows reparse point in the candidate tree. The target is resolved and proven to be a direct child before recursive removal. No HTTP or tool request supplies a cleanup path. Cleanup failures fail closed, increment an internal failure count, and emit a generic warning without a path; they do not change successful search or preview-generation responses. A refused orphan may require operator investigation because containment safety takes precedence over deletion.
 
 ## Safety rules
 
@@ -140,7 +146,8 @@ Artifacts live under the ignored repo-local path `reports/llm_search_previews/{p
 - Body-crop estimates remain count-only and report `would_run=false` for an impossible result window, so execute-small stops after preflight without fetching candidate rows.
 - Race, ethnicity, age, identity, NSFW, watermark, country, and style criteria may only use existing user-provided metadata, tags, paths, folders, or stored evidence.
 - The preview routes serve only generated derivative thumbnails; they do not serve original images, unrestricted downloads, arbitrary paths, or file URIs.
-- Preview HTML and JPEG responses use no-store/nosniff headers; review HTML also uses a restrictive content-security policy.
+- Preview HTML and JPEG responses set `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`. Review HTML also sets `Content-Security-Policy: default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'self'`.
+- Operator-visible paths, filenames, reasons, and approved metadata are HTML-escaped at rendering time even though they came through the SQLite-backed projection.
 
 ## Browser and deployment notes
 

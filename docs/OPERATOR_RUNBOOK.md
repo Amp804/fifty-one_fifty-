@@ -147,7 +147,9 @@ reports\llm_search_previews\{48-character-preview-id}\review.html
 reports\llm_search_previews\{48-character-preview-id}\thumbnails\*.jpg
 ```
 
-The entire `reports\` tree is gitignored. Artifacts remain until the operator removes them; stop the tool server before cleanup. The in-memory token registry is process-scoped, so restarting the server makes old token URLs unavailable even if their ignored artifacts remain on disk. Remote access, authentication, full-resolution viewing, original downloads, and provider-specific inline rendering are not implemented.
+The entire `reports\` tree is gitignored. Each preview expires 15 minutes after registration and opening it does not extend that deadline. The server keeps at most 32 active previews. Startup, creation, and HTML/JPEG retrieval trigger maintenance: expired registrations are removed first, then the oldest active preview is evicted if the cap is still full. Expired, evicted, and stale prior-process token directories are removed automatically when containment beneath `reports\llm_search_previews` can be proven. Expired and unknown URLs return the same safe 404.
+
+Cleanup never accepts an operator or model path. It removes only direct 48-hex token directories after resolving containment and rejecting traversal, symlink, or Windows reparse-point trees. Cleanup failures are logged without paths and do not change the search response; a refused orphan should be investigated while the server is stopped. HTML and JPEG responses disable caching and referrers and prevent MIME sniffing; HTML additionally permits only same-origin thumbnail images and inline report styling through a restrictive CSP with `frame-ancestors 'self'`. Remote access, authentication, full-resolution viewing, original downloads, and provider-specific inline rendering are not implemented.
 
 ## Search now
 

@@ -4,19 +4,24 @@ import argparse
 import ipaddress
 import os
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 from urllib.parse import urlparse
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from library_manager.api.deps import get_db
 from library_manager.api.envelope import envelope
 from library_manager.config import REPO_ROOT, load_config
-from library_manager.llm_search_preview import SearchPreviewStore, validate_loopback_base_url
+from library_manager.llm_search_preview import (
+    DEFAULT_MAX_ACTIVE_PREVIEWS,
+    DEFAULT_PREVIEW_TTL_SECONDS,
+    SearchPreviewStore,
+    validate_loopback_base_url,
+)
 from library_manager.llm_tool_projection import project_executor_result, project_tool_response
 from library_manager.search_capabilities import search_capability_registry, search_request_contract
 from library_manager.search_execution import execute_search
@@ -42,12 +47,20 @@ def create_app(
     preview_root: Path | None = None,
     approved_reports_root: Path | None = None,
     preview_base_url: str | None = None,
+    preview_ttl_seconds: float = DEFAULT_PREVIEW_TTL_SECONDS,
+    preview_max_active: int = DEFAULT_MAX_ACTIVE_PREVIEWS,
+    preview_clock: Callable[[], float] | None = None,
+    preview_wall_clock: Callable[[], float] | None = None,
 ) -> FastAPI:
     selected_profile = _resolve_profile(profile)
     approved_root = Path(approved_reports_root or (REPO_ROOT / "reports"))
     preview_store = SearchPreviewStore(
         Path(preview_root or DEFAULT_PREVIEW_ROOT),
         approved_reports_root=approved_root,
+        ttl_seconds=preview_ttl_seconds,
+        max_active=preview_max_active,
+        clock=preview_clock,
+        wall_clock=preview_wall_clock,
     )
     resolved_preview_base_url = validate_loopback_base_url(
         preview_base_url or _loopback_base_url(_resolve_host(), _resolve_port())
@@ -59,6 +72,7 @@ def create_app(
         docs_url=None,
         redoc_url=None,
     )
+    app.state.preview_store = preview_store
     origins = _resolve_allowed_origins(allowed_origins)
     if origins:
         app.add_middleware(
@@ -95,27 +109,24 @@ def create_app(
 
     @app.get("/tools/library-search/previews/{preview_id}/", include_in_schema=False)
     def library_search_preview(preview_id: str):
-        artifact = preview_store.get(preview_id)
-        if artifact is None or not artifact.report_path.is_file():
+        content = preview_store.read_report(preview_id)
+        if content is None:
             raise HTTPException(status_code=404, detail="Preview not found")
         return HTMLResponse(
-            artifact.report_path.read_text(encoding="utf-8"),
+            content,
             headers=_preview_headers(content_security_policy=True),
         )
 
     @app.get("/tools/library-search/previews/{preview_id}/thumbnail/{position}", include_in_schema=False)
     def library_search_preview_thumbnail(preview_id: str, position: str):
-        artifact = preview_store.get(preview_id)
         if not position.isascii() or not position.isdigit() or str(int(position)) != position:
             raise HTTPException(status_code=404, detail="Preview thumbnail not found")
         row_position = int(position)
-        if artifact is None or row_position < 1 or row_position > len(artifact.thumbnail_paths):
+        content = preview_store.read_thumbnail(preview_id, row_position)
+        if content is None:
             raise HTTPException(status_code=404, detail="Preview thumbnail not found")
-        thumbnail_path = artifact.thumbnail_paths[row_position - 1]
-        if thumbnail_path is None or not thumbnail_path.is_file():
-            raise HTTPException(status_code=404, detail="Preview thumbnail not found")
-        return FileResponse(
-            thumbnail_path,
+        return Response(
+            content=content,
             media_type="image/jpeg",
             headers=_preview_headers(content_security_policy=False),
         )

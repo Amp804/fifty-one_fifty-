@@ -96,7 +96,7 @@ python tools\run_search_capability.py body_crop_candidate_search --profile produ
 
 For rows with bbox metadata, thumbnail generation prefers the clamped bbox region. If the bbox is invalid, it falls back to a whole-image thumbnail and records that fallback in the HTML report. The report uses relative links to generated thumbnail files and never embeds base64 image data or uses source image paths as image sources. Thumbnails are written only under the selected thumbnail directory and should stay in ignored report folders.
 
-LLM previews use the same crop/thumbnail behavior but force artifacts beneath `reports\llm_search_previews\{preview_id}`. Their review renderer receives only projected rows, so unlike local operator exports it does not display physical source paths or an absolute thumbnail directory. The hidden retrieval routes use only a request token plus bounded row position and never rerun or broaden the search.
+LLM previews use the same crop/thumbnail behavior but force artifacts beneath `reports\llm_search_previews\{preview_id}`. Their review renderer receives only projected rows, so unlike local operator exports it does not display physical source paths or an absolute thumbnail directory. The hidden retrieval routes use only a request token plus bounded row position and never rerun or broaden the search. Preview lifecycle policy is fixed at a 15-minute TTL and 32 active registrations; lazy maintenance on startup, registration, and retrieval expires or oldest-first evicts entries and safely removes only containment-proven token directories.
 
 HTML reports can also opt into static browser-side review controls:
 
