@@ -28,6 +28,7 @@ Then choose only task-specific documents from this index.
 - `docs/FIFTYONE_PHASE_2.md`: read-only FiftyOne plugin scaffold status.
 - `docs/BUILD_AND_DISTRIBUTION.md`: GitHub Actions CI, portable Windows artifact, and packaging safety.
 - `docs/ROOT_CONFIGURATION.md`: external local config and stable logical root operations.
+- `src/library_manager/root_resolution.py`: canonical read-only mapping between durable logical IDs, display names, internal SQLite root names, and current filesystem locations.
 
 ## Face Search And Review
 

@@ -82,7 +82,7 @@ class RelocationPreflightTests(unittest.TestCase):
                 sample_limit=10,
                 filesystem_check_limit=10,
             )
-        self.assertEqual(inventory["status"], "ok")
+        self.assertEqual(inventory["status"], "partially_available")
         self.assertTrue(inventory["read_only"])
         self.assertFalse(inventory["database_written"])
         self.assertFalse(inventory["source_files_written"])
@@ -106,6 +106,7 @@ class RelocationPreflightTests(unittest.TestCase):
         self.assertTrue(any("invalid or failed validation" in warning.lower() for warning in inventory["warnings"]))
         self.assertTrue(any("orphan" in warning.lower() for warning in inventory["warnings"]))
         self.assertTrue(any("double count" in warning.lower() for warning in inventory["warnings"]))
+        self.assertTrue(any("no unambiguous sqlite mapping" in warning.lower() for warning in inventory["warnings"]))
         self.assertEqual(inventory["suggestions"], ["Use the most specific configured child root as the relocation unit whenever a parent contains it."])
         ig_summary = next(row for row in inventory["root_summaries"] if row["root_id"] == "ig")
         self.assertEqual(ig_summary["exact_hash_valid_count"], 1)

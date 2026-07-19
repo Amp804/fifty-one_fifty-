@@ -6,6 +6,12 @@ Phase 2 and PR #22 add read-only/proposal-only relocation contracts. No files we
 
 Absolute paths and drive letters are operational configuration only. A future SSD relocation must preserve stable IDs, relative paths, embeddings, identities, aliases, exclusions, tags, duplicate relationships, model outputs, captions, datasets, reviews, tombstones, and history.
 
+## Canonical Root Contract
+
+`root_id` is the durable logical identity. The configured display name is presentation only, `database_root_name` is the internal value used by registered SQLite file rows, and the configured filesystem root is the current replaceable location. The shared resolver accepts an exact configured `root_id` or an unambiguous configured display-name alias. Configuration may declare the intended `database_root_name`, but only current `roots`, `logical_roots`, or `files.root_name` evidence proves that mapping for database-scoped work. Unknown, ambiguous, conflicting, misspelled, or otherwise unproven mappings block rather than guessing.
+
+Changing a configured path from one drive to another does not change `root_id` or the intended `database_root_name`. A correct explicit mapping remains relocation-stable when the configured path no longer matches historical SQLite path evidence because the database name itself remains observable in SQLite. An explicit typo is not proof and blocks with `unproven_database_root`. This PR does not edit local production configuration or production rows.
+
 ## Fixture Tables
 
 The synthetic fixture now includes:
@@ -28,6 +34,7 @@ It reports:
 - valid, invalid, missing, and orphan hash evidence;
 - bounded source and destination filesystem samples;
 - sampled versus complete source, collision, and destination-validation state so lower bounds are never mistaken for complete totals.
+- durable logical root ID, display name, internal database root name, current configured location, proposed location, and whether the proposal is location-only with identity preserved.
 
 The service is still proposal-only. It does not copy, move, rename, or rewrite files, and it does not update root ownership.
 

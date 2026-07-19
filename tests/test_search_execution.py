@@ -57,6 +57,19 @@ class SearchExecutionTests(unittest.TestCase):
                         "fixture_path": str(self.db_path),
                     },
                     "paths": {"reports_dir": str(Path(self.tmp.name) / "reports")},
+                    "library_roots": [
+                        {
+                            "root_id": root_id,
+                            "name": root_id,
+                            "database_root_name": root_id,
+                            "path": f"G:\\fixture\\{root_id}",
+                            "enabled": True,
+                            "order": index,
+                        }
+                        for index, root_id in enumerate(
+                            ("ig", "decided", "erome2", "erome_new", "big_dataset_good_Copy")
+                        )
+                    ],
                 }
             ),
             encoding="utf-8",

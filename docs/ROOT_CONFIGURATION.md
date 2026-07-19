@@ -101,3 +101,11 @@ underlying operation logic is GUI-independent and covered by tests.
 
 Relocation preview remains read-only and does not apply path changes to
 production.
+
+## Database Root Mapping
+
+Each configured root may include an optional `database_root_name`. `root_id` remains the durable identity, `name` remains display-only, `path` is the current replaceable filesystem location, and `database_root_name` is the internal value used by registered SQLite file rows. The CLI supports `--database-root-name` on `add` and `edit`.
+
+Configuration declares the intended mapping; it does not prove that the named root exists in the active SQLite database. The canonical resolver accepts a configured `database_root_name` for database-scoped work only when that exact name is observed in current `roots`, `logical_roots`, or `files.root_name` evidence. When the field is absent, the resolver accepts only one unambiguous mapping inferred from current SQLite root ID/name/path evidence. Ambiguous, missing, or misspelled configured mappings block database-scoped work with `unproven_database_root` before scanning, scoring, hashing, relocation destination validation, or controlled writes.
+
+`GET /roots` may still show an unproven configured declaration for operator correction, but reports `database_mapping_proven=false`, `status=partially_available`, and no executable `database_root_name`. Set and verify an explicit mapping before a drive relocation makes historical path evidence unavailable; do not guess or automatically rewrite production configuration.

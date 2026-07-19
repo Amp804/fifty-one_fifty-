@@ -13,6 +13,7 @@ The repository and live SQLite schema are the sources of truth. Before using a w
 - Never edit production SQLite with an ad hoc SQL client.
 - Never move, rename, delete, or rewrite source images through these commands.
 - Always use the most specific configured logical root.
+- Treat `root_id` as durable identity, configured `database_root_name` as mapping intent, an observed/proven SQLite root name as the executable database mapping, display name as presentation, and the configured path as a replaceable location.
 - Preflight and dry-run results must be reviewed before any apply command.
 - Stop the local API before a controlled CLI write so no other request can race the operation.
 - Back up SQLite before a controlled production write.
@@ -57,6 +58,8 @@ Current configured roots:
 | `erome_new` | incoming EroMe stage | `G:\photo_data\working_sets\new_set\1 erome new` |
 
 Use the most specific root. For example, use `erome_new` for a folder beneath Erome New instead of registering it under `working_sets`.
+
+The current production SQLite evidence proves one database root name for `ig`, `decided_good`, `decided_people`, `erome2`, and `erome_new`; each currently equals its logical ID. `working_sets` is configured as a broad physical root but has no registered `roots`/`files.root_name` mapping, so database-scoped requests for it now fail closed. Do not add a mapping merely to suppress that block; record an explicit `database_root_name` only when the intended SQLite identity is reviewed and already observable in the active database. A future drive move changes only the configured path and operator-selected destination.
 
 ## Update the local repository
 

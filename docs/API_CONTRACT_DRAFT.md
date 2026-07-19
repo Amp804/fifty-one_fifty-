@@ -63,12 +63,16 @@ Every file or location response should prefer logical path data:
 ```json
 {
   "root_id": "ig",
-  "root_name": "ig",
+  "logical_root_id": "ig",
+  "display_name": "Instagram Library",
+  "database_root_name": "instagram_registered",
   "relative_path": "joialexandri/image001.jpg",
   "absolute_path": "G:\\photo_data\\working_sets\\ig\\joialexandri\\image001.jpg",
   "display_path": "ig:joialexandri/image001.jpg"
 }
 ```
+
+The normal local operator API may expose the internal `database_root_name` where operationally useful. It is distinct from durable `logical_root_id`, display name, configured mapping intent, and current filesystem location. Explicit configuration declares the intended mapping, while current `roots`, `logical_roots`, or `files.root_name` evidence proves it for database-scoped operations. The shared read-only resolver fails closed on unknown, ambiguous, disabled-for-ingestion, misspelled, or unproven mappings. Physical relocation updates location/configuration later; it must not mint a new logical root identity.
 
 `absolute_path` is operational evidence, not identity.
 

@@ -28,6 +28,8 @@ Supported request fields:
 
 The API rejects arbitrary absolute paths, UNC paths, traversal, and scopes that escape the configured root.
 
+`root_id` is resolved through the canonical logical-root resolver. Filesystem discovery uses the configured current location, while SQLite lookups use the separately resolved and currently proven `database_root_name`. Configuration declares the intended database name, but matching `roots`, `logical_roots`, or `files.root_name` evidence proves it. Display names and physical paths are never substituted for database identity. Unknown, ambiguous, disabled, or unproven mappings block before filesystem discovery.
+
 Root-relative scopes are literal path values, not SQL `LIKE` expressions. `_`, `%`, and the selected SQL escape character have no wildcard meaning. A recursive scope includes the exact stored path and descendants separated by `\` or `/`; it does not include names that merely share the same text prefix. For example, `120901_` includes `120901_\image.jpg` but not `120901A\image.jpg` or `1209011\image.jpg`. Filesystem discovery and SQLite missing-file assessment enforce that same intended directory boundary.
 
 This contract preserves the repository's current Windows-oriented root-relative representation and its existing slash/backslash compatibility. It does not redefine Windows case folding, Unicode normalization, or long-term path identity.

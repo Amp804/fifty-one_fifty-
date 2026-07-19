@@ -16,6 +16,7 @@ from unittest import mock
 from fastapi.testclient import TestClient
 
 from library_manager.api.app import create_app
+from library_manager.config import AppConfig
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.ingestion_preflight import (
     IngestionPreflightRequest,
@@ -818,7 +819,8 @@ class IngestionPreflightTests(unittest.TestCase):
                         "library_roots": [
                             {
                                 "root_id": "ingest_alias",
-                                "name": "ingest_root",
+                                "name": "Ingestion Display",
+                                "database_root_name": "ingest_root",
                                 "path": str(self.root),
                                 "role": "library",
                                 "enabled": True,
@@ -832,7 +834,10 @@ class IngestionPreflightTests(unittest.TestCase):
             previous = os.environ.get("LIBRARY_MANAGER_CONFIG")
             os.environ["LIBRARY_MANAGER_CONFIG"] = str(config_path)
             try:
-                service = IngestionPreflightService(ReadOnlySQLite(db_path), config=self._config_with_root("ingest_alias", "ingest_root"))
+                service = IngestionPreflightService(
+                    ReadOnlySQLite(db_path),
+                    config=self._config_with_root("ingest_alias", "Ingestion Display"),
+                )
                 result = service.preflight(
                     IngestionPreflightRequest(profile="fixture", root_id="ingest_alias", compute_hashes=False)
                 )
@@ -842,6 +847,7 @@ class IngestionPreflightTests(unittest.TestCase):
                 else:
                     os.environ["LIBRARY_MANAGER_CONFIG"] = previous
             self.assertEqual(result["requested_root_id"], "ingest_alias")
+            self.assertEqual(result["logical_root_id"], "ingest_alias")
             self.assertEqual(result["resolved_root_name"], "ingest_root")
             self.assertEqual(result["root_name"], "ingest_root")
             self.assertGreater(result["discovered_count"], 0)
@@ -919,6 +925,53 @@ class IngestionPreflightTests(unittest.TestCase):
             IngestionPreflightRequest(profile="fixture", root_id="ingest_root", relative_path=r"C:\escape").normalized()
         with self.assertRaises(ValueError):
             IngestionPreflightRequest(profile="fixture", root_id="ingest_root", relative_path=r"\\server\share").normalized()
+
+    def test_disabled_root_blocks_before_filesystem_discovery(self) -> None:
+        config = AppConfig.from_dict(
+            {
+                **self._config().to_dict(),
+                "library_roots": [
+                    {
+                        **self._config().library_roots[0].to_dict(),
+                        "enabled": False,
+                    }
+                ],
+            }
+        )
+        service = IngestionPreflightService(ReadOnlySQLite(self.db_path), config=config)
+        with mock.patch.object(
+            service,
+            "_iter_discovered_files",
+            side_effect=AssertionError("disabled root reached filesystem discovery"),
+        ):
+            result = service.preflight(IngestionPreflightRequest(profile="fixture", root_id="ingest_root"))
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["discovered_count"], 0)
+        self.assertFalse(result["database_written"])
+
+    def test_unproven_explicit_database_root_blocks_before_filesystem_discovery(self) -> None:
+        config = AppConfig.from_dict(
+            {
+                **self._config().to_dict(),
+                "library_roots": [
+                    {
+                        **self._config().library_roots[0].to_dict(),
+                        "database_root_name": "ingest_rooot",
+                    }
+                ],
+            }
+        )
+        service = IngestionPreflightService(ReadOnlySQLite(self.db_path), config=config)
+        with mock.patch.object(
+            service,
+            "_iter_discovered_files",
+            side_effect=AssertionError("unproven root reached filesystem discovery"),
+        ):
+            result = service.preflight(IngestionPreflightRequest(profile="fixture", root_id="ingest_root"))
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["validation_errors"][0]["code"], "unproven_database_root")
+        self.assertEqual(result["discovered_count"], 0)
+        self.assertFalse(result["database_written"])
 
     def test_symlink_escape_is_skipped_conservatively_where_testable(self) -> None:
         class FakeEntry:
@@ -1016,11 +1069,10 @@ class IngestionPreflightTests(unittest.TestCase):
             ],
             "providers": [],
         }
-        from library_manager.config import AppConfig
-
         return AppConfig.from_dict(payload)
 
     def _seed_db(self) -> None:
+        self.config_path.write_text(json.dumps(self._config().to_dict()), encoding="utf-8")
         keep_path = self.root / "keep.jpg"
         changed_path = self.root / "changed.jpg"
         ambiguous_path = self.root / "ambiguous.jpg"
@@ -1242,6 +1294,7 @@ class IngestionPreflightTests(unittest.TestCase):
                 {
                     "root_id": root_id,
                     "name": root_name,
+                    "database_root_name": "ingest_root",
                     "path": str(self.root),
                     "role": "library",
                     "enabled": True,

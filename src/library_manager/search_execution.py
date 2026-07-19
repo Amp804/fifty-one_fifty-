@@ -63,6 +63,8 @@ class SearchExecutionOptions:
     anchor_file_id: int | None = None
     anchor_path: str | None = None
     root_ids: tuple[str, ...] = ()
+    database_root_names: tuple[str, ...] = ()
+    root_identity_map: tuple[tuple[str, str], ...] = ()
     path_filter: str | None = None
     folder_filter: str | None = None
     include_tags: tuple[str, ...] = ()
@@ -105,6 +107,18 @@ class SearchExecutionOptions:
                 if (normalized := str(raw).strip())
             )
         )
+        database_root_names = tuple(
+            dict.fromkeys(
+                normalized
+                for raw in self.database_root_names
+                if (normalized := str(raw).strip())
+            )
+        )
+        root_identity_map = tuple(
+            (str(database_name).strip(), str(logical_id).strip())
+            for database_name, logical_id in self.root_identity_map
+            if str(database_name).strip() and str(logical_id).strip()
+        )
         region_types = tuple(
             dict.fromkeys(
                 part.strip()
@@ -122,6 +136,8 @@ class SearchExecutionOptions:
             anchor_file_id=self.anchor_file_id,
             anchor_path=anchor_path or None,
             root_ids=root_ids,
+            database_root_names=database_root_names,
+            root_identity_map=root_identity_map,
             path_filter=path_filter or None,
             folder_filter=folder_filter or None,
             include_tags=include_tags,
@@ -268,6 +284,7 @@ def execute_search(
         result = _validation_block(decision.options, decision.capability, decision.errors)
     else:
         result = _execute_search_impl(db, decision.options, decision.capability)
+    _apply_root_identity(result, decision.options)
     result = _ensure_response_defaults(result)
     timing_ms = dict(result.get("timing_ms") or {})
     timing_ms["total"] = (perf_counter() - started_at) * 1000.0
@@ -1132,9 +1149,9 @@ def _tag_seed_files(db: ReadOnlySQLite, seed_tag: str, source: dict[str, str], *
 
 def _append_file_filters(where: list[str], params: list[Any], opts: SearchExecutionOptions, file_alias: str) -> None:
     if opts.root_ids:
-        placeholders = ",".join("?" for _ in opts.root_ids)
+        placeholders = ",".join("?" for _ in opts.database_root_names)
         where.append(f"{file_alias}.root_name IN ({placeholders})")
-        params.extend(opts.root_ids)
+        params.extend(opts.database_root_names)
     if opts.path_filter:
         where.append(f"{file_alias}.relative_path LIKE ?")
         params.append(f"%{opts.path_filter}%")
@@ -1341,8 +1358,26 @@ def _validation_block(
 
 def _public_options(opts: SearchExecutionOptions) -> dict[str, Any]:
     payload = asdict(opts)
+    payload.pop("database_root_names", None)
+    payload.pop("root_identity_map", None)
     payload["root_ids"] = list(opts.root_ids)
     return payload
+
+
+def _apply_root_identity(result: dict[str, Any], opts: SearchExecutionOptions) -> None:
+    root_map = dict(opts.root_identity_map)
+    rows = list(result.get("results") or [])
+    anchor = result.get("anchor")
+    if isinstance(anchor, dict):
+        rows.append(anchor)
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        database_root_name = str(row.get("root_name") or "").strip() or None
+        logical_root_id = root_map.get(database_root_name or "")
+        row["database_root_name"] = database_root_name
+        row["logical_root_id"] = logical_root_id
+        row["root_id"] = logical_root_id
 
 
 def _ensure_response_defaults(result: dict[str, Any]) -> dict[str, Any]:
