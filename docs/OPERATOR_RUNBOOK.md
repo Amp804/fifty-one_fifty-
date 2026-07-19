@@ -520,6 +520,25 @@ Registration and exact hashing do not provide:
 
 Those stages must be planned from actual missing artifact evidence. Do not mark every model as pending blindly, and do not schedule pose processing from the legacy `missing_pose_summary` label.
 
+## Read-only model capability inventory
+
+Inventory external scripts and model artifacts without running them:
+
+```powershell
+$env:PYTHONPATH = "<repo_root>\src"
+python tools\inventory_model_pipeline.py `
+    --profile production `
+    --scripts-root "<scripts_root>" `
+    --pose-pipeline-root "<pose_pipeline_root>" `
+    --hf-cache-root "<hf_cache_root>" `
+    --latest-file-limit 25 `
+    --output "reports\model_pipeline_inventory\current_capability_inventory.md" `
+    --json-output "reports\model_pipeline_inventory\current_capability_inventory.json" `
+    --summary
+```
+
+The roots must be explicit; the inventory never searches the containing drive. The database opens read-only with `query_only` enabled, newest files are selected deterministically by descending file ID, and the scanner only parses/hashes files for classification and duplicate evidence. It does not import scripts, load models, decode images, or invoke subprocesses. Treat `unsafe_direct_writer`, `producer_present_storage_missing`, and `ready_for_reviewed_adapter` as review findings, not run authorization. Pose remains `historical_quarantined` and is not a new-file stage.
+
 ## Drive relocation warning
 
 Do not move the registered image library merely by changing drive letters or editing absolute paths. The intended sequence is:
