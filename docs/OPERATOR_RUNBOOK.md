@@ -528,7 +528,7 @@ Inventory external scripts and model artifacts without running them:
 $env:PYTHONPATH = "<repo_root>\src"
 python tools\inventory_model_pipeline.py `
     --profile production `
-    --scripts-root "<scripts_root>" `
+    --scripts-root "<library_index_scripts_root>" `
     --pose-pipeline-root "<pose_pipeline_root>" `
     --hf-cache-root "<hf_cache_root>" `
     --latest-file-limit 25 `
@@ -537,7 +537,7 @@ python tools\inventory_model_pipeline.py `
     --summary
 ```
 
-The roots must be explicit; the inventory never searches the containing drive. The database opens read-only with `query_only` enabled, newest files are selected deterministically by descending file ID, and the scanner only parses/hashes files for classification and duplicate evidence. It does not import scripts, load models, decode images, or invoke subprocesses. Treat `unsafe_direct_writer`, `producer_present_storage_missing`, and `ready_for_reviewed_adapter` as review findings, not run authorization. Pose remains `historical_quarantined` and is not a new-file stage.
+The script root is the exact recursive boundary; parent/sibling script folders are not added. Every executable extension is inventoried, unknown executables are retained, and reference files remain keyword-filtered. Source reads are bounded. Model discovery reports `known_artifact_paths` because it is deliberately not exhaustive. The database opens read-only with `query_only` enabled, and newest files are selected deterministically by descending file ID. The scanner does not import scripts, load models, decode images, or invoke subprocesses. Only `valid_present` artifact evidence counts as completed; `row_present_unvalidated`, `missing`, and `unavailable` require review or work. Treat `unsafe_direct_writer`, `producer_present_storage_missing`, and `ready_for_reviewed_adapter` as review findings, not run authorization. Pose remains `historical_quarantined` and is not a new-file stage.
 
 ## Drive relocation warning
 

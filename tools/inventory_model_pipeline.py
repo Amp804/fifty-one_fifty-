@@ -98,19 +98,24 @@ def _summary_payload(inventory: dict[str, object], report_path: Path) -> dict[st
         "report_path": str(report_path),
         "script_count": script_inventory.get("counts", {}).get("total_count") if isinstance(script_inventory, dict) else None,
         "executable_script_count": script_inventory.get("counts", {}).get("executable_script_count") if isinstance(script_inventory, dict) else None,
+        "classified_executable_count": script_inventory.get("counts", {}).get("classified_executable_count") if isinstance(script_inventory, dict) else None,
+        "unknown_executable_count": script_inventory.get("counts", {}).get("unknown_executable_count") if isinstance(script_inventory, dict) else None,
         "documentation_count": script_inventory.get("counts", {}).get("documentation_count") if isinstance(script_inventory, dict) else None,
+        "reference_file_count": script_inventory.get("counts", {}).get("reference_file_count") if isinstance(script_inventory, dict) else None,
+        "excluded_file_count": script_inventory.get("counts", {}).get("excluded_file_count") if isinstance(script_inventory, dict) else None,
+        "unreadable_file_count": script_inventory.get("counts", {}).get("unreadable_file_count") if isinstance(script_inventory, dict) else None,
+        "direct_sqlite_writer_count": script_inventory.get("counts", {}).get("direct_sqlite_writer_count") if isinstance(script_inventory, dict) else None,
+        "source_mutator_count": script_inventory.get("counts", {}).get("source_mutator_count") if isinstance(script_inventory, dict) else None,
+        "unsafe_writer_or_source_mutator_count": script_inventory.get("counts", {}).get("unsafe_writer_or_source_mutator_count") if isinstance(script_inventory, dict) else None,
         "logical_capability_count": script_inventory.get("grouping", {}).get("logical_capability_count") if isinstance(script_inventory, dict) else None,
         "script_variant_count": script_inventory.get("grouping", {}).get("script_variant_count") if isinstance(script_inventory, dict) else None,
         "duplicate_script_group_count": script_inventory.get("grouping", {}).get("duplicate_script_group_count") if isinstance(script_inventory, dict) else None,
         "model_artifact_count": summary.get("artifact_file_count") if isinstance(summary, dict) else None,
+        "model_discovery_mode": model_inventory.get("discovery_mode") if isinstance(model_inventory, dict) else None,
         "unique_logical_model_count": summary.get("unique_logical_model_count") if isinstance(summary, dict) else None,
         "case_file_count": len((inventory.get("case_study") or {}).get("requested_file_ids", [])) if isinstance(inventory.get("case_study"), dict) else None,
         "case_selection_source": (inventory.get("case_study") or {}).get("selection_source") if isinstance(inventory.get("case_study"), dict) else None,
-        "unsafe_writer_count": sum(
-            1
-            for row in (script_inventory.get("entries", []) if isinstance(script_inventory, dict) else [])
-            if row.get("recommended_status") == "unsafe_direct_writer"
-        ),
+        "unsafe_writer_count": script_inventory.get("counts", {}).get("unsafe_writer_or_source_mutator_count") if isinstance(script_inventory, dict) else None,
         "hash_status": ((inventory.get("production_coverage") or {}).get("exact_hashes") or {}).get("status") if isinstance(inventory.get("production_coverage"), dict) else None,
         "gap_status": (inventory.get("processing_gap_logic") or {}).get("status") if isinstance(inventory.get("processing_gap_logic"), dict) else None,
     }
