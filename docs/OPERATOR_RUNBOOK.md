@@ -136,7 +136,20 @@ G:\Programs\stable-diffusion-webui-forge\venv\Scripts\python.exe -m library_mana
 
 Use `http://127.0.0.1:8001/openapi.json` or the `/tools/library-search/*` endpoints when connecting an OpenAPI-capable local client. Open WebUI, Ollama, and custom LLM-capable clients should connect only to this bounded tool server or, when they need broader read-only inspection, the normal read-only API. They must never connect to the writer application. Keep the LLM tool server bound to localhost unless a separate network and authentication review has been completed.
 
-Tool responses are a stable redacted projection rather than the detailed main operator response. They identify results with `file_id`, a logical-root label, and a lexically verified root-relative path when available; they never return physical filesystem paths, database/schema internals, profiles, or hidden search controls. The tool server does not serve source images. Any future preview or retrieval flow requires a separately reviewed safe boundary. Open WebUI, Ollama, OpenAI-compatible, MCP, and custom adapters remain replaceable clients of this provider-neutral contract.
+Tool responses are a stable redacted projection rather than the detailed main operator response. They identify results with `file_id`, a logical-root label, and a lexically verified root-relative path when available; they never return physical filesystem paths, database/schema internals, profiles, or hidden search controls. Open WebUI, Ollama, OpenAI-compatible, MCP, and custom adapters remain replaceable clients of this provider-neutral contract.
+
+For a bounded visual review, ask Open WebUI to include `"preview": true` in the `execute-small` request. The response keeps search `status` separate from `preview_status` and may add a loopback-only `review_url`. Open the URL directly if Open WebUI makes it clickable; otherwise copy the complete URL from the tool result into a browser on this machine. Open WebUI does not need to render the images inside chat.
+
+The review contains only that execution's projected rows and generated derivative thumbnails. It does not expose originals or accept path parameters. Artifacts are written to:
+
+```text
+reports\llm_search_previews\{48-character-preview-id}\review.html
+reports\llm_search_previews\{48-character-preview-id}\thumbnails\*.jpg
+```
+
+The entire `reports\` tree is gitignored. Each preview expires 15 minutes after registration and opening it does not extend that deadline. The server keeps at most 32 active previews. Startup, creation, and HTML/JPEG retrieval trigger maintenance: expired registrations are removed first, then the oldest active preview is evicted if the cap is still full. Expired, evicted, and stale prior-process token directories are removed automatically when containment beneath `reports\llm_search_previews` can be proven. Expired and unknown URLs return the same safe 404.
+
+Cleanup never accepts an operator or model path. It removes only direct 48-hex token directories after resolving containment and rejecting traversal, symlink, or Windows reparse-point trees. Cleanup failures are logged without paths and do not change the search response; a refused orphan should be investigated while the server is stopped. HTML and JPEG responses disable caching and referrers and prevent MIME sniffing; HTML additionally permits only same-origin thumbnail images and inline report styling through a restrictive CSP with `frame-ancestors 'self'`. Remote access, authentication, full-resolution viewing, original downloads, and provider-specific inline rendering are not implemented.
 
 ## Search now
 

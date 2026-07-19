@@ -14,7 +14,7 @@ Then choose only task-specific documents from this index.
 - `docs/OPERATOR_RUNBOOK.md`: current PowerShell commands and safety sequence for read-only API startup, explicitly enabled localhost writer startup, search, ingestion preflight, controlled registration, exact-hash persistence, backups, and operator handoff.
 - `docs/SEARCH_CAPABILITY_INVENTORY.md`: read-only registry for available, partial, and blocked search modes based on live SQLite schema inspection.
 - `docs/SEARCH_EXECUTION_TRACK_A.md`: read-only execution layer for the focused Track A search modes, including API, CLI, limits, and safety boundaries.
-- `docs/LLM_SEARCH_TOOL_API.md`: provider-neutral localhost-only OpenAPI tool server for LLM-capable search clients.
+- `docs/LLM_SEARCH_TOOL_API.md`: provider-neutral localhost-only OpenAPI tool server and optional bounded, token-scoped search-result previews for LLM-capable clients.
 - `docs/INGESTION_PREFLIGHT.md`: read-only filesystem ingestion preflight for approved logical roots and root-relative scopes.
 - `docs/CONTROLLED_FILE_REGISTRATION.md`: controlled preview/apply registration for newly arrived files under approved logical roots, available through CLI or the separate writer API.
 - `docs/CONTROLLED_EXACT_HASH_PERSISTENCE.md`: controlled dry-run-first SHA-256 backfill for already-registered files, available through CLI or the separate writer API.

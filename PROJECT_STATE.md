@@ -14,6 +14,7 @@ Implemented:
 - read-only Track A search execution and metadata-only review endpoints for a focused subset of existing SQLite-backed search modes;
 - provider-neutral localhost-only OpenAPI tool server exposing only the approved read-only library-search tools for LLM-capable clients;
 - stable provider-neutral LLM tool response projection that exposes file IDs plus safe logical-root/root-relative references while excluding physical paths and internal SQLite/search implementation details;
+- explicit opt-in bounded LLM search-result previews that reuse Track A derivative thumbnails, expose only a loopback token URL, expire after 15 minutes, cap active registrations at 32, clean containment-proven artifacts automatically, and keep the three-tool OpenAPI inventory unchanged;
 - read-only Track A search execution with metadata/path/tag/root prefilters plus estimate-only large-search preflight and explicit confirmation gating for supported modes;
 - one authoritative capability-backed semantic validator for normalized Track A requests, enforced by core execution and shared by POST, legacy GET, CLI, HTML review, and bounded LLM tool adapters;
 - bounded body-crop result windows that prevent `offset + limit` from exceeding an explicit `candidate_limit` or the existing 10,000-candidate hard cap;
@@ -57,7 +58,8 @@ Not implemented:
 - caption rewrites;
 - universal model inference;
 - ANN index creation;
-- LLM-tool exposure for the separate legacy face-search contract.
+- LLM-tool exposure for the separate legacy face-search contract;
+- full-resolution LLM preview, original-image download, remote preview access, authentication, and provider-specific inline rendering.
 - hosted workflow artifacts are defined but must be verified in GitHub Actions for each branch/tag build.
 
 ## Future High-Priority Scope
@@ -95,6 +97,8 @@ Current model pipeline inventory validation: the exact configured `library_index
 
 Current LLM tool projection validation: 285 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1`. A bounded production tool smoke exposed only the three approved routes, returned nine callable modes without physical/configuration details, kept estimate-only scanning at zero, returned five projected rows from a 250-row bounded body-crop scan, found no paths or known schema identifiers recursively, wrote no reports, and left the production SQLite file size and timestamp unchanged.
 
+Current bounded LLM preview validation: 367 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1`, including 125 focused preview/LLM/search/API-boundary tests. A production smoke under `ig/120901_` estimated 273 body-crop candidates with zero scanned/returned rows, then returned exactly five rows from a 250-candidate cap with `preview=true`. The generated review contained exactly file IDs `153`, `158`, `151`, `150`, and `165`; all five token/position JPEG routes returned successfully with the documented security headers, while the tool JSON and HTML contained no drive path, file URI, or production database filename. A controlled internal two-second TTL proved that the HTML and JPEG became unavailable with the same safe 404 boundary and that ignored artifact `reports\llm_search_previews\5ab223ed10792e6f2f7da08168429ae203265afcb17aa536` was removed automatically. Production SQLite, WAL, and the existing 32,768-byte SHM size/timestamps were unchanged. No production row, source image, EXIF/XMP, caption, sidecar, label, or tag changed.
+
 Current legacy tag-audit quarantine validation: 298 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1`. Production blocking smoke rejected schema setup and proposal-runner writes before database connections, schema statements, or proposal stores were reached. Shared write-helper smoke used a read-only connection and blocked both direct and bulk helpers after `PRAGMA database_list`, before a transaction or mutation SQL. Production SQLite and WAL size/timestamps, SHM size, and the report inventory remained unchanged; opening the read-only WAL connection refreshed the existing SHM modification timestamp.
 
 Current literal ingestion-scope validation: 303 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1`. A bounded read-only production preflight for `ig/120901_` discovered and retained 32 files, completed missing-file assessment with zero missing rows, returned only exact-scope descendants, executed the explicit escaped `LIKE` query, wrote no reports, and left the production SQLite size and modification timestamp unchanged. No registration or hash apply was performed.
@@ -105,7 +109,7 @@ Current bounded legacy face-search validation: 322 tests passed with `LIBRARY_MA
 
 ## LLM Tool Decision
 
-See `docs/LLM_SEARCH_TOOL_API.md` for the provider-neutral, localhost-only OpenAPI tool server decision and its reversibility notes. The main operator API intentionally retains detailed local execution responses. The separate tool server projects those results into a stable allowlisted contract without absolute filesystem paths, database/schema internals, profiles, hidden controls, or raw capability details. That boundary remains independent of any future Open WebUI, Ollama, OpenAI-compatible, MCP, or custom UI adapter.
+See `docs/LLM_SEARCH_TOOL_API.md` for the provider-neutral, localhost-only OpenAPI tool server decision and its reversibility notes. The main operator API intentionally retains detailed local execution responses. The separate tool server projects those results into a stable allowlisted contract without absolute filesystem paths, database/schema internals, profiles, hidden controls, or raw capability details. Optional previews reuse the existing search-export thumbnail pipeline but persist only sanitized HTML and derivative JPEGs under ignored `reports/llm_search_previews/`; their hidden loopback routes are token/row based and do not expand the callable OpenAPI surface. Fixed TTL, capped oldest-first eviction, locked reads/maintenance, and containment/reparse checks bound artifact lifetime while keeping cleanup failures outside search semantics. That boundary remains independent of any future Open WebUI, Ollama, OpenAI-compatible, MCP, or custom UI adapter.
 
 ## Local Service
 
