@@ -48,6 +48,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Inclusive file-id range to include in the bounded case-study table.",
     )
     parser.add_argument(
+        "--latest-file-limit",
+        type=int,
+        default=25,
+        help="Newest registered files to inspect when no explicit case file IDs are supplied (default: 25; hard maximum: 100).",
+    )
+    parser.add_argument(
         "--output",
         default=str(REPO_ROOT / "reports" / "model_pipeline_inventory" / f"{DEFAULT_REPORT_BASENAME}.md"),
         help="Explicit output path for the generated report.",
@@ -58,6 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="md",
         help="Report format for the explicit output path.",
     )
+    parser.add_argument("--json-output", help="Optional paired JSON report path when --output-format=md.")
     parser.add_argument("--summary", action="store_true", help="Print a compact JSON summary to stdout after generation.")
     parser.add_argument("--render-markdown", action="store_true", help="Print the Markdown summary to stdout after generation.")
     return parser
@@ -91,10 +98,24 @@ def _summary_payload(inventory: dict[str, object], report_path: Path) -> dict[st
         "report_path": str(report_path),
         "script_count": script_inventory.get("counts", {}).get("total_count") if isinstance(script_inventory, dict) else None,
         "executable_script_count": script_inventory.get("counts", {}).get("executable_script_count") if isinstance(script_inventory, dict) else None,
+        "classified_executable_count": script_inventory.get("counts", {}).get("classified_executable_count") if isinstance(script_inventory, dict) else None,
+        "unknown_executable_count": script_inventory.get("counts", {}).get("unknown_executable_count") if isinstance(script_inventory, dict) else None,
         "documentation_count": script_inventory.get("counts", {}).get("documentation_count") if isinstance(script_inventory, dict) else None,
+        "reference_file_count": script_inventory.get("counts", {}).get("reference_file_count") if isinstance(script_inventory, dict) else None,
+        "excluded_file_count": script_inventory.get("counts", {}).get("excluded_file_count") if isinstance(script_inventory, dict) else None,
+        "unreadable_file_count": script_inventory.get("counts", {}).get("unreadable_file_count") if isinstance(script_inventory, dict) else None,
+        "direct_sqlite_writer_count": script_inventory.get("counts", {}).get("direct_sqlite_writer_count") if isinstance(script_inventory, dict) else None,
+        "source_mutator_count": script_inventory.get("counts", {}).get("source_mutator_count") if isinstance(script_inventory, dict) else None,
+        "unsafe_writer_or_source_mutator_count": script_inventory.get("counts", {}).get("unsafe_writer_or_source_mutator_count") if isinstance(script_inventory, dict) else None,
+        "logical_capability_count": script_inventory.get("grouping", {}).get("logical_capability_count") if isinstance(script_inventory, dict) else None,
+        "script_variant_count": script_inventory.get("grouping", {}).get("script_variant_count") if isinstance(script_inventory, dict) else None,
+        "duplicate_script_group_count": script_inventory.get("grouping", {}).get("duplicate_script_group_count") if isinstance(script_inventory, dict) else None,
         "model_artifact_count": summary.get("artifact_file_count") if isinstance(summary, dict) else None,
+        "model_discovery_mode": model_inventory.get("discovery_mode") if isinstance(model_inventory, dict) else None,
         "unique_logical_model_count": summary.get("unique_logical_model_count") if isinstance(summary, dict) else None,
         "case_file_count": len((inventory.get("case_study") or {}).get("requested_file_ids", [])) if isinstance(inventory.get("case_study"), dict) else None,
+        "case_selection_source": (inventory.get("case_study") or {}).get("selection_source") if isinstance(inventory.get("case_study"), dict) else None,
+        "unsafe_writer_count": script_inventory.get("counts", {}).get("unsafe_writer_or_source_mutator_count") if isinstance(script_inventory, dict) else None,
         "hash_status": ((inventory.get("production_coverage") or {}).get("exact_hashes") or {}).get("status") if isinstance(inventory.get("production_coverage"), dict) else None,
         "gap_status": (inventory.get("processing_gap_logic") or {}).get("status") if isinstance(inventory.get("processing_gap_logic"), dict) else None,
     }
@@ -119,10 +140,11 @@ def main(argv: list[str] | None = None) -> int:
         hf_cache_root=hf_cache_root,
         ig_folder_index_path=ig_folder_index,
         case_file_ids=_expand_case_file_ids(args),
+        latest_file_limit=args.latest_file_limit,
     )
     output_path = Path(args.output)
     if args.output_format == "md":
-        write_inventory_reports(inventory, output_path)
+        write_inventory_reports(inventory, output_path, json_output_path=args.json_output)
     else:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(json.dumps(inventory, indent=2, ensure_ascii=True, sort_keys=True, default=str) + "\n", encoding="utf-8")

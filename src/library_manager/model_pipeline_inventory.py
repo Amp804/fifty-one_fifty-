@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import ast
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from collections import Counter, defaultdict
+import hashlib
 import json
 import os
 import re
@@ -12,12 +14,16 @@ from typing import Any, Iterable, Sequence
 from .db.readonly import ReadOnlySQLite
 from .db.schema_catalog import schema_summary
 
-DEFAULT_REPORT_BASENAME = "model_pipeline_inventory"
+DEFAULT_REPORT_BASENAME = "current_capability_inventory"
 DEFAULT_REPO_SCAN_DIRS = ("src", "tools", "tests", "docs")
 
 IG_FOLDER_INDEX_ENV_VAR = "LIBRARY_MANAGER_IG_FOLDER_INDEX"
 
 SCRIPT_EXTENSIONS = {".py", ".bat", ".cmd", ".ps1", ".sh", ".md", ".txt"}
+EXECUTABLE_SCRIPT_EXTENSIONS = {".py", ".bat", ".cmd", ".ps1", ".sh"}
+REFERENCE_FILE_EXTENSIONS = {".md", ".txt"}
+MAX_SCRIPT_SOURCE_CHARS = 250_000
+MAX_SCRIPT_DIGEST_BYTES = 1_000_000
 SCRIPT_EXCLUDE_DIRS = {
     "__pycache__",
     ".git",
@@ -44,6 +50,10 @@ REDACTION_PATTERNS = (
     (re.compile(r"(?i)\b[A-Z]:\\Programs\\pose_pipeline"), "<pose_pipeline_root>"),
     (re.compile(r"(?i)\b[A-Z]:\\Programs\\hf_cache"), "<hf_cache_root>"),
     (re.compile(r"(?i)\b[A-Z]:\\photo_data\\working_sets"), "<working_sets>"),
+    (re.compile(r"(?i)\b(?:api[_-]?key|access[_-]?token|secret|password)\b\s*[:=]\s*[^\s,;]+"), "credential=<redacted>"),
+    (re.compile(r"(?i)file:///?[A-Z]:/[^\s\"']+"), "<file_uri>"),
+    (re.compile(r"(?i)\\\\[^\\\s]+\\[^\s\"']+"), "<unc_path>"),
+    (re.compile(r"(?i)\b[A-Z]:\\[^\r\n\"']+"), "<absolute_path>"),
 )
 
 KEYWORD_HINTS = (
@@ -74,6 +84,41 @@ KEYWORD_HINTS = (
     "vlm",
 )
 
+RECOMMENDED_STATUSES = {
+    "ready_for_reviewed_adapter",
+    "usable_manually",
+    "producer_present_storage_missing",
+    "storage_present_producer_unclear",
+    "missing_dependency",
+    "duplicate_or_variant",
+    "superseded",
+    "historical_quarantined",
+    "unsafe_direct_writer",
+    "documentation_only",
+    "unknown_requires_review",
+}
+
+APPROXIMATE_STAGES = {
+    "decode/validation",
+    "metadata/EXIF extraction",
+    "face detection/crop",
+    "face embedding",
+    "body crop/region",
+    "global image embedding",
+    "outfit embedding",
+    "setting embedding",
+    "watermark evidence",
+    "blur/quality scoring",
+    "NSFW evidence",
+    "duplicate/hash evidence",
+    "identity evidence",
+    "export/report",
+    "historical pose",
+    "other",
+}
+
+MAX_LATEST_FILE_LIMIT = 100
+
 
 @dataclass(frozen=True)
 class InventoryReportPaths:
@@ -92,10 +137,8 @@ def _utc_now() -> str:
 
 
 def _read_text(path: Path, limit: int | None = None) -> str:
-    text = path.read_text(encoding="utf-8", errors="replace")
-    if limit is None or len(text) <= limit:
-        return text
-    return text[:limit]
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        return handle.read(limit) if limit is not None else handle.read()
 
 
 def _redact_text(text: str) -> str:
@@ -147,11 +190,291 @@ def _sql_preview(sql: str | None) -> str:
     return " ".join(str(sql).split())[:500]
 
 
+def _sorted_unique(values: Iterable[Any]) -> list[str]:
+    return sorted({str(value).strip() for value in values if value is not None and str(value).strip()}, key=str.lower)
+
+
+def _extract_argparse_arguments(text: str) -> list[str]:
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return _sorted_unique(
+            match.group(1)
+            for match in re.finditer(r"add_argument\(\s*[rubfRUBF]*[\"']([^\"']+)[\"']", text)
+        )
+    arguments: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute) or node.func.attr != "add_argument":
+            continue
+        for argument in node.args:
+            if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
+                arguments.append(argument.value)
+    return _sorted_unique(arguments)
+
+
+def _extract_sql_tables(text: str) -> tuple[list[str], list[str]]:
+    reads = re.findall(r"(?i)\b(?:FROM|JOIN)\s+[`\"\[]?([A-Za-z_][A-Za-z0-9_]*)", text)
+    writes: list[str] = []
+    patterns = (
+        r"(?i)\bINSERT(?:\s+OR\s+\w+)?\s+INTO\s+[`\"\[]?([A-Za-z_][A-Za-z0-9_]*)",
+        r"(?i)\bUPDATE\s+[`\"\[]?([A-Za-z_][A-Za-z0-9_]*)",
+        r"(?i)\bDELETE\s+FROM\s+[`\"\[]?([A-Za-z_][A-Za-z0-9_]*)",
+        r"(?i)\b(?:CREATE|ALTER|DROP)\s+TABLE(?:\s+IF\s+(?:NOT\s+)?EXISTS)?\s+[`\"\[]?([A-Za-z_][A-Za-z0-9_]*)",
+    )
+    for pattern in patterns:
+        writes.extend(re.findall(pattern, text))
+    excluded = {"select", "where", "set", "values", "temp", "sqlite_schema", "sqlite_master"}
+    return (
+        [value for value in _sorted_unique(reads) if value.lower() not in excluded],
+        [value for value in _sorted_unique(writes) if value.lower() not in excluded],
+    )
+
+
+def _source_operations(text: str) -> dict[str, Any]:
+    lower = text.lower()
+    operations: list[str] = []
+    for token, label in (
+        (".write_text(", "write_text"),
+        (".write_bytes(", "write_bytes"),
+        (".save(", "image_or_workbook_save"),
+        ("cv2.imwrite", "opencv_image_write"),
+        ("json.dump", "json_write"),
+        ("csv.writer", "csv_write"),
+        ("shutil.copy", "filesystem_copy"),
+        ("shutil.move", "filesystem_move"),
+        (".unlink(", "filesystem_delete"),
+        ("os.remove", "filesystem_delete"),
+        (".rename(", "filesystem_rename"),
+    ):
+        if token in lower:
+            operations.append(label)
+    write_mode = bool(re.search(r"(?i)\bopen\([^\n]{0,240},\s*[\"'][wax+]+[\"']", text))
+    if write_mode:
+        operations.append("file_open_write_mode")
+    exif_write = bool(
+        re.search(r"(?i)piexif\.(?:insert|remove|dump)|exiftool[^\n]{0,240}(?:-[A-Za-z0-9_:.-]+=|-overwrite_original)", text)
+    )
+    source_mutation = "none"
+    if any(item in operations for item in ("filesystem_move", "filesystem_delete", "filesystem_rename")):
+        source_mutation = "high"
+    elif any(item in operations for item in ("image_or_workbook_save", "opencv_image_write")):
+        source_mutation = "possible_derivative_or_source_write"
+    return {
+        "operations": _sorted_unique(operations),
+        "source_image_mutation_risk": source_mutation,
+        "exif_xmp_mutation_risk": "high" if exif_write else "none_detected",
+    }
+
+
+def _supported_image_types(text: str) -> list[str]:
+    extensions = re.findall(r"(?i)\.(?:jpe?g|png|webp|bmp|gif|tiff?|heic|avif)", text)
+    return _sorted_unique(value.lower() for value in extensions)
+
+
+def _capability_ids_for_script(relative_path: str, text: str, info: dict[str, Any]) -> list[str]:
+    rel = relative_path.lower()
+    lower = text.lower()
+    capability_ids: list[str] = []
+
+    def add(capability_id: str) -> None:
+        if capability_id not in capability_ids:
+            capability_ids.append(capability_id)
+
+    if "pose" in rel or "rtmw" in lower or "mmpose" in lower:
+        add("historical_pose")
+    if "build_asset_hashes" in rel or "hashlib.sha256" in lower:
+        add("exact_sha256")
+    if "perceptual_hash" in rel or "phash" in lower or "dhash" in lower:
+        add("perceptual_duplicate_evidence")
+    if "run_face_queue" in rel or "faceanalysis" in lower or "buffalo_l" in lower:
+        add("face_detection_embedding")
+    if "face_crop" in rel:
+        add("face_crop_embedding")
+    if "run_image_embed_queue" in rel or "build_dinov3_visual_embeddings" in rel:
+        add("global_image_embedding")
+    if "outfit" in rel or ("outfit" in lower and "embedding" in lower):
+        add("outfit_embedding")
+    if "identity" in rel or any(table.startswith("identity") or table == "file_identity_links" for table in info.get("db_writes", [])):
+        add("identity_evidence")
+    if "watermark_annotations" in lower:
+        add("watermark_evidence")
+    if "image_tags" in lower or "label_provenance" in rel or "incremental_labels" in rel:
+        add("tags_and_labels")
+    if "ig_tag_scan" in rel or "exiftool" in lower:
+        add("exif_windows_properties_metadata")
+    if "nudenet" in lower or "nsfw" in rel:
+        add("nsfw_nudity_detection")
+    if "blur" in rel or "laplacian" in lower:
+        add("blur_scoring")
+    if "quality" in rel:
+        add("image_quality_scoring")
+    if "aesthetic" in rel:
+        add("aesthetic_scoring")
+    if "caption" in rel or "caption" in lower and "model" in lower:
+        add("captions")
+    if info.get("workflow_role") in {"summary", "review_export", "preflight", "validator"} or any(
+        token in rel for token in ("summary", "audit", "export", "review", "monitor", "preflight", "benchmark")
+    ):
+        add("export_report")
+    if "scan_library_incremental" in rel:
+        add("decode_validation")
+        add("dimensions_basic_metadata")
+    if any(token in rel for token in ("flatten_rename", "group_by_size", "move and rename")):
+        add("filesystem_organization")
+    if any(token in rel for token in ("apply_approved_sqlite_indexes", "build_sqlite_search_views")):
+        add("database_schema_admin")
+    return capability_ids
+
+
+def _approximate_stage(capability_ids: Sequence[str]) -> str:
+    stages = {
+        "decode_validation": "decode/validation",
+        "dimensions_basic_metadata": "decode/validation",
+        "exif_windows_properties_metadata": "metadata/EXIF extraction",
+        "face_detection_embedding": "face embedding",
+        "face_crop_embedding": "face detection/crop",
+        "body_crop_and_body_embedding_evidence": "body crop/region",
+        "global_image_embedding": "global image embedding",
+        "outfit_embedding": "outfit embedding",
+        "setting_embedding": "setting embedding",
+        "watermark_evidence": "watermark evidence",
+        "blur_scoring": "blur/quality scoring",
+        "image_quality_scoring": "blur/quality scoring",
+        "aesthetic_scoring": "blur/quality scoring",
+        "nsfw_nudity_detection": "NSFW evidence",
+        "exact_sha256": "duplicate/hash evidence",
+        "perceptual_duplicate_evidence": "duplicate/hash evidence",
+        "identity_evidence": "identity evidence",
+        "tags_and_labels": "identity evidence",
+        "export_report": "export/report",
+        "historical_pose": "historical pose",
+    }
+    for capability_id in capability_ids:
+        if capability_id in stages:
+            return stages[capability_id]
+    return "other"
+
+
+def _enrich_script_entry(info: dict[str, Any], path: Path, root: Path, text: str) -> dict[str, Any]:
+    relative_path = _redact_path(path, root)
+    sql_reads, sql_writes = _extract_sql_tables(text)
+    info["db_reads"] = _sorted_unique([*(info.get("db_reads") or []), *sql_reads])
+    info["db_writes"] = _sorted_unique([*(info.get("db_writes") or []), *sql_writes])
+    arguments = _extract_argparse_arguments(text)
+    operations = _source_operations(text)
+    has_main = bool(re.search(r"(?m)^\s*if\s+__name__\s*==\s*[\"']__main__[\"']\s*:", text))
+    batch_targets = _sorted_unique(re.findall(r"(?im)\bpython(?:\.exe)?\b[^\r\n]*?([A-Za-z0-9_./\\ -]+\.py)\b", text))
+    if info.get("kind") == "python":
+        executable_entry_point = f"python {relative_path}" if has_main else None
+    elif info.get("kind") in {"batch", "powershell", "shell"}:
+        executable_entry_point = relative_path
+    else:
+        executable_entry_point = None
+    capability_ids = _capability_ids_for_script(relative_path, text, info)
+    model_reference_in_source = bool(info.get("model") and str(info["model"]).lower() in text.lower())
+    source_supported = bool(
+        batch_targets
+        or arguments
+        or sql_reads
+        or sql_writes
+        or operations["operations"]
+        or info.get("imports")
+        or model_reference_in_source
+    )
+    confidence = "high" if has_main and source_supported else "medium" if source_supported else "low"
+    if info.get("category") == "documentation":
+        recommended_status = "documentation_only"
+    elif not source_supported:
+        recommended_status = "unknown_requires_review"
+    elif "historical_pose" in capability_ids:
+        recommended_status = "historical_quarantined"
+    elif operations["source_image_mutation_risk"] == "high" or operations["exif_xmp_mutation_risk"] == "high":
+        recommended_status = "unsafe_direct_writer"
+    elif info["db_writes"]:
+        recommended_status = "superseded" if info.get("status") == "deprecated" else "unsafe_direct_writer"
+    elif info.get("workflow_role") in {"summary", "review_export", "preflight", "validator", "scanner"}:
+        recommended_status = "usable_manually"
+    elif confidence == "low" or not capability_ids:
+        recommended_status = "unknown_requires_review"
+    else:
+        recommended_status = "usable_manually"
+    source_evidence = []
+    if arguments:
+        source_evidence.append("argparse options: " + ", ".join(arguments))
+    if info["db_reads"]:
+        source_evidence.append("SQLite reads: " + ", ".join(info["db_reads"]))
+    if info["db_writes"]:
+        source_evidence.append("SQLite writes: " + ", ".join(info["db_writes"]))
+    if operations["operations"]:
+        source_evidence.append("filesystem operations: " + ", ".join(operations["operations"]))
+    if info.get("model"):
+        source_evidence.append("model constant/reference detected")
+    if has_main:
+        source_evidence.append("Python __main__ entry point detected")
+    if batch_targets:
+        source_evidence.append("wrapper invokes Python script")
+    execution_scope = "unknown"
+    lower = text.lower()
+    if any(token in lower for token in ("rglob(", "os.walk(", "--batch-size", "--limit", "select file_id")):
+        execution_scope = "batch"
+    if any(argument in arguments for argument in ("--file", "--file-id", "--image", "--input-file")):
+        execution_scope = "single_or_batch" if execution_scope == "batch" else "single"
+    compute_expectation = "GPU preferred/required" if any(token in lower for token in ("torch.cuda", "cudaexecutionprovider", 'device = "cuda"')) else "CPU" if info.get("kind") == "python" else "wrapper/unknown"
+    content_sha256: str | None = None
+    digest_scope = "not_computed_file_exceeds_bound"
+    if path.stat().st_size <= MAX_SCRIPT_DIGEST_BYTES:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            remaining = MAX_SCRIPT_DIGEST_BYTES
+            while remaining > 0:
+                chunk = handle.read(min(64 * 1024, remaining))
+                if not chunk:
+                    break
+                digest.update(chunk)
+                remaining -= len(chunk)
+        content_sha256 = digest.hexdigest()
+        digest_scope = "complete_file_within_bound"
+    info.update(
+        {
+            "script_id": re.sub(r"[^a-z0-9]+", "_", relative_path.lower()).strip("_"),
+            "display_name": path.stem.replace("_", " ").replace("-", " ").strip().title(),
+            "script_type": info.get("kind"),
+            "executable_entry_point": executable_entry_point,
+            "command_line_arguments": arguments,
+            "expected_inputs": list(info.get("inputs") or []),
+            "produced_outputs": list(info.get("outputs") or []),
+            "model_dependencies": _sorted_unique([info.get("model"), *re.findall(r"(?i)[A-Za-z0-9_.-]+\.(?:onnx|pt|safetensors|bin)", text)]),
+            "python_package_dependencies": list(info.get("imports") or []),
+            "sqlite_tables_read": list(info["db_reads"]),
+            "sqlite_tables_written": list(info["db_writes"]),
+            "filesystem_files_read": list(info.get("filesystem_reads") or []),
+            "filesystem_files_written": _sorted_unique([*(info.get("filesystem_writes") or []), *operations["operations"]]),
+            "source_image_mutation_risk": operations["source_image_mutation_risk"],
+            "exif_xmp_mutation_risk": operations["exif_xmp_mutation_risk"],
+            "supported_image_types": _supported_image_types(text),
+            "batch_single_behavior": execution_scope,
+            "resume_idempotency_evidence": info.get("resume_behavior") or "not statically established",
+            "compute_expectation": compute_expectation,
+            "approximate_stage": _approximate_stage(capability_ids),
+            "classification_confidence": confidence,
+            "classification_source_supported": source_supported,
+            "classification_evidence": _sorted_unique([*(info.get("evidence") or []), *source_evidence]),
+            "recommended_status": recommended_status,
+            "capability_ids": capability_ids,
+            "wrapper_targets": batch_targets,
+            "source_read_limit_chars": MAX_SCRIPT_SOURCE_CHARS,
+            "content_sha256": content_sha256,
+            "content_digest_scope": digest_scope,
+        }
+    )
+    return info
+
+
 def _classify_script(path: Path, repo_root: Path) -> dict[str, Any]:
     rel = path.relative_to(repo_root).as_posix().lower() if path.is_relative_to(repo_root) else path.name.lower()
     stem = path.stem.lower()
     suffix = path.suffix.lower()
-    text = _read_text(path, limit=12000)
+    text = _read_text(path, limit=MAX_SCRIPT_SOURCE_CHARS)
     imports = sorted(set(re.findall(r"^\s*(?:from\s+([a-zA-Z0-9_.]+)\s+import|import\s+([a-zA-Z0-9_.]+))", text, flags=re.MULTILINE)))
     import_names = sorted({item for pair in imports for item in pair if item})
 
@@ -636,8 +959,7 @@ def _classify_script(path: Path, repo_root: Path) -> dict[str, Any]:
             info["model"] = model_matches[0]
 
     info["category"] = _script_category(str(info["kind"]), path)
-
-    return info
+    return _enrich_script_entry(info, path, repo_root, text)
 
 
 def _script_category(kind: str, path: Path) -> str:
@@ -659,15 +981,96 @@ def _is_executable_script_entry(entry: dict[str, Any]) -> bool:
     return entry.get("category") == "executable_script"
 
 
-def _script_inventory_counts(entries: Sequence[dict[str, Any]]) -> dict[str, int]:
+def _script_inventory_counts(
+    entries: Sequence[dict[str, Any]],
+    *,
+    excluded_file_count: int = 0,
+    unreadable_file_count: int = 0,
+    unreadable_executable_count: int = 0,
+) -> dict[str, int]:
     counts = Counter(entry.get("category", "unknown_relevant") for entry in entries)
+    executable = [entry for entry in entries if _is_executable_script_entry(entry)]
+    unknown_executable_count = sum(
+        entry.get("recommended_status") == "unknown_requires_review"
+        for entry in executable
+    )
+    direct_writer_paths = {
+        str(entry.get("path"))
+        for entry in executable
+        if entry.get("classification_source_supported") and entry.get("sqlite_tables_written")
+    }
+    source_mutator_paths = {
+        str(entry.get("path"))
+        for entry in executable
+        if entry.get("source_image_mutation_risk") == "high" or entry.get("exif_xmp_mutation_risk") == "high"
+    }
     return {
-        "executable_script_count": int(counts.get("executable_script", 0)),
+        "executable_script_count": len(executable),
+        "discovered_executable_count": len(executable) + unreadable_executable_count,
+        "classified_executable_count": len(executable) - unknown_executable_count,
+        "unknown_executable_count": unknown_executable_count,
+        "reference_file_count": int(counts.get("documentation", 0)),
+        "excluded_file_count": excluded_file_count,
+        "unreadable_file_count": unreadable_file_count,
+        "direct_sqlite_writer_count": len(direct_writer_paths),
+        "source_mutator_count": len(source_mutator_paths),
+        "unsafe_writer_or_source_mutator_count": len(direct_writer_paths | source_mutator_paths),
         "notebook_count": int(counts.get("notebook", 0)),
         "configuration_count": int(counts.get("configuration", 0)),
         "documentation_count": int(counts.get("documentation", 0)),
         "unknown_relevant_count": int(counts.get("unknown_relevant", 0)),
         "total_count": len(entries),
+    }
+
+
+def _script_grouping(entries: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    executable = [entry for entry in entries if _is_executable_script_entry(entry)]
+    by_digest: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_capability: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for entry in executable:
+        digest = str(entry.get("content_sha256") or "")
+        if digest:
+            by_digest[digest].append(entry)
+        for capability_id in entry.get("capability_ids") or []:
+            by_capability[str(capability_id)].append(entry)
+    duplicate_groups = [
+        {
+            "content_sha256": digest,
+            "script_count": len(group),
+            "paths": sorted(str(entry.get("path")) for entry in group),
+        }
+        for digest, group in by_digest.items()
+        if len(group) > 1
+    ]
+    duplicate_paths = {path for group in duplicate_groups for path in group["paths"]}
+    variant_groups = []
+    variant_script_paths: set[str] = set()
+    for capability_id, group in sorted(by_capability.items()):
+        paths = sorted(str(entry.get("path")) for entry in group)
+        if len(paths) > 1:
+            variant_script_paths.update(paths)
+            variant_groups.append(
+                {
+                    "capability_id": capability_id,
+                    "script_count": len(paths),
+                    "paths": paths,
+                }
+            )
+        for entry in group:
+            if str(entry.get("path")) in duplicate_paths or entry.get("kind") in {"batch", "powershell", "shell"}:
+                if entry.get("recommended_status") not in {"historical_quarantined", "unsafe_direct_writer", "superseded"}:
+                    entry["recommended_status"] = "duplicate_or_variant"
+    capability_ids = sorted(by_capability)
+    return {
+        "logical_capability_count": len(capability_ids),
+        "logical_capability_ids": capability_ids,
+        "script_variant_count": len(variant_script_paths),
+        "additional_capability_implementation_count": sum(max(len(group) - 1, 0) for group in by_capability.values()),
+        "variant_group_count": len(variant_groups),
+        "variant_groups": variant_groups,
+        "duplicate_script_group_count": len(duplicate_groups),
+        "duplicate_script_count": sum(group["script_count"] for group in duplicate_groups),
+        "duplicate_script_groups": sorted(duplicate_groups, key=lambda item: item["paths"]),
     }
 
 
@@ -678,6 +1081,7 @@ def discover_script_inventory(scripts_root: str | Path | None) -> dict[str, Any]
             "root": None,
             "entries": [],
             "counts": _script_inventory_counts([]),
+            "grouping": _script_grouping([]),
             "warnings": ["Scripts root not supplied."],
         }
 
@@ -688,55 +1092,53 @@ def discover_script_inventory(scripts_root: str | Path | None) -> dict[str, Any]
             "root": _redact_path(root),
             "entries": [],
             "counts": _script_inventory_counts([]),
+            "grouping": _script_grouping([]),
             "warnings": [f"Scripts root not found: {_redact_path(root)}"],
         }
 
-    candidate_roots: list[Path] = [root]
-    for direct in [
-        root / "library_index",
-        root / "IG_tag_scan",
-        root / "captions",
-        root / "caption_api_rewrite",
-        root / "caption_sanitizer",
-        root / "censor_nudenet",
-        root / "censor_sam_nudenet",
-        root / "Face-Embedding-Run-Monitor",
-        root / "Kwen_captioner",
-        root / "make_txt",
-        root / "move and rename",
-        root / "group by size",
-        root / "New fogroup_into_60",
-    ]:
-        if direct.exists():
-            candidate_roots.append(direct)
-
-    seen: set[Path] = set()
     entries: list[dict[str, Any]] = []
-    for candidate_root in candidate_roots:
-        for path in candidate_root.rglob("*"):
-            if not path.is_file() or path in seen:
+    excluded_file_count = 0
+    unreadable_files: list[str] = []
+    unreadable_executable_count = 0
+    for path in root.rglob("*"):
+        if not path.is_file() or path.suffix.lower() not in SCRIPT_EXTENSIONS:
+            continue
+        relative_path = path.relative_to(root)
+        suffix = path.suffix.lower()
+        if suffix in REFERENCE_FILE_EXTENSIONS:
+            relative_text = relative_path.as_posix().lower()
+            if any(part.lower() in SCRIPT_EXCLUDE_DIRS for part in relative_path.parts[:-1]) or not any(
+                token in relative_text for token in KEYWORD_HINTS
+            ):
+                excluded_file_count += 1
                 continue
-            if any(part.lower() in SCRIPT_EXCLUDE_DIRS for part in path.parts):
-                continue
-            if path.suffix.lower() not in SCRIPT_EXTENSIONS:
-                continue
-            rel = path.relative_to(root).as_posix().lower()
-            if not any(token in rel for token in KEYWORD_HINTS) and not rel.startswith(("library_index/", "ig_tag_scan/")):
-                continue
-            seen.add(path)
+        try:
             entries.append(_classify_script(path, root))
+        except OSError:
+            unreadable_files.append(_redact_path(path, root))
+            if suffix in EXECUTABLE_SCRIPT_EXTENSIONS:
+                unreadable_executable_count += 1
 
     entries.sort(key=lambda item: item["path"].lower())
+    grouping = _script_grouping(entries)
+    counts = _script_inventory_counts(
+        entries,
+        excluded_file_count=excluded_file_count,
+        unreadable_file_count=len(unreadable_files),
+        unreadable_executable_count=unreadable_executable_count,
+    )
     warnings: list[str] = []
     if not entries:
         warnings.append("No relevant script files were discovered under the requested scripts root.")
     return {
         "status": "present" if entries else "empty",
         "root": _redact_path(root),
-        "candidate_roots": sorted({_redact_path(p, root) for p in candidate_roots}),
+        "scope_mode": "exact_root_recursive",
         "count": len(entries),
-        "counts": _script_inventory_counts(entries),
+        "counts": counts,
+        "grouping": grouping,
         "entries": entries,
+        "unreadable_files": unreadable_files,
         "warnings": warnings,
     }
 
@@ -756,6 +1158,10 @@ def discover_model_artifacts(
         if not path.exists() or not path.is_file():
             return
         st = path.stat()
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
         entries.append(
             {
                 "path": _redact_path(path, root),
@@ -764,6 +1170,7 @@ def discover_model_artifacts(
                 "model": model,
                 "bytes": int(st.st_size),
                 "modified_at": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(timespec="seconds"),
+                "content_sha256": digest.hexdigest(),
                 "notes": notes,
             }
         )
@@ -777,10 +1184,9 @@ def discover_model_artifacts(
         warnings.append("Pose pipeline checkpoint root is missing or not supplied.")
 
     if scripts_root_path and scripts_root_path.exists():
-        library_index_root = scripts_root_path / "library_index"
         add_file(
-            library_index_root / "yolo26n-pose.pt",
-            library_index_root,
+            scripts_root_path / "yolo26n-pose.pt",
+            scripts_root_path,
             kind="pose_detector_checkpoint",
             provider="Ultralytics YOLO",
             model="yolo26n-pose",
@@ -803,6 +1209,7 @@ def discover_model_artifacts(
     entries.sort(key=lambda item: item["path"].lower())
     return {
         "status": "present" if entries else "partially_available",
+        "discovery_mode": "known_artifact_paths",
         "entries": entries,
         "summary": _model_inventory_summary(entries),
         "warnings": warnings,
@@ -855,12 +1262,12 @@ def _model_inventory_summary(entries: Sequence[dict[str, Any]]) -> dict[str, Any
                 "preprocessor_files": 0,
                 "other_files": 0,
                 "paths": [],
-                "_role_paths": defaultdict(list),
+                "_role_digests": defaultdict(lambda: defaultdict(list)),
             },
         )
         model_entry["artifact_count"] += 1
         model_entry["paths"].append(entry.get("path"))
-        model_entry["_role_paths"][role].append(entry.get("path"))
+        model_entry["_role_digests"][role][str(entry.get("content_sha256") or "")].append(entry.get("path"))
         if role == "weight":
             model_entry["weight_files"] += 1
         elif role == "config":
@@ -871,17 +1278,19 @@ def _model_inventory_summary(entries: Sequence[dict[str, Any]]) -> dict[str, Any
             model_entry["other_files"] += 1
 
     for model, payload in logical_models.items():
-        for role, paths in payload["_role_paths"].items():
-            if len(paths) > 1:
-                duplicate_groups.append(
-                    {
-                        "logical_model": model,
-                        "artifact_role": role,
-                        "artifact_count": len(paths),
-                        "paths": paths,
-                    }
-                )
-        payload.pop("_role_paths", None)
+        for role, digest_paths in payload["_role_digests"].items():
+            for digest, paths in digest_paths.items():
+                if digest and len(paths) > 1:
+                    duplicate_groups.append(
+                        {
+                            "logical_model": model,
+                            "artifact_role": role,
+                            "artifact_count": len(paths),
+                            "content_sha256": digest,
+                            "paths": paths,
+                        }
+                    )
+        payload.pop("_role_digests", None)
 
     return {
         "unique_logical_model_count": len(logical_models),
@@ -897,76 +1306,130 @@ def _model_inventory_summary(entries: Sequence[dict[str, Any]]) -> dict[str, Any
 
 
 def _capability_inventory(db: ReadOnlySQLite, script_inventory: dict[str, Any], model_inventory: dict[str, Any]) -> list[dict[str, Any]]:
-    script_paths = [str(entry.get("path") or "").lower() for entry in script_inventory.get("entries", [])]
-
-    def has_script(*needles: str) -> bool:
-        return any(any(needle in path for needle in needles) for path in script_paths)
-
-    capabilities = [
-        {
-            "capability": "nsfw_nudity_detection",
-            "producer_found": has_script("nudenet", "censor_nudenet", "censor_sam_nudenet"),
-            "database_storage_found": _object_exists(db, "nsfw_annotations") or _object_exists(db, "nudity_scores"),
-            "production_coverage": "unavailable",
-            "current_usability": "unknown",
-            "workflow_decision": "defer",
-            "notes": "Script folders suggest local NSFW tooling may exist, but no production indexed score table is present in SQLite.",
-        },
-        {
-            "capability": "blur_scoring",
-            "producer_found": has_script("blur"),
-            "database_storage_found": _object_exists(db, "blur_scores") or _object_exists(db, "image_quality_scores"),
-            "production_coverage": "unavailable",
-            "current_usability": "unknown",
-            "workflow_decision": "defer",
-            "notes": "No indexed blur-score storage was found in production SQLite.",
-        },
-        {
-            "capability": "image_quality_scoring",
-            "producer_found": has_script("quality", "aesthetic"),
-            "database_storage_found": _object_exists(db, "image_quality_scores") or _object_exists(db, "quality_scores"),
-            "production_coverage": "unavailable",
-            "current_usability": "unknown",
-            "workflow_decision": "defer",
-            "notes": "No production SQLite quality score table was confirmed.",
-        },
-        {
-            "capability": "aesthetic_scoring",
-            "producer_found": has_script("aesthetic"),
-            "database_storage_found": _object_exists(db, "aesthetic_scores"),
-            "production_coverage": "unavailable",
-            "current_usability": "unknown",
-            "workflow_decision": "defer",
-            "notes": "No indexed aesthetic score coverage was confirmed.",
-        },
-        {
-            "capability": "exif_windows_properties_metadata",
-            "producer_found": has_script("ig_tag_scan", "exiftool"),
-            "database_storage_found": _object_exists(db, "image_tags") or _object_exists(db, "metadata_observations"),
-            "production_coverage": "measured_in_external_export" if _object_exists(db, "image_tags") else "unavailable",
-            "current_usability": "verified" if _object_exists(db, "image_tags") else "unknown",
-            "workflow_decision": "include",
-            "notes": "The production SQLite does not store raw EXIF observations as a dedicated table; folder-tag evidence and external folder-index exports are the current read-only source.",
-        },
-        {
-            "capability": "body_crop_and_body_embedding_evidence",
-            "producer_found": has_script("body", "pose", "region_embeddings", "build_face_crop_embeddings", "build_dinov3_visual_embeddings"),
-            "database_storage_found": _object_exists(db, "pose_derived_regions") or _object_exists(db, "region_embeddings") or _object_exists(db, "image_regions"),
-            "production_coverage": "measured" if (_object_exists(db, "pose_derived_regions") or _object_exists(db, "region_embeddings")) else "unavailable",
-            "current_usability": "historical_only" if _object_exists(db, "pose_derived_regions") else "unknown",
-            "workflow_decision": "include_historical_only",
-            "notes": "Body-region evidence exists historically in SQLite, but the pose producer is quarantined/deferred and must not be treated as future active pipeline truth.",
-        },
-        {
-            "capability": "captions",
-            "producer_found": has_script("caption"),
-            "database_storage_found": _object_exists(db, "caption_versions") or _object_exists(db, "caption_runs"),
-            "production_coverage": "unavailable",
-            "current_usability": "unknown",
-            "workflow_decision": "defer",
-            "notes": "Caption tooling exists locally, but no production caption storage was confirmed.",
-        },
+    definitions = [
+        ("exact_sha256", "Exact SHA-256", "duplicate/hash evidence", ("asset_hashes",), ("asset_hashes",), True),
+        ("decode_validation", "Decode / Valid Image Evidence", "decode/validation", ("files",), ("v_search_files",), False),
+        ("dimensions_basic_metadata", "Dimensions And Basic Metadata", "decode/validation", ("files",), ("v_search_files",), False),
+        ("exif_windows_properties_metadata", "EXIF / Windows Metadata", "metadata/EXIF extraction", ("metadata_observations",), (), False),
+        ("face_detection_embedding", "Face Detection And Buffalo-L Embedding", "face embedding", ("face_embeddings",), ("face_embeddings",), False),
+        ("face_crop_embedding", "Face Crop Embedding", "face detection/crop", ("image_regions", "region_embeddings"), ("region_embeddings",), False),
+        ("body_crop_and_body_embedding_evidence", "Body Crop / Region Evidence", "body crop/region", ("pose_derived_regions",), ("v_search_body_regions",), False),
+        ("global_image_embedding", "Global Image Embedding", "global image embedding", ("image_embeddings", "file_visual_embeddings"), ("image_embeddings", "file_visual_embeddings"), False),
+        ("outfit_embedding", "Outfit Embedding Evidence", "outfit embedding", ("region_embeddings",), (), False),
+        ("setting_embedding", "Setting Embedding Evidence", "setting embedding", ("image_embeddings", "file_visual_embeddings"), (), False),
+        ("watermark_evidence", "Watermark Evidence", "watermark evidence", ("watermark_annotations",), ("watermark_annotations",), False),
+        ("blur_scoring", "Blur Scoring", "blur/quality scoring", ("blur_scores",), (), False),
+        ("image_quality_scoring", "Image Quality Scoring", "blur/quality scoring", ("image_quality_scores", "quality_scores"), (), False),
+        ("aesthetic_scoring", "Aesthetic Scoring", "blur/quality scoring", ("aesthetic_scores",), (), False),
+        ("nsfw_nudity_detection", "NSFW / Nudity Evidence", "NSFW evidence", ("nsfw_annotations", "nudity_scores"), (), False),
+        ("perceptual_duplicate_evidence", "Perceptual Duplicate Evidence", "duplicate/hash evidence", ("perceptual_hashes",), ("perceptual_hashes",), False),
+        ("identity_evidence", "Identity Evidence", "identity evidence", ("file_identity_links", "identity_centroids", "face_identity_matches"), ("file_identity_links", "face_identity_matches"), False),
+        ("tags_and_labels", "Tags And Manual Labels", "identity evidence", ("image_tags",), ("image_tags",), False),
+        ("captions", "Caption Generation", "other", ("caption_versions", "caption_runs"), (), False),
+        ("export_report", "Review / Export Reports", "export/report", (), (), False),
+        ("historical_pose", "Historical Pose / Stick-Figure Evidence", "historical pose", ("person_pose_file_runs", "person_pose_results", "pose_derived_file_summaries", "pose_derived_regions"), ("v_search_pose_labels",), False),
     ]
+    executable_entries = [
+        entry
+        for entry in script_inventory.get("entries", [])
+        if _is_executable_script_entry(entry) and entry.get("classification_confidence") in {"high", "medium"}
+    ]
+    capabilities: list[dict[str, Any]] = []
+    for capability_id, display_name, stage, storage_names, search_names, safe_adapter_exists in definitions:
+        producers = [
+            entry
+            for entry in executable_entries
+            if capability_id in (entry.get("capability_ids") or [])
+            and entry.get("workflow_role") not in {"summary", "preview", "review_queue", "review_export", "manifest", "preflight", "validator"}
+        ]
+        active_producers = [entry for entry in producers if entry.get("recommended_status") != "historical_quarantined"]
+        historical_producers = [entry for entry in producers if entry.get("recommended_status") == "historical_quarantined"]
+        observed_storage = [name for name in storage_names if _object_exists(db, name)]
+        row_counts = {name: _count(db, name) for name in observed_storage}
+        production_rows_exist = any(value > 0 for value in row_counts.values())
+        search_evidence = [name for name in search_names if _object_exists(db, name)]
+        model_versions = _sorted_unique(
+            dependency
+            for entry in producers
+            for dependency in entry.get("model_dependencies") or []
+        )
+        unsafe_writers = [
+            str(entry.get("path"))
+            for entry in producers
+            if entry.get("recommended_status") == "unsafe_direct_writer"
+        ]
+        if capability_id == "historical_pose":
+            recommended_status = "historical_quarantined"
+            current_usability = "historical_only"
+            workflow_decision = "defer"
+        elif capability_id == "body_crop_and_body_embedding_evidence" and observed_storage and not active_producers:
+            recommended_status = "storage_present_producer_unclear"
+            current_usability = "historical_evidence_only"
+            workflow_decision = "include_historical_only"
+        elif capability_id == "export_report" and producers:
+            recommended_status = "usable_manually"
+            current_usability = "manual"
+            workflow_decision = "optional_manual"
+        elif active_producers and observed_storage:
+            recommended_status = "usable_manually" if safe_adapter_exists else "ready_for_reviewed_adapter"
+            current_usability = "searchable" if search_evidence and production_rows_exist else "stored_not_searchable"
+            workflow_decision = "include_after_reviewed_adapter"
+        elif active_producers and not observed_storage:
+            recommended_status = "producer_present_storage_missing"
+            current_usability = "manual_or_report_only"
+            workflow_decision = "defer_storage_contract"
+        elif observed_storage:
+            recommended_status = "storage_present_producer_unclear"
+            current_usability = "searchable" if search_evidence and production_rows_exist else "storage_only"
+            workflow_decision = "review_producer"
+        else:
+            recommended_status = "unknown_requires_review"
+            current_usability = "unavailable"
+            workflow_decision = "defer"
+        if recommended_status not in RECOMMENDED_STATUSES:
+            recommended_status = "unknown_requires_review"
+        capability = {
+            "capability_id": capability_id,
+            "capability": capability_id,
+            "display_name": display_name,
+            "approximate_stage": stage,
+            "producer_exists": bool(active_producers),
+            "producer_found": bool(active_producers),
+            "producer_scripts": [str(entry.get("path")) for entry in active_producers],
+            "historical_producer_scripts": [str(entry.get("path")) for entry in historical_producers],
+            "script_variants": max(len(producers) - 1, 0),
+            "storage_schema_exists": bool(observed_storage),
+            "database_storage_found": bool(observed_storage),
+            "storage_objects": observed_storage,
+            "production_rows_exist": production_rows_exist,
+            "production_row_counts": row_counts,
+            "production_coverage": "measured" if observed_storage else "unavailable",
+            "coverage_measurable": bool(observed_storage and _object_exists(db, "files")),
+            "search_usable": bool(search_evidence and production_rows_exist and capability_id != "historical_pose"),
+            "search_evidence": search_evidence,
+            "evidence_version_known": bool(model_versions),
+            "model_versions": model_versions,
+            "processing_gap_query_exists": capability_id not in {"captions", "export_report"} and _object_exists(db, "files"),
+            "safe_adapter_exists": safe_adapter_exists,
+            "unsafe_direct_writers": unsafe_writers,
+            "current_usability": current_usability,
+            "workflow_decision": workflow_decision,
+            "recommended_status": recommended_status,
+            "classification_confidence": "high" if producers or observed_storage else "medium",
+            "evidence": _sorted_unique(
+                [
+                    *(f"producer:{entry.get('path')}" for entry in producers),
+                    *(f"storage:{name}" for name in observed_storage),
+                    *(f"search:{name}" for name in search_evidence),
+                ]
+            ),
+            "notes": (
+                "Pose/stick-figure evidence is historical and must not schedule new processing."
+                if capability_id == "historical_pose"
+                else "Producer, storage, production rows, search usability, version evidence, gap query, and adapter safety are reported independently."
+            ),
+        }
+        capabilities.append(capability)
     return capabilities
 
 
@@ -1557,96 +2020,313 @@ def _processing_gap_logic(db: ReadOnlySQLite) -> dict[str, Any]:
     }
 
 
-def _case_study(db: ReadOnlySQLite, file_ids: Sequence[int]) -> dict[str, Any]:
+def _latest_file_ids(db: ReadOnlySQLite, limit: int) -> list[int]:
+    bounded_limit = max(0, min(int(limit), MAX_LATEST_FILE_LIMIT))
+    if bounded_limit == 0 or not _table_exists(db, "files"):
+        return []
+    rows = db.fetch_all(
+        "SELECT file_id FROM files ORDER BY file_id DESC LIMIT ?",
+        (bounded_limit,),
+    )
+    return [int(row["file_id"]) for row in rows]
+
+
+def _case_study(
+    db: ReadOnlySQLite,
+    file_ids: Sequence[int],
+    *,
+    selection_source: str = "explicit_file_ids",
+    selection_limit: int | None = None,
+) -> dict[str, Any]:
     ids = [int(file_id) for file_id in file_ids]
     if not ids:
-        return {"requested_file_ids": [], "rows": [], "warnings": []}
+        return {
+            "selection_source": selection_source,
+            "selection_limit": selection_limit,
+            "requested_file_ids": [],
+            "rows": [],
+            "artifact_gap_matrix": [],
+            "artifact_gap_summary": [],
+            "warnings": [],
+        }
     placeholders = ",".join("?" for _ in ids)
-    region_embeddings_columns = set(_table_columns(db, "region_embeddings"))
-    image_regions_columns = set(_table_columns(db, "image_regions"))
-    if "file_id" in region_embeddings_columns:
-        region_embedding_exists_sql = "EXISTS(SELECT 1 FROM region_embeddings re WHERE re.file_id = f.file_id)"
-    elif "region_id" in region_embeddings_columns and "region_id" in image_regions_columns:
-        region_embedding_exists_sql = (
-            "EXISTS(SELECT 1 FROM image_regions ir JOIN region_embeddings re ON re.region_id = ir.region_id "
-            "WHERE ir.file_id = f.file_id)"
+    files_columns = set(_table_columns(db, "files"))
+    table_columns = {
+        table: set(_table_columns(db, table))
+        for table in (
+            "asset_hashes",
+            "face_embeddings",
+            "image_embeddings",
+            "file_visual_embeddings",
+            "image_regions",
+            "region_embeddings",
+            "file_identity_links",
+            "image_tags",
+            "watermark_annotations",
+            "perceptual_hashes",
+            "pose_derived_file_summaries",
+            "person_pose_file_runs",
+            "pose_derived_person_metrics",
+            "pose_derived_regions",
+            "pose_derived_labels",
         )
+    }
+
+    def file_column(name: str, fallback: str = "NULL") -> str:
+        return f"f.{name}" if name in files_columns else fallback
+
+    def required_column(table: str, alias: str, column: str, predicate: str) -> str:
+        return predicate.format(alias=alias, column=column) if column in table_columns[table] else "0"
+
+    def optional_column(table: str, alias: str, column: str, predicate: str) -> str:
+        return predicate.format(alias=alias, column=column) if column in table_columns[table] else "1"
+
+    def artifact_state_sql(table: str, alias: str, valid_predicate: str) -> str:
+        if not _table_exists(db, table) or "file_id" not in table_columns[table]:
+            return "'unavailable'"
+        row_scope = f"{alias}.file_id = f.file_id"
+        return (
+            "CASE "
+            f"WHEN EXISTS(SELECT 1 FROM {table} {alias} WHERE {row_scope} AND ({valid_predicate})) THEN 'valid_present' "
+            f"WHEN EXISTS(SELECT 1 FROM {table} {alias} WHERE {row_scope}) THEN 'row_present_unvalidated' "
+            "ELSE 'missing' END"
+        )
+
+    exact_hash_valid = " AND ".join(
+        [
+            required_column("asset_hashes", "ah", "hash_algorithm", "LOWER(TRIM(COALESCE({alias}.{column}, ''))) = 'sha256'"),
+            required_column("asset_hashes", "ah", "content_hash", "LENGTH(TRIM(COALESCE({alias}.{column}, ''))) = 64"),
+            required_column("asset_hashes", "ah", "content_hash", "TRIM({alias}.{column}) NOT GLOB '*[^0-9A-Fa-f]*'"),
+            required_column("asset_hashes", "ah", "status", "LOWER(TRIM(COALESCE({alias}.{column}, ''))) = 'ok'"),
+        ]
+    )
+    face_valid = " AND ".join(
+        [
+            required_column("face_embeddings", "fe", "status", "LOWER(TRIM(COALESCE({alias}.{column}, ''))) = 'face_found'"),
+            required_column("face_embeddings", "fe", "embedding", "LENGTH({alias}.{column}) > 0"),
+            required_column("face_embeddings", "fe", "model", "TRIM(COALESCE({alias}.{column}, '')) <> ''"),
+            optional_column("face_embeddings", "fe", "embedding_dim", "COALESCE({alias}.{column}, 0) > 0"),
+        ]
+    )
+    siglip_valid = " AND ".join(
+        [
+            required_column("image_embeddings", "ie", "status", "LOWER(TRIM(COALESCE({alias}.{column}, ''))) = 'embedded'"),
+            required_column("image_embeddings", "ie", "embedding", "LENGTH({alias}.{column}) > 0"),
+            required_column("image_embeddings", "ie", "model", "TRIM(COALESCE({alias}.{column}, '')) <> ''"),
+            optional_column("image_embeddings", "ie", "embedding_dim", "COALESCE({alias}.{column}, 0) > 0"),
+        ]
+    )
+    dino_valid = " AND ".join(
+        [
+            required_column("file_visual_embeddings", "fve", "status", "LOWER(TRIM(COALESCE({alias}.{column}, ''))) = 'embedded'"),
+            required_column("file_visual_embeddings", "fve", "embedding", "LENGTH({alias}.{column}) > 0"),
+            required_column("file_visual_embeddings", "fve", "model_name", "TRIM(COALESCE({alias}.{column}, '')) <> ''"),
+            required_column("file_visual_embeddings", "fve", "model_version", "TRIM(COALESCE({alias}.{column}, '')) <> ''"),
+            optional_column("file_visual_embeddings", "fve", "target_type", "LOWER(TRIM(COALESCE({alias}.{column}, ''))) = 'full_image'"),
+            optional_column("file_visual_embeddings", "fve", "embedding_dim", "COALESCE({alias}.{column}, 0) > 0"),
+        ]
+    )
+    identity_valid = " AND ".join(
+        [
+            required_column("file_identity_links", "fil", "identity_id", "{alias}.{column} IS NOT NULL"),
+            required_column("file_identity_links", "fil", "link_type", "TRIM(COALESCE({alias}.{column}, '')) <> ''"),
+            required_column("file_identity_links", "fil", "source", "TRIM(COALESCE({alias}.{column}, '')) <> ''"),
+        ]
+    )
+    tag_value_column = "tag_norm" if "tag_norm" in table_columns["image_tags"] else "tag"
+    tag_valid = " AND ".join(
+        [
+            required_column("image_tags", "it", tag_value_column, "TRIM(COALESCE({alias}.{column}, '')) <> ''"),
+            required_column("image_tags", "it", "source", "TRIM(COALESCE({alias}.{column}, '')) <> ''"),
+            required_column("image_tags", "it", "tag_type", "TRIM(COALESCE({alias}.{column}, '')) <> ''"),
+        ]
+    )
+    watermark_valid = " AND ".join(
+        [
+            required_column("watermark_annotations", "wa", "tag", "TRIM(COALESCE({alias}.{column}, '')) <> ''"),
+            required_column("watermark_annotations", "wa", "source", "TRIM(COALESCE({alias}.{column}, '')) <> ''"),
+            required_column("watermark_annotations", "wa", "status", "TRIM(COALESCE({alias}.{column}, '')) <> ''"),
+        ]
+    )
+    image_region_valid_parts = [
+        required_column("image_regions", "ir", "region_type", "LOWER(TRIM(COALESCE({alias}.{column}, ''))) IN ('person', 'full_person', 'upper_body', 'torso', 'legs')"),
+    ]
+    if "region_usable" in table_columns["image_regions"]:
+        image_region_valid_parts.append("COALESCE(ir.region_usable, 0) = 1")
+    elif {"bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2"}.issubset(table_columns["image_regions"]):
+        image_region_valid_parts.extend(["ir.bbox_x2 > ir.bbox_x1", "ir.bbox_y2 > ir.bbox_y1"])
     else:
-        region_embedding_exists_sql = "0"
+        image_region_valid_parts.append("0")
+    if {"crop_width", "crop_height"}.issubset(table_columns["image_regions"]):
+        image_region_valid_parts.extend(["COALESCE(ir.crop_width, 0) > 0", "COALESCE(ir.crop_height, 0) > 0"])
+    image_region_valid_parts.extend(
+        [
+            optional_column("image_regions", "ir", "detector_model", "TRIM(COALESCE({alias}.{column}, '')) <> ''"),
+            optional_column("image_regions", "ir", "detector_version", "TRIM(COALESCE({alias}.{column}, '')) <> ''"),
+        ]
+    )
+    image_region_valid = " AND ".join(image_region_valid_parts)
+    perceptual_valid = " AND ".join(
+        [
+            required_column("perceptual_hashes", "ph", "status", "LOWER(TRIM(COALESCE({alias}.{column}, ''))) = 'ok'"),
+            required_column("perceptual_hashes", "ph", "hash_hex", "TRIM(COALESCE({alias}.{column}, '')) <> ''"),
+            required_column("perceptual_hashes", "ph", "algorithm", "TRIM(COALESCE({alias}.{column}, '')) <> ''"),
+            required_column("perceptual_hashes", "ph", "model_version", "TRIM(COALESCE({alias}.{column}, '')) <> ''"),
+        ]
+    )
+    generic_region_state_sql = "'unavailable'"
+    region_columns = table_columns["region_embeddings"]
+    image_region_columns = table_columns["image_regions"]
+    region_valid = " AND ".join(
+        [
+            required_column("region_embeddings", "re", "status", "LOWER(TRIM(COALESCE({alias}.{column}, ''))) = 'embedded'"),
+            required_column("region_embeddings", "re", "embedding", "LENGTH({alias}.{column}) > 0"),
+            required_column("region_embeddings", "re", "model_name", "TRIM(COALESCE({alias}.{column}, '')) <> ''"),
+            optional_column("region_embeddings", "re", "model_version", "TRIM(COALESCE({alias}.{column}, '')) <> ''"),
+            optional_column("region_embeddings", "re", "embedding_dim", "COALESCE({alias}.{column}, 0) > 0"),
+        ]
+    )
+    if _table_exists(db, "region_embeddings") and "file_id" in region_columns:
+        generic_region_state_sql = artifact_state_sql("region_embeddings", "re", region_valid)
+    elif (
+        _table_exists(db, "region_embeddings")
+        and _table_exists(db, "image_regions")
+        and "region_id" in region_columns
+        and "region_id" in image_region_columns
+        and "file_id" in image_region_columns
+    ):
+        generic_region_state_sql = (
+            "CASE "
+            "WHEN EXISTS(SELECT 1 FROM image_regions ire JOIN region_embeddings re ON re.region_id = ire.region_id "
+            f"WHERE ire.file_id = f.file_id AND ({region_valid})) THEN 'valid_present' "
+            "WHEN EXISTS(SELECT 1 FROM image_regions ire JOIN region_embeddings re ON re.region_id = ire.region_id "
+            "WHERE ire.file_id = f.file_id) THEN 'row_present_unvalidated' "
+            "ELSE 'missing' END"
+        )
+    gap_status_sql = "COALESCE(g.search_processing_status, 'ready')" if _view_exists(db, "v_search_processing_gaps") else "'unavailable'"
+    gap_join_sql = "LEFT JOIN v_search_processing_gaps AS g ON g.file_id = f.file_id" if _view_exists(db, "v_search_processing_gaps") else ""
     query = f"""
         SELECT
             f.file_id,
-            f.root_name,
-            f.relative_path,
-            f.path,
-            f.size_bytes,
-            f.mtime_ns,
-            f.needs_metadata,
-            f.needs_face_embedding,
-            f.needs_image_embedding,
-            f.needs_tag_normalization,
-            COALESCE(g.search_processing_status, 'ready') AS search_processing_status,
-            EXISTS(SELECT 1 FROM asset_hashes ah WHERE ah.file_id = f.file_id AND ah.content_hash IS NOT NULL AND TRIM(ah.content_hash) <> '' AND LOWER(COALESCE(ah.status, '')) = 'ok') AS has_exact_hash,
-            EXISTS(SELECT 1 FROM face_embeddings fe WHERE fe.file_id = f.file_id) AS has_face_embeddings,
-            EXISTS(SELECT 1 FROM image_embeddings ie WHERE ie.file_id = f.file_id) AS has_siglip,
-            EXISTS(SELECT 1 FROM file_visual_embeddings fve WHERE fve.file_id = f.file_id) AS has_dino,
-            EXISTS(SELECT 1 FROM file_identity_links fil WHERE fil.file_id = f.file_id) AS has_identity_links,
-            EXISTS(SELECT 1 FROM image_tags it WHERE it.file_id = f.file_id) AS has_image_tags,
-            EXISTS(SELECT 1 FROM watermark_annotations wa WHERE wa.file_id = f.file_id) AS has_watermark,
-            EXISTS(SELECT 1 FROM image_regions ir WHERE ir.file_id = f.file_id) AS has_image_regions,
-            {region_embedding_exists_sql} AS has_region_embeddings,
-            EXISTS(SELECT 1 FROM pose_derived_file_summaries pfs WHERE pfs.file_id = f.file_id) AS has_pose_summary,
-            EXISTS(SELECT 1 FROM person_pose_file_runs pfr WHERE pfr.file_id = f.file_id) AS has_pose_run,
-            EXISTS(SELECT 1 FROM pose_derived_person_metrics pm WHERE pm.file_id = f.file_id) AS has_pose_metrics,
-            EXISTS(SELECT 1 FROM pose_derived_regions pr WHERE pr.file_id = f.file_id) AS has_pose_regions,
-            EXISTS(SELECT 1 FROM pose_derived_labels pl WHERE pl.file_id = f.file_id) AS has_pose_labels
+            {file_column('root_name')} AS root_name,
+            {file_column('relative_path')} AS relative_path,
+            {file_column('path')} AS path,
+            {file_column('size_bytes')} AS size_bytes,
+            {file_column('mtime_ns')} AS mtime_ns,
+            {file_column('read_error')} AS read_error,
+            {file_column('width')} AS width,
+            {file_column('height')} AS height,
+            {file_column('needs_metadata')} AS needs_metadata,
+            {file_column('needs_face_embedding')} AS needs_face_embedding,
+            {file_column('needs_image_embedding')} AS needs_image_embedding,
+            {file_column('needs_tag_normalization')} AS needs_tag_normalization,
+            {gap_status_sql} AS search_processing_status,
+            {artifact_state_sql('asset_hashes', 'ah', exact_hash_valid)} AS exact_hash_state,
+            {artifact_state_sql('face_embeddings', 'fe', face_valid)} AS face_embedding_state,
+            {artifact_state_sql('image_embeddings', 'ie', siglip_valid)} AS siglip_state,
+            {artifact_state_sql('file_visual_embeddings', 'fve', dino_valid)} AS dino_state,
+            {artifact_state_sql('file_identity_links', 'fil', identity_valid)} AS identity_link_state,
+            {artifact_state_sql('image_tags', 'it', tag_valid)} AS tag_state,
+            {artifact_state_sql('watermark_annotations', 'wa', watermark_valid)} AS watermark_state,
+            {artifact_state_sql('image_regions', 'ir', image_region_valid)} AS body_crop_state,
+            {generic_region_state_sql} AS generic_region_embedding_state,
+            {artifact_state_sql('perceptual_hashes', 'ph', perceptual_valid)} AS perceptual_hash_state
         FROM files AS f
-        LEFT JOIN v_search_processing_gaps AS g
-          ON g.file_id = f.file_id
+        {gap_join_sql}
         WHERE f.file_id IN ({placeholders})
-        ORDER BY f.file_id
     """
-    rows = db.fetch_all(query, ids)
+    rows_by_id = {int(row["file_id"]): row for row in db.fetch_all(query, ids)}
+    rows = [rows_by_id[file_id] for file_id in ids if file_id in rows_by_id]
     row_payloads: list[dict[str, Any]] = []
     artifact_gap_matrix: list[dict[str, Any]] = []
     for row in rows:
         needs_metadata = int(row["needs_metadata"]) if row["needs_metadata"] is not None else None
-        has_exact_hash = bool(row["has_exact_hash"])
-        has_face_embeddings = bool(row["has_face_embeddings"])
-        has_siglip = bool(row["has_siglip"])
-        has_dino = bool(row["has_dino"])
-        has_identity_links = bool(row["has_identity_links"])
-        has_image_tags = bool(row["has_image_tags"])
-        has_watermark = bool(row["has_watermark"])
-        has_image_regions = bool(row["has_image_regions"])
-        has_region_embeddings = bool(row["has_region_embeddings"])
-        has_pose_summary = bool(row["has_pose_summary"])
-        has_pose_run = bool(row["has_pose_run"])
-        has_pose_metrics = bool(row["has_pose_metrics"])
-        has_pose_regions = bool(row["has_pose_regions"])
-        has_pose_labels = bool(row["has_pose_labels"])
+        exact_hash_state = str(row["exact_hash_state"])
+        face_embedding_state = str(row["face_embedding_state"])
+        siglip_state = str(row["siglip_state"])
+        dino_state = str(row["dino_state"])
+        identity_link_state = str(row["identity_link_state"])
+        tag_state = str(row["tag_state"])
+        watermark_state = str(row["watermark_state"])
+        body_crop_state = str(row["body_crop_state"])
+        generic_region_embedding_state = str(row["generic_region_embedding_state"])
+        perceptual_hash_state = str(row["perceptual_hash_state"])
+        read_error = str(row["read_error"]) if row["read_error"] else None
+        dimensions_available = "width" in files_columns and "height" in files_columns
+        dimensions_known = dimensions_available and (row["width"] or 0) > 0 and (row["height"] or 0) > 0
+        basic_metadata_available = "size_bytes" in files_columns and "mtime_ns" in files_columns
+        basic_metadata_known = basic_metadata_available and row["size_bytes"] is not None and row["mtime_ns"] is not None
+        decode_validation_state = (
+            "unavailable"
+            if not dimensions_available and "read_error" not in files_columns
+            else "valid_present"
+            if not read_error and dimensions_known
+            else "row_present_unvalidated"
+        )
+        dimensions_basic_metadata_state = (
+            "unavailable"
+            if not dimensions_available and not basic_metadata_available
+            else "valid_present"
+            if dimensions_known
+            else "row_present_unvalidated"
+            if basic_metadata_known
+            else "missing"
+        )
+        global_image_embedding_state = (
+            "valid_present"
+            if "valid_present" in {siglip_state, dino_state}
+            else "row_present_unvalidated"
+            if "row_present_unvalidated" in {siglip_state, dino_state}
+            else "unavailable"
+            if siglip_state == dino_state == "unavailable"
+            else "missing"
+        )
+        outfit_evidence_state = (
+            "row_present_unvalidated"
+            if generic_region_embedding_state in {"valid_present", "row_present_unvalidated"}
+            else generic_region_embedding_state
+        )
+        setting_evidence_state = (
+            "row_present_unvalidated"
+            if global_image_embedding_state in {"valid_present", "row_present_unvalidated"}
+            else global_image_embedding_state
+        )
         artifact_gap_matrix.append(
             {
                 "file_id": int(row["file_id"]),
                 "relative_path": str(row["relative_path"]) if row["relative_path"] is not None else None,
-                "exact_hash_state": "present" if has_exact_hash else "missing",
-                "metadata_exif_state": "pending" if needs_metadata == 1 else "unknown",
-                "face_detection_state": "missing_or_unconfirmed",
-                "face_embedding_state": "present" if has_face_embeddings else "missing",
-                "siglip_state": "present" if has_siglip else "missing",
-                "dino_state": "present" if has_dino else "missing",
-                "body_crop_state": "historical_or_present" if (has_image_regions or has_region_embeddings or has_pose_summary or has_pose_run or has_pose_metrics or has_pose_regions or has_pose_labels) else "missing_or_unconfirmed",
-                "tag_state": "present" if has_image_tags else "missing",
-                "identity_link_state": "present" if has_identity_links else "missing",
-                "watermark_state": "present" if has_watermark else "missing",
+                "exact_hash_state": exact_hash_state,
+                "decode_validation_state": decode_validation_state,
+                "dimensions_basic_metadata_state": dimensions_basic_metadata_state,
+                "metadata_exif_state": "unavailable",
+                "face_detection_state": face_embedding_state,
+                "face_embedding_state": face_embedding_state,
+                "siglip_state": siglip_state,
+                "dino_state": dino_state,
+                "global_image_embedding_state": global_image_embedding_state,
+                "outfit_evidence_state": outfit_evidence_state,
+                "setting_evidence_state": setting_evidence_state,
+                "body_crop_state": body_crop_state,
+                "tag_state": tag_state,
+                "identity_link_state": identity_link_state,
+                "watermark_state": watermark_state,
                 "nsfw_state": "unavailable",
                 "blur_state": "unavailable",
                 "quality_state": "unavailable",
                 "aesthetic_state": "unavailable",
+                "other_proven_artifacts": ["perceptual_hash"] if perceptual_hash_state == "valid_present" else [],
+                "perceptual_hash_state": perceptual_hash_state,
                 "pose_summary_state": "legacy_view_precedence_artifact_ignored",
+                "pose_scheduling_state": "historical_quarantined_not_scheduled",
                 "legacy_processing_status": str(row["search_processing_status"]),
             }
         )
+        artifact_validity = artifact_gap_matrix[-1]
+        completion_qualified = {
+            key.removesuffix("_state"): value == "valid_present"
+            for key, value in artifact_validity.items()
+            if key.endswith("_state") and value in {"valid_present", "row_present_unvalidated", "missing", "unavailable"}
+        }
         row_payloads.append(
             {
                 "file_id": int(row["file_id"]),
@@ -1661,28 +2341,57 @@ def _case_study(db: ReadOnlySQLite, file_ids: Sequence[int]) -> dict[str, Any]:
                 "needs_tag_normalization": int(row["needs_tag_normalization"]) if row["needs_tag_normalization"] is not None else None,
                 "search_processing_status": str(row["search_processing_status"]),
                 "artifact_presence": {
-                    "exact_hash": has_exact_hash,
-                    "face_embeddings": has_face_embeddings,
-                    "siglip_embeddings": has_siglip,
-                    "dino_embeddings": has_dino,
-                    "identity_links": has_identity_links,
-                    "image_tags": has_image_tags,
-                    "watermark_annotations": has_watermark,
-                    "image_regions": has_image_regions,
-                    "region_embeddings": has_region_embeddings,
-                    "pose_summary": has_pose_summary,
-                    "person_pose_runs": has_pose_run,
-                    "pose_metrics": has_pose_metrics,
-                    "pose_regions": has_pose_regions,
-                    "pose_labels": has_pose_labels,
+                    "exact_hash": exact_hash_state not in {"missing", "unavailable"},
+                    "face_embeddings": face_embedding_state not in {"missing", "unavailable"},
+                    "siglip_embeddings": siglip_state not in {"missing", "unavailable"},
+                    "dino_embeddings": dino_state not in {"missing", "unavailable"},
+                    "identity_links": identity_link_state not in {"missing", "unavailable"},
+                    "image_tags": tag_state not in {"missing", "unavailable"},
+                    "watermark_annotations": watermark_state not in {"missing", "unavailable"},
+                    "image_regions": body_crop_state not in {"missing", "unavailable"},
+                    "region_embeddings": generic_region_embedding_state not in {"missing", "unavailable"},
+                    "perceptual_hashes": perceptual_hash_state not in {"missing", "unavailable"},
                 },
+                "artifact_validity": artifact_validity,
+                "completion_qualified": completion_qualified,
                 "artifact_gap": artifact_gap_matrix[-1],
             }
         )
+    gap_fields = [
+        "exact_hash_state",
+        "decode_validation_state",
+        "dimensions_basic_metadata_state",
+        "metadata_exif_state",
+        "face_embedding_state",
+        "body_crop_state",
+        "global_image_embedding_state",
+        "outfit_evidence_state",
+        "setting_evidence_state",
+        "watermark_state",
+        "blur_state",
+        "quality_state",
+        "nsfw_state",
+        "identity_link_state",
+        "tag_state",
+        "perceptual_hash_state",
+    ]
+    artifact_gap_summary = [
+        {
+            "artifact": field.removesuffix("_state"),
+            "states": [
+                {"state": state, "file_count": count}
+                for state, count in sorted(Counter(str(row[field]) for row in artifact_gap_matrix).items())
+            ],
+        }
+        for field in gap_fields
+    ]
     return {
+        "selection_source": selection_source,
+        "selection_limit": selection_limit,
         "requested_file_ids": ids,
         "rows": row_payloads,
         "artifact_gap_matrix": artifact_gap_matrix,
+        "artifact_gap_summary": artifact_gap_summary,
         "warnings": [],
     }
 
@@ -1889,6 +2598,7 @@ def collect_inventory(
     hf_cache_root: str | Path | None = None,
     ig_folder_index_path: str | Path | None = None,
     case_file_ids: Sequence[int] = (),
+    latest_file_limit: int = 25,
 ) -> dict[str, Any]:
     repo_root_path = Path(repo_root)
     schema = schema_summary(db)
@@ -1898,7 +2608,15 @@ def collect_inventory(
     coverage = _production_coverage(db)
     contracts = _database_artifact_contracts(db)
     gap_logic = _processing_gap_logic(db)
-    case_study = _case_study(db, case_file_ids)
+    explicit_case_ids = list(dict.fromkeys(int(file_id) for file_id in case_file_ids))
+    bounded_latest_limit = max(0, min(int(latest_file_limit), MAX_LATEST_FILE_LIMIT))
+    selected_file_ids = explicit_case_ids or _latest_file_ids(db, bounded_latest_limit)
+    case_study = _case_study(
+        db,
+        selected_file_ids,
+        selection_source="explicit_file_ids" if explicit_case_ids else "latest_registered_files",
+        selection_limit=None if explicit_case_ids else bounded_latest_limit,
+    )
     capability_inventory = _capability_inventory(db, script_inventory, model_inventory)
     inventory = {
         "inventory_type": "model_pipeline_inventory",
@@ -1973,7 +2691,17 @@ def render_markdown(inventory: dict[str, Any]) -> str:
         f"- views: `{inventory.get('database', {}).get('schema_counts', {}).get('view', 0)}`",
         f"- scripts discovered: `{inventory.get('script_inventory', {}).get('counts', {}).get('total_count', 0)}`",
         f"- executable scripts: `{inventory.get('script_inventory', {}).get('counts', {}).get('executable_script_count', 0)}`",
+        f"- classified executables: `{inventory.get('script_inventory', {}).get('counts', {}).get('classified_executable_count', 0)}`",
+        f"- unknown executables: `{inventory.get('script_inventory', {}).get('counts', {}).get('unknown_executable_count', 0)}`",
         f"- documentation/reference files: `{inventory.get('script_inventory', {}).get('counts', {}).get('documentation_count', 0)}`",
+        f"- excluded reference files: `{inventory.get('script_inventory', {}).get('counts', {}).get('excluded_file_count', 0)}`",
+        f"- unreadable files: `{inventory.get('script_inventory', {}).get('counts', {}).get('unreadable_file_count', 0)}`",
+        f"- direct SQLite writers: `{inventory.get('script_inventory', {}).get('counts', {}).get('direct_sqlite_writer_count', 0)}`",
+        f"- source/EXIF mutators: `{inventory.get('script_inventory', {}).get('counts', {}).get('source_mutator_count', 0)}`",
+        f"- unsafe writer or source mutator scripts: `{inventory.get('script_inventory', {}).get('counts', {}).get('unsafe_writer_or_source_mutator_count', 0)}`",
+        f"- logical capabilities: `{inventory.get('script_inventory', {}).get('grouping', {}).get('logical_capability_count', 0)}`",
+        f"- script variants: `{inventory.get('script_inventory', {}).get('grouping', {}).get('script_variant_count', 0)}`",
+        f"- duplicate script groups: `{inventory.get('script_inventory', {}).get('grouping', {}).get('duplicate_script_group_count', 0)}`",
         f"- configuration files: `{inventory.get('script_inventory', {}).get('counts', {}).get('configuration_count', 0)}`",
         f"- unknown relevant files: `{inventory.get('script_inventory', {}).get('counts', {}).get('unknown_relevant_count', 0)}`",
         f"- model artifact files: `{inventory.get('model_inventory', {}).get('summary', {}).get('artifact_file_count', 0)}`",
@@ -2007,6 +2735,7 @@ def render_markdown(inventory: dict[str, Any]) -> str:
     script_inventory = inventory.get("script_inventory", {})
     if script_inventory.get("status"):
         lines.append(f"- status: `{script_inventory.get('status')}`")
+    lines.append(f"- scope_mode: `{script_inventory.get('scope_mode')}`")
     for warning in script_inventory.get("warnings", []) or []:
         lines.append(f"- warning: {warning}")
     script_rows = inventory.get("script_inventory", {}).get("entries", [])
@@ -2017,18 +2746,20 @@ def render_markdown(inventory: dict[str, Any]) -> str:
                     "path": row.get("path"),
                     "kind": row.get("kind"),
                     "category": row.get("category"),
-                    "workflow_role": row.get("workflow_role"),
-                    "workflow_stage": row.get("workflow_stage"),
-                    "status": row.get("status"),
+                    "capability_ids": ", ".join(row.get("capability_ids") or []),
+                    "stage": row.get("approximate_stage"),
+                    "recommended_status": row.get("recommended_status"),
                     "provider": row.get("provider"),
                     "model": row.get("model"),
+                    "args": ", ".join(row.get("command_line_arguments") or []),
+                    "db_reads": ", ".join(row.get("sqlite_tables_read") or []),
                     "db_writes": ", ".join(row.get("db_writes") or []),
-                    "safe_to_rerun": row.get("safe_to_rerun"),
-                    "belongs_in_incremental_workflow": row.get("belongs_in_incremental_workflow"),
+                    "source_risk": row.get("source_image_mutation_risk"),
+                    "confidence": row.get("classification_confidence"),
                 }
                 for row in script_rows
             ],
-            ["path", "kind", "category", "workflow_role", "workflow_stage", "status", "provider", "model", "db_writes", "safe_to_rerun", "belongs_in_incremental_workflow"],
+            ["path", "kind", "category", "capability_ids", "stage", "recommended_status", "provider", "model", "args", "db_reads", "db_writes", "source_risk", "confidence"],
         )
     )
 
@@ -2036,6 +2767,7 @@ def render_markdown(inventory: dict[str, Any]) -> str:
     model_inventory = inventory.get("model_inventory", {})
     if model_inventory.get("status"):
         lines.append(f"- status: `{model_inventory.get('status')}`")
+    lines.append(f"- discovery_mode: `{model_inventory.get('discovery_mode')}`")
     for warning in model_inventory.get("warnings", []) or []:
         lines.append(f"- warning: {warning}")
     summary = model_inventory.get("summary", {})
@@ -2055,12 +2787,12 @@ def render_markdown(inventory: dict[str, Any]) -> str:
     lines.extend(
         _markdown_rows(
             inventory.get("model_inventory", {}).get("entries", []),
-            ["path", "kind", "provider", "model", "bytes", "modified_at", "notes"],
+            ["path", "kind", "provider", "model", "bytes", "content_sha256", "modified_at", "notes"],
         )
     )
 
     lines.extend(["", "## Capability Inventory", ""])
-    lines.extend(_markdown_rows(inventory.get("capability_inventory", []), ["capability", "producer_found", "database_storage_found", "production_coverage", "current_usability", "workflow_decision"]))
+    lines.extend(_markdown_rows(inventory.get("capability_inventory", []), ["capability_id", "display_name", "approximate_stage", "producer_exists", "producer_scripts", "storage_schema_exists", "production_rows_exist", "coverage_measurable", "search_usable", "safe_adapter_exists", "unsafe_direct_writers", "recommended_status"]))
 
     lines.extend(["", "## Database Artifact Contracts", ""])
     lines.extend(
@@ -2153,17 +2885,29 @@ def render_markdown(inventory: dict[str, Any]) -> str:
 
     lines.extend(["## New-File Gap Case Study", ""])
     case = inventory.get("case_study", {})
+    lines.extend(
+        [
+            f"- selection_source: `{case.get('selection_source')}`",
+            f"- selection_limit: `{case.get('selection_limit')}`",
+            f"- selected_file_count: `{len(case.get('requested_file_ids', []))}`",
+        ]
+    )
     matrix = case.get("artifact_gap_matrix", [])
     if matrix:
         lines.extend(_markdown_rows(matrix, [
             "file_id",
             "relative_path",
             "exact_hash_state",
+            "decode_validation_state",
+            "dimensions_basic_metadata_state",
             "metadata_exif_state",
             "face_detection_state",
             "face_embedding_state",
             "siglip_state",
             "dino_state",
+            "global_image_embedding_state",
+            "outfit_evidence_state",
+            "setting_evidence_state",
             "body_crop_state",
             "tag_state",
             "identity_link_state",
@@ -2173,10 +2917,15 @@ def render_markdown(inventory: dict[str, Any]) -> str:
             "quality_state",
             "aesthetic_state",
             "pose_summary_state",
+            "pose_scheduling_state",
             "legacy_processing_status",
         ]))
     else:
         lines.append("- none")
+
+    if case.get("artifact_gap_summary"):
+        lines.extend(["", "### Independent Artifact Gap Summary", ""])
+        lines.extend(_markdown_rows(case.get("artifact_gap_summary", []), ["artifact", "states"]))
 
     lines.extend(["", "## Processing-Gap Logic", ""])
     gap = inventory.get("processing_gap_logic", {})
@@ -2209,6 +2958,19 @@ def render_markdown(inventory: dict[str, Any]) -> str:
 
     lines.extend(["", "## Proposed Incremental Sequence", ""])
     lines.extend(f"- {step}" for step in inventory.get("proposed_incremental_sequence", []))
+
+    lines.extend(
+        [
+            "",
+            "## Proposed New-Image Workflow Boundary",
+            "",
+            "- Can do now: controlled registration, exact hashes, decode/basic evidence already recorded by reviewed ingestion paths, and manually reviewed use of proven artifact producers.",
+            "- Needs reviewed adapters: direct SQLite embedding, identity, tag, watermark, and scoring producers must be wrapped in bounded transactional contracts before one-click use.",
+            "- Missing: a reviewed orchestrator, independent gap scheduler, safe model adapters, durable run provenance, and verified storage for producer-only capabilities.",
+            "- Deliberately deferred: pose/stick-figure processing, automatic person detection, and any source-image or EXIF mutation.",
+            "- Target flow: registered file -> exact hash -> decode/basic metadata -> reviewed artifact producers -> independent processing gaps -> optional/manual stages -> searchable evidence.",
+        ]
+    )
 
     lines.extend(["", "## Unresolved Questions", ""])
     lines.extend(f"- {item}" for item in inventory.get("unresolved_questions", []))

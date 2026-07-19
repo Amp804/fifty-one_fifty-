@@ -10,6 +10,7 @@ from unittest import mock
 
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.model_pipeline_inventory import (
+    MAX_SCRIPT_DIGEST_BYTES,
     collect_inventory,
     discover_model_artifacts,
     discover_script_inventory,
@@ -28,16 +29,18 @@ def _write_text(path: Path, text: str) -> None:
 
 
 def _build_scripts_fixture(root: Path) -> Path:
+    _write_text(root / "yolo26n-pose.pt", "pose checkpoint")
     _write_text(root / "scan_library_incremental.py", "def main():\n    return 'scan'\n")
-    _write_text(root / "library_index" / "build_asset_hashes.py", "HASH = 'sha256'\n")
-    _write_text(root / "library_index" / "hash_summary.md", "hash summary\n")
-    _write_text(root / "IG_tag_scan" / "ig_tag_scan.py", "EXIFTOOL = True\n")
-    _write_text(root / "censor_nudenet" / "censor_nudenet.py", "NUDENET = True\n")
-    _write_text(root / "tools" / "run_face_queue.py", "MODEL_NAME = 'buffalo_l'\n")
-    _write_text(root / "tools" / "build_dinov3_visual_embeddings.py", "MODEL_REPOSITORY = 'facebook/dinov3-vitl16-pretrain-lvd1689m'\n")
-    _write_text(root / "tools" / "run_image_embed_queue.py", "MODEL_NAME = 'google/siglip2-so400m-patch14-384'\n")
-    _write_text(root / "tools" / "build_identity_foundation.py", "identity = True\n")
-    _write_text(root / "tools" / "run_person_pose_production_chunk.py", "POSE = 'rtmw_pose384_yolo26n_det'\n")
+    _write_text(root / "build_asset_hashes.py", "import hashlib\nHASH = hashlib.sha256\n")
+    _write_text(root / "hash_summary.md", "hash summary\n")
+    _write_text(root / "ordinary_maintenance.py", "def helper():\n    return None\n")
+    _write_text(root / "IG_tag_scan" / "ig_tag_scan.py", "import subprocess\nEXIFTOOL = True\n")
+    _write_text(root / "censor_nudenet" / "censor_nudenet.py", "from nudenet import NudeDetector\n")
+    _write_text(root / "tools" / "run_face_queue.py", "from insightface.app import FaceAnalysis\nMODEL_NAME = 'buffalo_l'\n")
+    _write_text(root / "tools" / "build_dinov3_visual_embeddings.py", "import torch\nMODEL_REPOSITORY = 'facebook/dinov3-vitl16-pretrain-lvd1689m'\n")
+    _write_text(root / "tools" / "run_image_embed_queue.py", "from transformers import AutoModel\nMODEL_NAME = 'google/siglip2-so400m-patch14-384'\n")
+    _write_text(root / "tools" / "build_identity_foundation.py", "import sqlite3\nSQL = 'INSERT INTO file_identity_links VALUES (?)'\n")
+    _write_text(root / "tools" / "run_person_pose_production_chunk.py", "import onnxruntime\nPOSE = 'rtmw_pose384_yolo26n_det'\n")
     _write_text(root / "tools" / "validate_person_pose_chunk_run.ps1", "Write-Host 'pose'\n")
     _write_text(root / "tools" / "Run-IG-SigLIP2-embeddings.bat", "@echo off\r\npython run_image_embed_queue.py\r\n")
     _write_text(root / "tools" / "export_perceptual_review.py", "review = True\n")
@@ -45,13 +48,13 @@ def _build_scripts_fixture(root: Path) -> Path:
 
 
 def _build_model_fixture(root: Path) -> tuple[Path, Path, Path]:
-    scripts_root = root / "scripts"
+    scripts_root = root / "library_index"
     pose_root = root / "pose_pipeline"
     hf_root = root / "hf_cache"
-    _write_text(scripts_root / "library_index" / "yolo26n-pose.pt", "pose checkpoint")
+    _write_text(scripts_root / "yolo26n-pose.pt", "pose checkpoint")
     _write_text(pose_root / "hub" / "checkpoints" / "rtmw-dw-x-l_simcc-cocktail14_270e-384x288_20231122.onnx", "rtmw")
     _write_text(pose_root / "hub" / "checkpoints" / "yolox_m_8xb8-300e_humanart-c2c7a14a.onnx", "yolox")
-    _write_text(pose_root / "hub" / "checkpoints" / "yolo26n-pose.pt", "yolo")
+    _write_text(pose_root / "hub" / "checkpoints" / "yolo26n-pose.pt", "pose checkpoint")
     siglip = hf_root / "hub" / "models--google--siglip2-so400m-patch14-384" / "snapshots" / "e8e487298228002f3d8a82e0cd5c8ea9c567f57f"
     _write_text(siglip / "config.json", "{}")
     _write_text(siglip / "model.safetensors", "siglip")
@@ -77,6 +80,8 @@ def _build_inventory_db(path: Path, *, include_asset_hashes: bool = True, includ
                 parent_folder TEXT,
                 size_bytes INTEGER,
                 mtime_ns INTEGER,
+                width INTEGER,
+                height INTEGER,
                 missing INTEGER DEFAULT 0,
                 needs_metadata INTEGER DEFAULT 0,
                 needs_face_embedding INTEGER DEFAULT 0,
@@ -123,11 +128,14 @@ def _build_inventory_db(path: Path, *, include_asset_hashes: bool = True, includ
                 file_id INTEGER,
                 region_type TEXT,
                 region_usable INTEGER,
-                usable_for_embedding INTEGER
+                usable_for_embedding INTEGER,
+                detector_model TEXT,
+                detector_version TEXT
             );
             CREATE TABLE region_embeddings (
                 file_id INTEGER,
                 model_name TEXT,
+                model_version TEXT,
                 status TEXT,
                 embedding BLOB
             );
@@ -166,12 +174,15 @@ def _build_inventory_db(path: Path, *, include_asset_hashes: bool = True, includ
             );
             CREATE TABLE image_tags (
                 file_id INTEGER,
+                tag TEXT,
+                tag_norm TEXT,
                 source TEXT,
                 tag_type TEXT,
                 is_manual INTEGER
             );
             CREATE TABLE file_identity_links (
                 file_id INTEGER,
+                identity_id INTEGER,
                 source TEXT,
                 link_type TEXT
             );
@@ -212,15 +223,15 @@ def _build_inventory_db(path: Path, *, include_asset_hashes: bool = True, includ
         conn.executemany(
             """
             INSERT INTO files (
-                file_id, path, root_name, relative_path, parent_folder, size_bytes, mtime_ns, missing,
+                file_id, path, root_name, relative_path, parent_folder, size_bytes, mtime_ns, width, height, missing,
                 needs_metadata, needs_face_embedding, needs_image_embedding, needs_tag_normalization, read_error, face_status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
-                (1, r"G:\photo_data\working_sets\ig\a\one.jpg", "ig", r"a\one.jpg", r"a", 100, 10, 0, 1, 0, 1, 1, None, "ready"),
-                (2, r"G:\photo_data\working_sets\ig\a\two.jpg", "ig", r"a\two.jpg", r"a", 100, 20, 0, 1, 0, 1, 1, None, "ready"),
-                (3, r"G:\photo_data\working_sets\ig\b\three.jpg", "ig", r"b\three.jpg", r"b", 100, 30, 0, 1, 0, 1, 1, None, "ready"),
-                (4, r"G:\photo_data\working_sets\ig\c\four.jpg", "ig", r"c\four.jpg", r"c", 100, 40, 0, 1, 0, 1, 1, None, "ready"),
+                (1, r"G:\photo_data\working_sets\ig\a\one.jpg", "ig", r"a\one.jpg", r"a", 100, 10, 100, 100, 0, 1, 0, 1, 1, None, "ready"),
+                (2, r"G:\photo_data\working_sets\ig\a\two.jpg", "ig", r"a\two.jpg", r"a", 100, 20, 200, 300, 0, 1, 0, 1, 1, None, "ready"),
+                (3, r"G:\photo_data\working_sets\ig\b\three.jpg", "ig", r"b\three.jpg", r"b", 100, 30, None, None, 0, 1, 0, 1, 1, None, "ready"),
+                (4, r"G:\photo_data\working_sets\ig\c\four.jpg", "ig", r"c\four.jpg", r"c", 100, 40, None, None, 0, 1, 0, 1, 1, "decode failed", "ready"),
             ],
         )
         if include_asset_hashes:
@@ -288,16 +299,24 @@ def _build_inventory_db(path: Path, *, include_asset_hashes: bool = True, includ
             [(2, "derived")],
         )
         conn.executemany(
+            "INSERT INTO image_regions (file_id, region_type, region_usable, usable_for_embedding, detector_model, detector_version) VALUES (?, ?, ?, ?, ?, ?)",
+            [(2, "person", 1, 1, "person_detector", "v1")],
+        )
+        conn.executemany(
+            "INSERT INTO region_embeddings (file_id, model_name, model_version, status, embedding) VALUES (?, ?, ?, ?, ?)",
+            [(2, "region_model", "v1", "embedded", b"region")],
+        )
+        conn.executemany(
             "INSERT INTO watermark_annotations (file_id, tag, source, status) VALUES (?, ?, ?, ?)",
             [(1, "wm", "folder_path", "bbox_needed"), (2, "nc", "folder_path", "bbox_needed")],
         )
         conn.executemany(
-            "INSERT INTO image_tags (file_id, source, tag_type, is_manual) VALUES (?, ?, ?, ?)",
-            [(1, "folder_path", "source_folder", 0), (2, "unexpected_source", "quality", 1)],
+            "INSERT INTO image_tags (file_id, tag, tag_norm, source, tag_type, is_manual) VALUES (?, ?, ?, ?, ?, ?)",
+            [(1, "portrait", "portrait", "folder_path", "source_folder", 0), (2, "good", "good", "unexpected_source", "quality", 1)],
         )
         conn.executemany(
-            "INSERT INTO file_identity_links (file_id, source, link_type) VALUES (?, ?, ?)",
-            [(1, "ig_parent_folder", "home_folder_member"), (2, "unexpected_identity_source", "curated_override")],
+            "INSERT INTO file_identity_links (file_id, identity_id, source, link_type) VALUES (?, ?, ?, ?)",
+            [(1, 10, "ig_parent_folder", "home_folder_member"), (2, 20, "unexpected_identity_source", "curated_override")],
         )
         conn.executemany(
             "INSERT INTO identity_aliases (source_root, alias_type) VALUES (?, ?)",
@@ -355,18 +374,46 @@ class ModelPipelineInventoryTests(unittest.TestCase):
             self.assertIn("powershell", kinds)
             self.assertGreater(counts["executable_script_count"], 0)
             self.assertGreater(counts["documentation_count"], 0)
+            self.assertEqual(
+                counts["classified_executable_count"] + counts["unknown_executable_count"],
+                counts["executable_script_count"],
+            )
+            self.assertEqual(counts["reference_file_count"], counts["documentation_count"])
+            self.assertEqual(counts["unreadable_file_count"], 0)
             self.assertEqual(counts["total_count"], len(inventory["entries"]))
             self.assertGreater(counts["total_count"], counts["executable_script_count"])
             self.assertTrue(any("build_asset_hashes.py" in path for path in paths))
             self.assertTrue(any("scan_library_incremental.py" in path for path in paths))
+            self.assertIn("ordinary_maintenance.py", paths)
 
-    def test_model_artifact_discovery_reports_paths_sizes_and_model_names_without_reading_binaries(self) -> None:
+    def test_script_root_is_exact_and_does_not_include_parent_siblings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp) / "scripts"
+            exact_root = parent / "library_index"
+            _write_text(exact_root / "plain.py", "def helper():\n    return None\n")
+            _write_text(exact_root / "notes.md", "unrelated reference\n")
+            _write_text(exact_root / "face_notes.md", "face reference\n")
+            _write_text(parent / "captions" / "outside.py", "raise RuntimeError('outside scope')\n")
+            inventory = discover_script_inventory(exact_root)
+            paths = {row["path"] for row in inventory["entries"]}
+            self.assertEqual(inventory["scope_mode"], "exact_root_recursive")
+            self.assertIn("plain.py", paths)
+            self.assertIn("face_notes.md", paths)
+            self.assertNotIn("notes.md", paths)
+            self.assertFalse(any("outside.py" in path for path in paths))
+            self.assertEqual(inventory["counts"]["executable_script_count"], 1)
+            self.assertEqual(inventory["counts"]["unknown_executable_count"], 1)
+            self.assertEqual(inventory["counts"]["reference_file_count"], 1)
+            self.assertEqual(inventory["counts"]["excluded_file_count"], 1)
+
+    def test_model_artifact_discovery_groups_only_digest_proven_checkpoint_copies(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             scripts_root, pose_root, hf_root = _build_model_fixture(Path(tmp))
             inventory = discover_model_artifacts(scripts_root, pose_root, hf_root)
             entries = inventory["entries"]
             summary = inventory["summary"]
             self.assertEqual(inventory["status"], "present")
+            self.assertEqual(inventory["discovery_mode"], "known_artifact_paths")
             self.assertEqual(len(entries), 10)
             self.assertEqual(summary["artifact_file_count"], 10)
             self.assertEqual(summary["unique_logical_model_count"], 5)
@@ -378,6 +425,7 @@ class ModelPipelineInventoryTests(unittest.TestCase):
             self.assertTrue(any(entry["model"] == "google/siglip2-so400m-patch14-384" for entry in entries))
             self.assertTrue(any(entry["model"] == "facebook/dinov3-vitl16-pretrain-lvd1689m" for entry in entries))
             self.assertTrue(any(entry["path"].endswith("yolo26n-pose.pt") for entry in entries))
+            self.assertFalse(any("library_index/library_index" in entry["path"] for entry in entries))
             self.assertTrue(all("bytes" in entry and entry["bytes"] > 0 for entry in entries))
 
     def test_missing_roots_return_not_supplied_or_partially_available(self) -> None:
@@ -449,7 +497,7 @@ class ModelPipelineInventoryTests(unittest.TestCase):
             self.assertEqual(capability_rows["blur_scoring"]["producer_found"], False)
             self.assertEqual(capability_rows["image_quality_scoring"]["database_storage_found"], False)
             self.assertEqual(capability_rows["aesthetic_scoring"]["database_storage_found"], False)
-            self.assertEqual(capability_rows["exif_windows_properties_metadata"]["database_storage_found"], True)
+            self.assertEqual(capability_rows["exif_windows_properties_metadata"]["database_storage_found"], False)
             self.assertEqual(capability_rows["body_crop_and_body_embedding_evidence"]["workflow_decision"], "include_historical_only")
             case_row = inventory["case_study"]["rows"][0]
             gap_row = inventory["case_study"]["artifact_gap_matrix"][0]
@@ -458,12 +506,14 @@ class ModelPipelineInventoryTests(unittest.TestCase):
             self.assertFalse(case_row["artifact_presence"]["face_embeddings"])
             self.assertFalse(case_row["artifact_presence"]["siglip_embeddings"])
             self.assertFalse(case_row["artifact_presence"]["dino_embeddings"])
-            self.assertEqual(gap_row["exact_hash_state"], "present")
-            self.assertEqual(gap_row["metadata_exif_state"], "pending")
+            self.assertEqual(gap_row["exact_hash_state"], "valid_present")
+            self.assertEqual(gap_row["dimensions_basic_metadata_state"], "valid_present")
+            self.assertEqual(gap_row["metadata_exif_state"], "unavailable")
             self.assertEqual(gap_row["face_embedding_state"], "missing")
             self.assertEqual(gap_row["siglip_state"], "missing")
             self.assertEqual(gap_row["dino_state"], "missing")
             self.assertEqual(gap_row["pose_summary_state"], "legacy_view_precedence_artifact_ignored")
+            self.assertEqual(gap_row["pose_scheduling_state"], "historical_quarantined_not_scheduled")
             markdown = render_markdown(inventory)
             self.assertIn("## Scripts And Workflows", markdown)
             self.assertIn("## Models And Providers", markdown)
@@ -569,6 +619,123 @@ class ModelPipelineInventoryTests(unittest.TestCase):
             collect_inventory(ReadOnlySQLite(db_path), repo_root=REPO_ROOT, scripts_root=scripts_root, pose_pipeline_root=pose_root, hf_cache_root=hf_root)
             after = {path: (path.stat().st_mtime_ns, path.stat().st_size) for path in tracked}
             self.assertEqual(before, after)
+
+    def test_classification_requires_source_evidence_and_reports_unsafe_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_text(root / "run_image_embed_queue.py", "def helper():\n    return None\n")
+            _write_text(
+                root / "direct_tag_writer.py",
+                "import sqlite3\nSQL = 'INSERT INTO image_tags (file_id) VALUES (?)'\n",
+            )
+            inventory = discover_script_inventory(root)
+            rows = {row["path"]: row for row in inventory["entries"]}
+            misleading = rows["run_image_embed_queue.py"]
+            unsafe = rows["direct_tag_writer.py"]
+            self.assertFalse(misleading["classification_source_supported"])
+            self.assertEqual(misleading["recommended_status"], "unknown_requires_review")
+            self.assertEqual(unsafe["recommended_status"], "unsafe_direct_writer")
+            self.assertIn("image_tags", unsafe["sqlite_tables_written"])
+            self.assertEqual(inventory["counts"]["direct_sqlite_writer_count"], 1)
+            self.assertEqual(inventory["counts"]["unsafe_writer_or_source_mutator_count"], 1)
+
+    def test_duplicate_scripts_are_grouped_without_executing_source(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = "raise RuntimeError('inventory must not execute me')\nMODEL_NAME = 'example'\n"
+            _write_text(root / "face_queue_copy_a.py", source)
+            _write_text(root / "face_queue_copy_b.py", source)
+            inventory = discover_script_inventory(root)
+            grouping = inventory["grouping"]
+            self.assertEqual(grouping["duplicate_script_group_count"], 1)
+            self.assertEqual(grouping["duplicate_script_count"], 2)
+            self.assertEqual(len(inventory["entries"]), 2)
+
+    def test_large_source_read_and_digest_are_bounded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "large_unknown.py"
+            path.write_text("x = 1\n" + ("# filler\n" * (MAX_SCRIPT_DIGEST_BYTES // 4)), encoding="utf-8")
+            entry = discover_script_inventory(root)["entries"][0]
+            self.assertEqual(entry["source_read_limit_chars"], 250_000)
+            self.assertIsNone(entry["content_sha256"])
+            self.assertEqual(entry["content_digest_scope"], "not_computed_file_exceeds_bound")
+
+    def test_unreadable_executable_is_counted_without_aborting_inventory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            readable = root / "readable.py"
+            unreadable = root / "unreadable.py"
+            _write_text(readable, "import sqlite3\n")
+            _write_text(unreadable, "import sqlite3\n")
+            original = __import__("library_manager.model_pipeline_inventory", fromlist=["_classify_script"])._classify_script
+
+            def classify(path: Path, repo_root: Path):
+                if path.name == "unreadable.py":
+                    raise OSError("fixture unreadable")
+                return original(path, repo_root)
+
+            with mock.patch("library_manager.model_pipeline_inventory._classify_script", side_effect=classify):
+                inventory = discover_script_inventory(root)
+            self.assertEqual(inventory["counts"]["executable_script_count"], 1)
+            self.assertEqual(inventory["counts"]["discovered_executable_count"], 2)
+            self.assertEqual(inventory["counts"]["unreadable_file_count"], 1)
+            self.assertEqual(inventory["unreadable_files"], ["unreadable.py"])
+
+    def test_latest_file_gap_selection_is_bounded_deterministic_and_independent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "inventory.sqlite"
+            _build_inventory_db(db_path)
+            inventory = collect_inventory(
+                ReadOnlySQLite(db_path),
+                repo_root=REPO_ROOT,
+                latest_file_limit=2,
+            )
+            case = inventory["case_study"]
+            self.assertTrue(inventory["database"]["query_only"])
+            self.assertEqual(case["selection_source"], "latest_registered_files")
+            self.assertEqual(case["selection_limit"], 2)
+            self.assertEqual(case["requested_file_ids"], [4, 3])
+            self.assertEqual([row["file_id"] for row in case["artifact_gap_matrix"]], [4, 3])
+            artifacts = {row["artifact"] for row in case["artifact_gap_summary"]}
+            self.assertIn("exact_hash", artifacts)
+            self.assertIn("global_image_embedding", artifacts)
+            self.assertIn("nsfw", artifacts)
+            self.assertTrue(all(row["pose_scheduling_state"] == "historical_quarantined_not_scheduled" for row in case["artifact_gap_matrix"]))
+
+    def test_artifact_validity_requires_payload_status_and_specific_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "inventory.sqlite"
+            _build_inventory_db(db_path)
+            inventory = collect_inventory(
+                ReadOnlySQLite(db_path),
+                repo_root=REPO_ROOT,
+                case_file_ids=[2, 4],
+            )
+            valid, invalid = inventory["case_study"]["artifact_gap_matrix"]
+            self.assertEqual(valid["face_embedding_state"], "valid_present")
+            self.assertEqual(valid["siglip_state"], "valid_present")
+            self.assertEqual(valid["dino_state"], "valid_present")
+            self.assertEqual(valid["body_crop_state"], "valid_present")
+            self.assertEqual(valid["tag_state"], "valid_present")
+            self.assertEqual(valid["identity_link_state"], "valid_present")
+            self.assertEqual(valid["watermark_state"], "valid_present")
+            self.assertEqual(valid["outfit_evidence_state"], "row_present_unvalidated")
+            self.assertEqual(valid["setting_evidence_state"], "row_present_unvalidated")
+            self.assertEqual(invalid["face_embedding_state"], "row_present_unvalidated")
+            self.assertEqual(invalid["siglip_state"], "row_present_unvalidated")
+            self.assertEqual(invalid["dino_state"], "row_present_unvalidated")
+            self.assertNotIn("present", {state for key, state in invalid.items() if key.endswith("_state")})
+            completion = inventory["case_study"]["rows"][0]["completion_qualified"]
+            self.assertTrue(completion["face_embedding"])
+            self.assertFalse(completion["outfit_evidence"])
+            self.assertFalse(completion["setting_evidence"])
+
+    def test_redaction_removes_credentials_and_general_absolute_paths(self) -> None:
+        value = _redact_text(r"api_key=abc123 database=Z:\private\catalog.sqlite file:///C:/private/image.jpg")
+        self.assertNotIn("abc123", value)
+        self.assertNotIn(r"Z:\private", value)
+        self.assertNotIn("C:/private", value)
 
 
 if __name__ == "__main__":
