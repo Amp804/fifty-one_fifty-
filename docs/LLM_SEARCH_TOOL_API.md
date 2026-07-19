@@ -22,6 +22,8 @@ It exposes only:
 - estimate-only search
 - bounded execute-small search
 
+The OpenAPI inventory remains exactly those three callable tools. Two hidden, read-only runtime routes serve request-scoped review artifacts when `execute-small` explicitly requests a preview; they are not advertised as LLM tools.
+
 It does not expose:
 
 - ingestion preflight
@@ -62,9 +64,29 @@ G:\Programs\stable-diffusion-webui-forge\venv\Scripts\python.exe -m library_mana
 | POST | `/tools/library-search/estimate` | `estimate_library_search` | Validate a search request and return estimate-only results without expensive scoring. |
 | POST | `/tools/library-search/execute-small` | `execute_small_library_search` | Run a bounded read-only search after an internal estimate/preflight. |
 
+Hidden runtime routes:
+
+| method | path | purpose |
+| --- | --- | --- |
+| GET | `/tools/library-search/previews/{preview_id}/` | Serve one sanitized review page created by a successful bounded execution. |
+| GET | `/tools/library-search/previews/{preview_id}/thumbnail/{position}` | Serve one generated derivative thumbnail from that review's allowlisted row position. |
+
+Both routes require an unpredictable 48-character request-scoped identifier. They do not accept a filesystem path, file URI, root path, filename, or arbitrary download target.
+
 ## Search contract
 
 The tool server uses the same authoritative capability-backed semantic validator as direct execution, the main API, CLI, and HTML review. Its Pydantic parsing remains intentionally narrower: it does not expose `profile`, `anchor_path`, `allow_large_search`, `estimate_only`, or export controls. Tool estimate and execute-small options are normalized by the adapter, validated by the shared contract, and only then passed to core execution. This preserves provider-neutral tool limits without creating a competing validation framework.
+
+`POST /tools/library-search/execute-small` additionally accepts `preview`, a boolean that defaults to `false`. Omitting it, or sending `false`, preserves the prior response and creates no artifacts. When it is `true`, preview generation runs only after the internal estimate and bounded search succeed. The source lookup is a read-only `files.file_id` lookup over exactly the projected result IDs; executor paths and caller-supplied paths are never used as retrieval authority.
+
+Preview status is reported separately from search status:
+
+- `generated`: the sanitized review and every requested thumbnail were generated;
+- `partially_available`: the review was generated but at least one returned source was missing or undecodable;
+- `unavailable`: no safe review artifact could be generated;
+- `blocked`: search or projection safety did not permit preview generation.
+
+When a review page exists, the response adds `preview_requested`, `preview_status`, `preview_result_count`, `preview_thumbnail_count`, and `review_url`. The URL is validated as explicit loopback HTTP and contains only the unpredictable preview identifier. Preview counts never exceed the execute-small result cap of 25 and do not change `returned`, `scanned`, or the search result rows.
 
 Only the nine callable execution modes are exposed as tool-callable modes:
 
@@ -102,6 +124,10 @@ Before projecting any executor result, the tool boundary requires `read_only` to
 
 Context uses the same projection boundary. It retains the nine callable modes, deferred modes, safe request contracts and caps, configured logical-root IDs/display names, public stored-tag availability, and read-only rules. It omits the selected profile, production database location, physical root paths, SQLite object names, and internal capability requirements.
 
+The preview implementation reuses the existing Track A `attach_search_thumbnails()` and `search_manifest_to_html()` pipeline. Thumbnail generation operates on a transient internal manifest containing database-resolved source paths. The persisted HTML is rendered from a second allowlisted manifest containing only file IDs, logical roots, safe relative paths, approved metadata, and token-relative thumbnail links. Absolute source paths, the thumbnail directory, decoder exception text, and raw executor metadata are not written to the HTML.
+
+Artifacts live under the ignored repo-local path `reports/llm_search_previews/{preview_id}/`: `review.html` plus derivative JPEG files beneath `thumbnails/`. They are not SQLite truth and are not automatically deleted. Tokens are registered only for the current tool-server process, so artifacts from an earlier process are not automatically re-served after restart. Operators may remove old preview directories while the server is stopped.
+
 ## Safety rules
 
 - Read only.
@@ -113,15 +139,20 @@ Context uses the same projection boundary. It retains the nine callable modes, d
 - The execute-small schema still enforces `limit <= 25` and `candidate_limit <= 1000`; for body-crop searches, `offset + limit` must also fit within the supplied candidate limit, or within the core 10000 hard cap when no candidate limit is supplied.
 - Body-crop estimates remain count-only and report `would_run=false` for an impossible result window, so execute-small stops after preflight without fetching candidate rows.
 - Race, ethnicity, age, identity, NSFW, watermark, country, and style criteria may only use existing user-provided metadata, tags, paths, folders, or stored evidence.
-- The tool server does not serve source images, thumbnails, downloads, or file URIs. A future UI may resolve `file_id` through a separately reviewed safe retrieval/preview boundary.
+- The preview routes serve only generated derivative thumbnails; they do not serve original images, unrestricted downloads, arbitrary paths, or file URIs.
+- Preview HTML and JPEG responses use no-store/nosniff headers; review HTML also uses a restrictive content-security policy.
 
 ## Browser and deployment notes
 
 A browser-side Open WebUI user tool can connect directly to a localhost tool server.
 
+Ask the tool-capable model to send `preview: true` with `execute-small`. If Open WebUI renders `review_url` as a link, open it. If it leaves the URL inside tool JSON, copy the complete `http://127.0.0.1:8001/tools/library-search/previews/.../` value into a browser on the same machine. Open WebUI is not expected to render the returned images inside the chat automatically.
+
 A server-side or global Open WebUI tool connection must point at an address reachable from the Open WebUI backend.
 
 Exposing the tool server beyond localhost requires a separate review of authentication, network exposure, and trust boundaries. This repository does not implement internet exposure in this PR.
+
+Full-resolution viewing, original-image downloads, remote/LAN access, authentication, provider-specific inline rendering, and a general file browser remain deferred.
 
 ## Future connection placeholders
 

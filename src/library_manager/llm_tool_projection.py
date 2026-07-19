@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import math
 import re
 from typing import Any, Iterable, Mapping, Sequence
+from urllib.parse import urlparse
 
 
 TOOL_RESULT_FIELDS = (
@@ -44,6 +45,14 @@ TOOL_RESULT_ROW_FIELDS = (
     "similarity",
     "reason",
     "metadata",
+)
+
+TOOL_PREVIEW_FIELDS = (
+    "preview_requested",
+    "preview_status",
+    "preview_result_count",
+    "preview_thumbnail_count",
+    "review_url",
 )
 
 TOOL_CRITERIA_FIELDS = (
@@ -363,6 +372,23 @@ def _project_result(raw: Mapping[str, Any], raw_errors: Sequence[Mapping[str, An
         "timing_ms": _project_timing(raw.get("timing_ms")),
         "preflight": _project_preflight(raw.get("preflight")),
     }
+    if raw.get("preview_requested") is True:
+        data["preview_requested"] = True
+        preview_status = str(raw.get("preview_status") or "unavailable").strip().lower()
+        if preview_status not in {"generated", "partially_available", "unavailable", "blocked"}:
+            preview_status = "unavailable"
+        data["preview_status"] = preview_status
+        data["preview_result_count"] = min(
+            25,
+            _nonnegative_int(raw.get("preview_result_count"), default=0),
+        )
+        data["preview_thumbnail_count"] = min(
+            data["preview_result_count"],
+            _nonnegative_int(raw.get("preview_thumbnail_count"), default=0),
+        )
+        review_url = _safe_review_url(raw.get("review_url"))
+        if review_url is not None and preview_status in {"generated", "partially_available"}:
+            data["review_url"] = review_url
     projected_errors = [_public_error(code) for code in error_codes]
     if status != "ok" and not projected_errors:
         fallback_code = "search_partially_available" if status == "partially_available" else "search_blocked"
@@ -732,6 +758,24 @@ def _contains_absolute_path(value: str) -> bool:
         or UNC_PATTERN.search(value)
         or POSIX_ABSOLUTE_PATTERN.search(value)
     )
+
+
+def _safe_review_url(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    candidate = value.strip()
+    try:
+        parsed = urlparse(candidate)
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme != "http" or parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
+        return None
+    if parsed.username or parsed.password or parsed.query or parsed.fragment or port is None or port < 1 or port > 65535:
+        return None
+    if not re.fullmatch(r"/tools/library-search/previews/[0-9a-f]{48}/", parsed.path):
+        return None
+    return candidate
 
 
 def _project_number_mapping(value: Any, keys: Sequence[str], *, allow_none: bool = False) -> dict[str, Any]:

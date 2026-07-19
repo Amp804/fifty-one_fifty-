@@ -26,6 +26,7 @@ TRANSPORT_REQUEST_FIELDS = frozenset(
         "search_mode",
         "profile",
         "export_manifest",
+        "preview",
     }
 )
 
@@ -140,6 +141,7 @@ class LibrarySearchExecuteSmallBody(SearchRequestCommon):
     large_search_threshold: int | None = Field(default=None, ge=0, le=DEFAULT_LARGE_SEARCH_THRESHOLD)
     limit: int = Field(default=DEFAULT_LIMIT, ge=1, le=25)
     candidate_limit: int | None = Field(default=None, ge=1, le=1000)
+    preview: bool = False
 
 
 @dataclass(frozen=True)

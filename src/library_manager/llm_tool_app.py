@@ -3,18 +3,20 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import os
+from pathlib import Path
 from typing import Any, Sequence
 from urllib.parse import urlparse
 
 import uvicorn
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from library_manager.api.deps import get_db
 from library_manager.api.envelope import envelope
-from library_manager.config import load_config
+from library_manager.config import REPO_ROOT, load_config
+from library_manager.llm_search_preview import SearchPreviewStore, validate_loopback_base_url
 from library_manager.llm_tool_projection import project_executor_result, project_tool_response
 from library_manager.search_capabilities import search_capability_registry, search_request_contract
 from library_manager.search_execution import execute_search
@@ -30,10 +32,26 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8001
 PROFILE_ENV_VAR = "LIBRARY_MANAGER_LLM_TOOL_PROFILE"
 ALLOWED_ORIGINS_ENV_VAR = "LIBRARY_MANAGER_LLM_TOOL_ALLOWED_ORIGINS"
+DEFAULT_PREVIEW_ROOT = REPO_ROOT / "reports" / "llm_search_previews"
 
 
-def create_app(*, profile: str | None = None, allowed_origins: Sequence[str] | None = None) -> FastAPI:
+def create_app(
+    *,
+    profile: str | None = None,
+    allowed_origins: Sequence[str] | None = None,
+    preview_root: Path | None = None,
+    approved_reports_root: Path | None = None,
+    preview_base_url: str | None = None,
+) -> FastAPI:
     selected_profile = _resolve_profile(profile)
+    approved_root = Path(approved_reports_root or (REPO_ROOT / "reports"))
+    preview_store = SearchPreviewStore(
+        Path(preview_root or DEFAULT_PREVIEW_ROOT),
+        approved_reports_root=approved_root,
+    )
+    resolved_preview_base_url = validate_loopback_base_url(
+        preview_base_url or _loopback_base_url(_resolve_host(), _resolve_port())
+    )
     app = FastAPI(
         title="Library Manager LLM Tool Server",
         version="0.1.0",
@@ -67,8 +85,40 @@ def create_app(*, profile: str | None = None, allowed_origins: Sequence[str] | N
 
     @app.post("/tools/library-search/execute-small", operation_id="execute_small_library_search")
     def execute_small_library_search(body: LibrarySearchExecuteSmallBody):
-        result, errors = _execute_small_search(selected_profile, body)
+        result, errors = _execute_small_search(
+            selected_profile,
+            body,
+            preview_store=preview_store,
+            preview_base_url=resolved_preview_base_url,
+        )
         return _tool_envelope("result", result, errors)
+
+    @app.get("/tools/library-search/previews/{preview_id}/", include_in_schema=False)
+    def library_search_preview(preview_id: str):
+        artifact = preview_store.get(preview_id)
+        if artifact is None or not artifact.report_path.is_file():
+            raise HTTPException(status_code=404, detail="Preview not found")
+        return HTMLResponse(
+            artifact.report_path.read_text(encoding="utf-8"),
+            headers=_preview_headers(content_security_policy=True),
+        )
+
+    @app.get("/tools/library-search/previews/{preview_id}/thumbnail/{position}", include_in_schema=False)
+    def library_search_preview_thumbnail(preview_id: str, position: str):
+        artifact = preview_store.get(preview_id)
+        if not position.isascii() or not position.isdigit() or str(int(position)) != position:
+            raise HTTPException(status_code=404, detail="Preview thumbnail not found")
+        row_position = int(position)
+        if artifact is None or row_position < 1 or row_position > len(artifact.thumbnail_paths):
+            raise HTTPException(status_code=404, detail="Preview thumbnail not found")
+        thumbnail_path = artifact.thumbnail_paths[row_position - 1]
+        if thumbnail_path is None or not thumbnail_path.is_file():
+            raise HTTPException(status_code=404, detail="Preview thumbnail not found")
+        return FileResponse(
+            thumbnail_path,
+            media_type="image/jpeg",
+            headers=_preview_headers(content_security_policy=False),
+        )
 
     return app
 
@@ -88,7 +138,11 @@ def main(argv: list[str] | None = None) -> int:
     host = _validate_host(args.host)
     port = _validate_port(args.port)
     profile = _resolve_profile(args.profile)
-    app = create_app(profile=profile, allowed_origins=_normalize_origins(args.allow_origin))
+    app = create_app(
+        profile=profile,
+        allowed_origins=_normalize_origins(args.allow_origin),
+        preview_base_url=_loopback_base_url(host, port),
+    )
     uvicorn.run(app, host=host, port=port, reload=False, log_level=args.log_level)
     return 0
 
@@ -160,7 +214,13 @@ def _estimate_search(profile: str, body: SearchRequestCommon) -> tuple[dict[str,
     return result, _result_errors(result)
 
 
-def _execute_small_search(profile: str, body: SearchRequestCommon) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def _execute_small_search(
+    profile: str,
+    body: LibrarySearchExecuteSmallBody,
+    *,
+    preview_store: SearchPreviewStore,
+    preview_base_url: str,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     db = get_db(profile)
     resolved_threshold = clamp_large_search_threshold(_coerce_threshold(body))
     estimate = project_executor_result(
@@ -199,6 +259,15 @@ def _execute_small_search(profile: str, body: SearchRequestCommon) -> tuple[dict
             payload["candidate_count_estimate"] = candidate_count
         if estimate.get("would_exceed_threshold") is True or (candidate_count is not None and candidate_count > resolved_threshold):
             payload["would_exceed_threshold"] = True
+        if body.preview:
+            payload.update(
+                {
+                    "preview_requested": True,
+                    "preview_status": "blocked",
+                    "preview_result_count": 0,
+                    "preview_thumbnail_count": 0,
+                }
+            )
         return payload, errors
 
     result = _normalize_tool_result(
@@ -218,7 +287,45 @@ def _execute_small_search(profile: str, body: SearchRequestCommon) -> tuple[dict
         "would_exceed_threshold": estimate.get("would_exceed_threshold"),
         "would_run": estimate.get("would_run"),
     }
+    if body.preview:
+        try:
+            result.update(
+                preview_store.create_preview(
+                    db,
+                    raw_result=result,
+                    projected_result=project_executor_result(result),
+                    base_url=preview_base_url,
+                )
+            )
+        except Exception:
+            result.update(
+                {
+                    "preview_requested": True,
+                    "preview_status": "unavailable",
+                    "preview_result_count": 0,
+                    "preview_thumbnail_count": 0,
+                }
+            )
     return result, _result_errors(result)
+
+
+def _loopback_base_url(host: str, port: int) -> str:
+    rendered_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    return f"http://{rendered_host}:{port}"
+
+
+def _preview_headers(*, content_security_policy: bool) -> dict[str, str]:
+    headers = {
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if content_security_policy:
+        headers["Content-Security-Policy"] = (
+            "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; "
+            "base-uri 'none'; frame-ancestors 'self'"
+        )
+    return headers
 
 
 def _blocked_tool_payload(

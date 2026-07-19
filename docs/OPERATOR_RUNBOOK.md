@@ -136,7 +136,18 @@ G:\Programs\stable-diffusion-webui-forge\venv\Scripts\python.exe -m library_mana
 
 Use `http://127.0.0.1:8001/openapi.json` or the `/tools/library-search/*` endpoints when connecting an OpenAPI-capable local client. Open WebUI, Ollama, and custom LLM-capable clients should connect only to this bounded tool server or, when they need broader read-only inspection, the normal read-only API. They must never connect to the writer application. Keep the LLM tool server bound to localhost unless a separate network and authentication review has been completed.
 
-Tool responses are a stable redacted projection rather than the detailed main operator response. They identify results with `file_id`, a logical-root label, and a lexically verified root-relative path when available; they never return physical filesystem paths, database/schema internals, profiles, or hidden search controls. The tool server does not serve source images. Any future preview or retrieval flow requires a separately reviewed safe boundary. Open WebUI, Ollama, OpenAI-compatible, MCP, and custom adapters remain replaceable clients of this provider-neutral contract.
+Tool responses are a stable redacted projection rather than the detailed main operator response. They identify results with `file_id`, a logical-root label, and a lexically verified root-relative path when available; they never return physical filesystem paths, database/schema internals, profiles, or hidden search controls. Open WebUI, Ollama, OpenAI-compatible, MCP, and custom adapters remain replaceable clients of this provider-neutral contract.
+
+For a bounded visual review, ask Open WebUI to include `"preview": true` in the `execute-small` request. The response keeps search `status` separate from `preview_status` and may add a loopback-only `review_url`. Open the URL directly if Open WebUI makes it clickable; otherwise copy the complete URL from the tool result into a browser on this machine. Open WebUI does not need to render the images inside chat.
+
+The review contains only that execution's projected rows and generated derivative thumbnails. It does not expose originals or accept path parameters. Artifacts are written to:
+
+```text
+reports\llm_search_previews\{48-character-preview-id}\review.html
+reports\llm_search_previews\{48-character-preview-id}\thumbnails\*.jpg
+```
+
+The entire `reports\` tree is gitignored. Artifacts remain until the operator removes them; stop the tool server before cleanup. The in-memory token registry is process-scoped, so restarting the server makes old token URLs unavailable even if their ignored artifacts remain on disk. Remote access, authentication, full-resolution viewing, original downloads, and provider-specific inline rendering are not implemented.
 
 ## Search now
 
