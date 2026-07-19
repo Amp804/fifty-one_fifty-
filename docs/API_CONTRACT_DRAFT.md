@@ -72,7 +72,7 @@ Every file or location response should prefer logical path data:
 }
 ```
 
-The normal local operator API may expose the internal `database_root_name` where operationally useful. It is distinct from durable `logical_root_id`, display name, and current filesystem location. The shared read-only resolver uses explicit configuration or unambiguous SQLite evidence and fails closed on unknown, ambiguous, disabled-for-ingestion, or unproven mappings. Physical relocation updates location/configuration later; it must not mint a new logical root identity.
+The normal local operator API may expose the internal `database_root_name` where operationally useful. It is distinct from durable `logical_root_id`, display name, configured mapping intent, and current filesystem location. Explicit configuration declares the intended mapping, while current `roots`, `logical_roots`, or `files.root_name` evidence proves it for database-scoped operations. The shared read-only resolver fails closed on unknown, ambiguous, disabled-for-ingestion, misspelled, or unproven mappings. Physical relocation updates location/configuration later; it must not mint a new logical root identity.
 
 `absolute_path` is operational evidence, not identity.
 

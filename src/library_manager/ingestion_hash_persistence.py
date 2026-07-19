@@ -153,7 +153,7 @@ class ExactHashPersistenceService:
                 require_enabled=True,
             )
         except LibraryRootResolutionError as exc:
-            return self._blocked(
+            result = self._blocked(
                 normalized,
                 started,
                 query_log_started,
@@ -162,6 +162,8 @@ class ExactHashPersistenceService:
                 operation_id=operation_id,
                 confirmation_valid=confirmation_valid,
             )
+            result["validation_errors"] = [exc.operator_dict()]
+            return result
         root = resolved_root.configured_root
         resolved_root_name = str(resolved_root.database_root_name)
         warnings.extend(resolved_root.warnings)

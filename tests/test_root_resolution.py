@@ -11,8 +11,10 @@ import unittest
 from unittest import mock
 
 from library_manager.config import AppConfig
+from library_manager.db.repositories import LibraryRepository
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.relocation_preflight import RelocationService
+from library_manager.root_inventory import RootInventoryService
 from library_manager.root_resolution import LibraryRootResolutionError, LibraryRootResolver
 from library_manager.search_execution import SearchExecutionOptions, execute_search
 
@@ -37,13 +39,38 @@ class CanonicalRootResolutionTests(unittest.TestCase):
         resolved = resolver.resolve("ig")
         self.assertEqual(resolved.logical_root_id, "ig")
         self.assertEqual(resolved.display_name, "Instagram Library")
+        self.assertEqual(resolved.configured_database_root_name, "instagram_registered")
         self.assertEqual(resolved.database_root_name, "instagram_registered")
+        self.assertTrue(resolved.database_mapping_proven)
         self.assertEqual(resolved.filesystem_root, self.current_root)
         self.assertIn("configured_database_root_name", resolved.resolution_source)
 
         alias = resolver.resolve("Instagram Library")
         self.assertEqual(alias.logical_root_id, "ig")
         self.assertIn("configured_display_alias", alias.resolution_source)
+
+    def test_unproven_explicit_mapping_is_inventory_only_and_omitted_from_reverse_map(self) -> None:
+        config = self._config(database_root_name="instagram_registred")
+        resolver = LibraryRootResolver(ReadOnlySQLite(self.db_path), config)
+
+        with self.assertRaises(LibraryRootResolutionError) as caught:
+            resolver.resolve("ig", require_database=True)
+        self.assertEqual(caught.exception.code, "unproven_database_root")
+
+        inspected = resolver.inspect_configured(config.library_roots[0])
+        self.assertEqual(inspected.configured_database_root_name, "instagram_registred")
+        self.assertIsNone(inspected.database_root_name)
+        self.assertFalse(inspected.database_mapping_proven)
+        self.assertTrue(any("blocked" in warning for warning in inspected.warnings))
+        self.assertNotIn("instagram_registred", resolver.database_to_logical_map())
+
+        inventory = RootInventoryService(LibraryRepository(ReadOnlySQLite(self.db_path)), config).list_roots()
+        root = next(item for item in inventory if item.get("logical_root_id") == "ig")
+        self.assertEqual(root["configured_database_root_name"], "instagram_registred")
+        self.assertIsNone(root["database_root_name"])
+        self.assertFalse(root["database_mapping_proven"])
+        self.assertEqual(root["status"], "partially_available")
+        self.assertTrue(any("blocked" in warning for warning in root["status_warnings"]))
 
     def test_unknown_ambiguous_disabled_and_duplicate_mappings_fail_closed(self) -> None:
         resolver = LibraryRootResolver(ReadOnlySQLite(self.db_path), self._config())
@@ -155,6 +182,7 @@ class CanonicalRootResolutionTests(unittest.TestCase):
                         {
                             "root_id": "unmapped",
                             "name": "Unmapped",
+                            "database_root_name": "instagram_registred",
                             "path": r"H:\unmapped",
                             "enabled": True,
                         }
@@ -182,6 +210,7 @@ class CanonicalRootResolutionTests(unittest.TestCase):
         self.assertEqual(result["status"], "blocked")
         self.assertEqual(result["scanned"], 0)
         self.assertEqual(result["returned"], 0)
+        self.assertEqual(result["validation_errors"][0]["code"], "unproven_database_root")
 
     def test_relocation_preflight_maps_destination_by_logical_root(self) -> None:
         destination = Path(r"H:\image_library\ig")
@@ -201,7 +230,7 @@ class CanonicalRootResolutionTests(unittest.TestCase):
         self.assertFalse(inventory["database_written"])
 
     def test_unresolved_relocation_root_blocks_before_destination_validation(self) -> None:
-        config = self._config(database_root_name=None, filesystem_root=self.base / "unmapped")
+        config = self._config(database_root_name="instagram_registred", filesystem_root=self.base / "unmapped")
         service = RelocationService(ReadOnlySQLite(self.db_path), config=config)
         with mock.patch.object(
             service,
@@ -216,6 +245,7 @@ class CanonicalRootResolutionTests(unittest.TestCase):
             )
         self.assertEqual(inventory["status"], "blocked")
         self.assertEqual(inventory["registered_file_count"], 0)
+        self.assertEqual(inventory["validation_errors"][0]["code"], "unproven_database_root")
 
     def _config(
         self,

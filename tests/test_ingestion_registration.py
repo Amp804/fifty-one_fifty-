@@ -666,6 +666,7 @@ class IngestionRegistrationTests(unittest.TestCase):
                     {
                         "root_id": "unmapped",
                         "name": "Unmapped",
+                        "database_root_name": "ingest_rooot",
                         "path": str(self.repo_root / "unmapped"),
                         "enabled": True,
                     }
@@ -674,9 +675,13 @@ class IngestionRegistrationTests(unittest.TestCase):
         )
         service = ControlledFileRegistrationService(ReadOnlySQLite(self.db_path), config=config)
         with mock.patch.object(
+            IngestionPreflightService,
+            "_iter_discovered_files",
+            side_effect=AssertionError("unproven root reached filesystem discovery"),
+        ), mock.patch.object(
             ControlledSQLiteWriter,
             "apply_new_files",
-            side_effect=AssertionError("unresolved root reached registration writer"),
+            side_effect=AssertionError("unproven root reached registration writer"),
         ):
             result = service.register(
                 IngestionRegistrationRequest(
@@ -688,6 +693,7 @@ class IngestionRegistrationTests(unittest.TestCase):
                 )
             )
         self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["validation_errors"][0]["code"], "unproven_database_root")
         self.assertFalse(result["database_written"])
 
     def _service(self) -> ControlledFileRegistrationService:

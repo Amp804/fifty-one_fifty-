@@ -288,7 +288,7 @@ def validate_search_request(
                 for root_id in options.root_ids
             ]
         except LibraryRootResolutionError as exc:
-            errors.append({"code": "invalid_request", "message": str(exc)})
+            errors.append(exc.operator_dict())
         else:
             options = replace(
                 options,

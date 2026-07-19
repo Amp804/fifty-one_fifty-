@@ -48,6 +48,8 @@ class RootInventoryService:
         root_id = configured.root_id if configured else None
         root_name = configured.root_name if configured else str((observed or {}).get("root_name") or "")
         database_root_name = resolved.database_root_name if resolved else str((observed or {}).get("root_name") or "") or None
+        configured_database_root_name = resolved.configured_database_root_name if resolved else None
+        database_mapping_proven = bool(resolved.database_mapping_proven) if resolved else False
         configured_path = str(configured.path) if configured else None
         sqlite_path = str((observed or {}).get("path") or "") or None
         status = root_runtime_status(configured) if configured else {}
@@ -60,13 +62,17 @@ class RootInventoryService:
             warnings.append(f"Configured path is {status.get('path_status')}.")
         if observed and not configured:
             warnings.append("SQLite root has no current configured location.")
+        mapping_status = "available" if database_mapping_proven else "partially_available"
         return {
             "root_id": root_id,
             "logical_root_id": root_id,
             "root_name": root_name,
             "name": root_name,
             "display_name": root_name if configured else None,
+            "configured_database_root_name": configured_database_root_name,
             "database_root_name": database_root_name,
+            "database_mapping_proven": database_mapping_proven,
+            "status": mapping_status,
             "role": configured.role if configured else (observed or {}).get("role"),
             "enabled": configured_enabled if configured_enabled is not None else sqlite_enabled,
             "configured": configured is not None,

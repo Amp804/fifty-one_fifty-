@@ -136,6 +136,7 @@ class IngestionPreflightService:
                     started,
                     reason=str(exc),
                     query_log_started=query_log_started,
+                    validation_error=exc.operator_dict(),
                 ),
                 retained_rows=[],
                 root=None,
@@ -1304,6 +1305,7 @@ class IngestionPreflightService:
         database_root_name: str | None = None,
         reason: str,
         query_log_started: int,
+        validation_error: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         if reason:
             blocked_reasons.append(reason)
@@ -1352,6 +1354,7 @@ class IngestionPreflightService:
             "missing_rows": [],
             "warnings": warnings,
             "blocked_reasons": blocked_reasons,
+            "validation_errors": [validation_error] if validation_error else [],
             "proposed_processing_states": list(PROPOSED_PROCESSING_STATES),
             "proposed_ingestion_batch": None,
             "timing_ms": {

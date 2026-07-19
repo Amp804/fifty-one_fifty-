@@ -451,6 +451,7 @@ class LLMSearchToolApiTests(unittest.TestCase):
                     "path": "G:\\private\\ig\\person\\safe.jpg",
                     "logical_root_id": "ig",
                     "root_name": "ig",
+                    "database_root_name": "instagram_registered",
                     "relative_path": "person\\safe.jpg",
                     "parent_folder": "G:\\private\\ig\\person",
                     "display_path": "G:\\private\\ig\\person\\safe.jpg",
@@ -533,6 +534,7 @@ class LLMSearchToolApiTests(unittest.TestCase):
         self.assertEqual(set(safe_row), set(TOOL_RESULT_ROW_FIELDS))
         self.assertEqual(safe_row["file_id"], 101)
         self.assertEqual(safe_row["logical_root"], "ig")
+        self.assertNotIn("instagram_registered", json.dumps(data))
         self.assertEqual(safe_row["relative_path"], "person/safe.jpg")
         self.assertEqual(safe_row["filename"], "safe.jpg")
         self.assertEqual((safe_row["width"], safe_row["height"]), (1024, 1536))

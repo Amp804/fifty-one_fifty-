@@ -63,6 +63,7 @@ class RelocationService:
                 "locations": [],
                 "status": "blocked",
                 "blocked_reasons": [str(exc)],
+                "validation_errors": [exc.operator_dict()],
                 "authoritative": False,
             }
         logical_root_id = resolved.logical_root_id
@@ -107,7 +108,13 @@ class RelocationService:
         try:
             resolved = self.root_resolver.resolve(root_id, require_database=True, require_enabled=False)
         except LibraryRootResolutionError as exc:
-            return {"root_id": root_id, "exists": False, "status": "blocked", "blocked_reasons": [str(exc)]}
+            return {
+                "root_id": root_id,
+                "exists": False,
+                "status": "blocked",
+                "blocked_reasons": [str(exc)],
+                "validation_errors": [exc.operator_dict()],
+            }
         root = self._inventory_root(resolved.logical_root_id)
         if root is None:
             return {"root_id": root_id, "exists": False}
@@ -145,6 +152,7 @@ class RelocationService:
                 "database_written": False,
                 "source_files_written": False,
                 "blocked_reasons": [str(exc)],
+                "validation_errors": [exc.operator_dict()],
                 "samples": [],
             }
         logical_root_id = resolved.logical_root_id
@@ -239,6 +247,7 @@ class RelocationService:
                 "database_written": False,
                 "source_files_written": False,
                 "blocked_reasons": [str(exc)],
+                "validation_errors": [exc.operator_dict()],
             }
         logical_root_id = resolved.logical_root_id
         inventory = self.inventory(
@@ -299,6 +308,7 @@ class RelocationService:
         query_counts["root_schema_inspection"] = len(self.db.query_log) - query_start
 
         root_resolution_errors: list[str] = []
+        root_resolution_validation_errors: list[dict[str, str]] = []
         if requested_root_ids:
             resolved_ids: list[str] = []
             for requested_root_id in requested_root_ids:
@@ -312,6 +322,7 @@ class RelocationService:
                     )
                 except LibraryRootResolutionError as exc:
                     root_resolution_errors.append(str(exc))
+                    root_resolution_validation_errors.append(exc.operator_dict())
             selected_roots = self._selected_roots(all_roots, resolved_ids)
         else:
             selected_roots = list(all_roots)
@@ -582,6 +593,7 @@ class RelocationService:
             "source_sample_rows": source_stats["sample_rows"].get("global", [])[:sample_limit],
             "destination_sample_rows": destination_stats.get("sample_rows", [])[:sample_limit],
             "blocked_reasons": blocked_reasons,
+            "validation_errors": root_resolution_validation_errors,
             "warnings": warnings,
             "suggestions": suggestions,
             "schema_compatible": True,

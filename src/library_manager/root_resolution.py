@@ -14,13 +14,18 @@ class LibraryRootResolutionError(ValueError):
         super().__init__(message)
         self.code = code
 
+    def operator_dict(self) -> dict[str, str]:
+        return {"code": self.code, "message": str(self)}
+
 
 @dataclass(frozen=True)
 class ResolvedLibraryRoot:
     requested_root_id: str
     logical_root_id: str
     display_name: str
+    configured_database_root_name: str | None
     database_root_name: str | None
+    database_mapping_proven: bool
     filesystem_root: Path
     enabled: bool
     role: str
@@ -33,7 +38,9 @@ class ResolvedLibraryRoot:
             "requested_root_id": self.requested_root_id,
             "logical_root_id": self.logical_root_id,
             "display_name": self.display_name,
+            "configured_database_root_name": self.configured_database_root_name,
             "database_root_name": self.database_root_name,
+            "database_mapping_proven": self.database_mapping_proven,
             "filesystem_root": str(self.filesystem_root),
             "enabled": self.enabled,
             "role": self.role,
@@ -63,48 +70,61 @@ class LibraryRootResolver:
                 "disabled_logical_root",
                 f"Logical root {root.root_id!r} is disabled for ingestion operations.",
             )
-        database_root_name, database_source, warnings = self._database_resolution(root)
+        database_resolution = self._database_resolution(root)
+        database_root_name = database_resolution.proven_name
         if require_database and database_root_name is None:
+            if database_resolution.configured_name is not None:
+                raise LibraryRootResolutionError(
+                    "unproven_database_root",
+                    f"Configured database root mapping for logical root {root.root_id!r} has no current SQLite roots/files evidence.",
+                )
             raise LibraryRootResolutionError(
                 "unresolved_database_root",
                 f"Logical root {root.root_id!r} has no unambiguous configured SQLite root mapping.",
             )
         resolution_source = source
-        if database_source:
-            resolution_source = f"{source}+{database_source}"
+        if database_resolution.source:
+            resolution_source = f"{source}+{database_resolution.source}"
         return ResolvedLibraryRoot(
             requested_root_id=requested,
             logical_root_id=root.root_id,
             display_name=root.root_name,
+            configured_database_root_name=database_resolution.configured_name,
             database_root_name=database_root_name,
+            database_mapping_proven=database_resolution.proven,
             filesystem_root=root.path,
             enabled=root.enabled,
             role=root.role,
             resolution_source=resolution_source,
-            warnings=tuple(warnings),
+            warnings=database_resolution.warnings,
             configured_root=root,
         )
 
     def inspect_configured(self, root: LibraryRootConfig) -> ResolvedLibraryRoot:
         try:
-            database_root_name, database_source, warnings = self._database_resolution(root)
+            database_resolution = self._database_resolution(root)
         except LibraryRootResolutionError as exc:
-            database_root_name = None
-            database_source = None
-            warnings = [str(exc)]
+            database_resolution = _DatabaseResolution(
+                configured_name=_clean_text(root.database_root_name),
+                proven_name=None,
+                source="database_mapping_conflict",
+                warnings=(str(exc),),
+            )
         resolution_source = "configured_root_id"
-        if database_source:
-            resolution_source = f"configured_root_id+{database_source}"
+        if database_resolution.source:
+            resolution_source = f"configured_root_id+{database_resolution.source}"
         return ResolvedLibraryRoot(
             requested_root_id=root.root_id,
             logical_root_id=root.root_id,
             display_name=root.root_name,
-            database_root_name=database_root_name,
+            configured_database_root_name=database_resolution.configured_name,
+            database_root_name=database_resolution.proven_name,
+            database_mapping_proven=database_resolution.proven,
             filesystem_root=root.path,
             enabled=root.enabled,
             role=root.role,
             resolution_source=resolution_source,
-            warnings=tuple(warnings),
+            warnings=database_resolution.warnings,
             configured_root=root,
         )
 
@@ -112,7 +132,7 @@ class LibraryRootResolver:
         mapping: dict[str, str] = {}
         for root in self.config.library_roots:
             resolved = self.inspect_configured(root)
-            if resolved.database_root_name is not None:
+            if resolved.database_mapping_proven and resolved.database_root_name is not None:
                 mapping[resolved.database_root_name] = resolved.logical_root_id
         return mapping
 
@@ -141,10 +161,22 @@ class LibraryRootResolver:
             f"Logical root {requested!r} is not configured.",
         )
 
-    def _database_resolution(self, root: LibraryRootConfig) -> tuple[str | None, str | None, list[str]]:
-        candidates = self._database_candidates(root)
+    def _database_resolution(self, root: LibraryRootConfig) -> _DatabaseResolution:
+        candidates = self._observed_database_candidates(root)
         explicit = _clean_text(root.database_root_name)
         if explicit is not None:
+            if explicit not in self._known_database_root_names():
+                warnings = [
+                    "The configured database root name has no current roots/files evidence; database-scoped operations must remain blocked."
+                ]
+                if candidates:
+                    warnings.append("Current SQLite evidence indicates a different root mapping than the configured declaration.")
+                return _DatabaseResolution(
+                    configured_name=explicit,
+                    proven_name=None,
+                    source="configured_database_root_name_unproven",
+                    warnings=tuple(warnings),
+                )
             conflicts = sorted(name for name in candidates if name != explicit)
             if conflicts:
                 raise LibraryRootResolutionError(
@@ -152,7 +184,7 @@ class LibraryRootResolver:
                     f"Logical root {root.root_id!r} has conflicting configured and SQLite root mappings.",
                 )
             chosen = explicit
-            source = "configured_database_root_name"
+            source = "configured_database_root_name+sqlite_name_evidence"
         elif len(candidates) == 1:
             chosen = next(iter(candidates))
             source = "+".join(sorted(candidates[chosen]))
@@ -162,14 +194,19 @@ class LibraryRootResolver:
                 f"Logical root {root.root_id!r} matches multiple SQLite root names.",
             )
         else:
-            return None, None, [
-                "No unambiguous SQLite root mapping is available; database-scoped operations must remain blocked."
-            ]
+            return _DatabaseResolution(
+                configured_name=None,
+                proven_name=None,
+                source=None,
+                warnings=(
+                    "No unambiguous SQLite root mapping is available; database-scoped operations must remain blocked.",
+                ),
+            )
 
         claims = [
             other.root_id
             for other in self.config.library_roots
-            if other is not root and chosen in self._database_candidates(other)
+            if other is not root and chosen in self._proven_database_candidates(other)
         ]
         if claims:
             raise LibraryRootResolutionError(
@@ -177,12 +214,14 @@ class LibraryRootResolver:
                 f"SQLite root mapping for logical root {root.root_id!r} is also claimed by another configured root.",
             )
 
-        warnings: list[str] = []
-        if chosen not in self._known_database_root_names():
-            warnings.append("The configured SQLite root name has no current roots/files evidence in this database.")
-        return chosen, source, warnings
+        return _DatabaseResolution(
+            configured_name=explicit,
+            proven_name=chosen,
+            source=source,
+            warnings=(),
+        )
 
-    def _database_candidates(self, root: LibraryRootConfig) -> dict[str, set[str]]:
+    def _observed_database_candidates(self, root: LibraryRootConfig) -> dict[str, set[str]]:
         candidates: dict[str, set[str]] = {}
 
         def add(name: str | None, source: str) -> None:
@@ -190,9 +229,6 @@ class LibraryRootResolver:
             if cleaned is not None:
                 candidates.setdefault(cleaned, set()).add(source)
 
-        explicit = _clean_text(root.database_root_name)
-        if explicit is not None:
-            add(explicit, "configured_database_root_name")
         known_names = self._known_database_root_names()
         if root.root_id in known_names:
             add(root.root_id, "sqlite_logical_root_id")
@@ -203,6 +239,13 @@ class LibraryRootResolver:
             observed_path = _clean_text(row.get("path"))
             if observed_path and normalize_path_key(observed_path) == root_path_key:
                 add(str(row.get("database_root_name") or ""), "sqlite_filesystem_path")
+        return candidates
+
+    def _proven_database_candidates(self, root: LibraryRootConfig) -> set[str]:
+        candidates = set(self._observed_database_candidates(root))
+        explicit = _clean_text(root.database_root_name)
+        if explicit is not None and explicit in self._known_database_root_names():
+            candidates.add(explicit)
         return candidates
 
     def _known_database_root_names(self) -> set[str]:
@@ -264,3 +307,15 @@ def _clean_text(value: Any) -> str | None:
         return None
     text = str(value).strip()
     return text or None
+
+
+@dataclass(frozen=True)
+class _DatabaseResolution:
+    configured_name: str | None
+    proven_name: str | None
+    source: str | None
+    warnings: tuple[str, ...]
+
+    @property
+    def proven(self) -> bool:
+        return self.proven_name is not None

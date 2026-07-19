@@ -338,7 +338,7 @@ class IngestionHashPersistenceTests(unittest.TestCase):
                             {
                                 "root_id": "missing_root",
                                 "name": "missing_root",
-                                "database_root_name": "missing_root",
+                                "database_root_name": "hash_root",
                                 "path": str(missing_root),
                                 "role": "library",
                                 "enabled": True,
@@ -587,6 +587,7 @@ class IngestionHashPersistenceTests(unittest.TestCase):
                     {
                         "root_id": "unmapped",
                         "name": "Unmapped",
+                        "database_root_name": "hash_rooot",
                         "path": str(self.root),
                         "enabled": True,
                     }
@@ -595,9 +596,13 @@ class IngestionHashPersistenceTests(unittest.TestCase):
         )
         service = ExactHashPersistenceService(ReadOnlySQLite(self.db_path), config=config)
         with mock.patch.object(
+            service,
+            "_validate_and_hash_rows",
+            side_effect=AssertionError("unproven root reached hashing work"),
+        ), mock.patch.object(
             ControlledExactHashWriter,
             "apply_sha256_hashes",
-            side_effect=AssertionError("unresolved root reached hash writer"),
+            side_effect=AssertionError("unproven root reached hash writer"),
         ):
             result = service.persist(
                 IngestionHashPersistenceRequest(
@@ -611,6 +616,8 @@ class IngestionHashPersistenceTests(unittest.TestCase):
                 )
             )
         self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["validation_errors"][0]["code"], "unproven_database_root")
+        self.assertEqual(result["hashed_count"], 0)
         self.assertFalse(result["database_written"])
 
     def test_missing_asset_hashes_table_returns_structured_block(self) -> None:
@@ -618,7 +625,21 @@ class IngestionHashPersistenceTests(unittest.TestCase):
         try:
             db_path = Path(tmp.name) / "no_hashes.sqlite"
             shutil.copy2(FIXTURE, db_path)
-            service = ExactHashPersistenceService(ReadOnlySQLite(db_path))
+            config = AppConfig.from_dict(
+                {
+                    "database": {"production_path": str(db_path), "fixture_path": str(db_path)},
+                    "library_roots": [
+                        {
+                            "root_id": "hash_root",
+                            "name": "Hash Root",
+                            "database_root_name": "erome2",
+                            "path": str(self.root),
+                            "enabled": True,
+                        }
+                    ],
+                }
+            )
+            service = ExactHashPersistenceService(ReadOnlySQLite(db_path), config=config)
             result = service.persist(
                 IngestionHashPersistenceRequest(
                     profile="fixture",

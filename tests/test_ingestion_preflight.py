@@ -949,6 +949,30 @@ class IngestionPreflightTests(unittest.TestCase):
         self.assertEqual(result["discovered_count"], 0)
         self.assertFalse(result["database_written"])
 
+    def test_unproven_explicit_database_root_blocks_before_filesystem_discovery(self) -> None:
+        config = AppConfig.from_dict(
+            {
+                **self._config().to_dict(),
+                "library_roots": [
+                    {
+                        **self._config().library_roots[0].to_dict(),
+                        "database_root_name": "ingest_rooot",
+                    }
+                ],
+            }
+        )
+        service = IngestionPreflightService(ReadOnlySQLite(self.db_path), config=config)
+        with mock.patch.object(
+            service,
+            "_iter_discovered_files",
+            side_effect=AssertionError("unproven root reached filesystem discovery"),
+        ):
+            result = service.preflight(IngestionPreflightRequest(profile="fixture", root_id="ingest_root"))
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["validation_errors"][0]["code"], "unproven_database_root")
+        self.assertEqual(result["discovered_count"], 0)
+        self.assertFalse(result["database_written"])
+
     def test_symlink_escape_is_skipped_conservatively_where_testable(self) -> None:
         class FakeEntry:
             def __init__(self, name: str, path: Path, *, is_dir: bool = False, is_symlink: bool = False):
