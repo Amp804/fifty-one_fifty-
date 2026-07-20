@@ -8,8 +8,11 @@ Future agents should always read:
 
 Then choose only task-specific documents from this index.
 
+For continuity, audit status, current safety boundaries, and the prioritized roadmap, read `docs/CURRENT_HANDOFF_AND_ROADMAP.md` before selecting new work.
+
 ## Current Implementation
 
+- `docs/CURRENT_HANDOFF_AND_ROADMAP.md`: current-session handoff, evidence-backed audit reconciliation, safe-use summary, troubleshooting, prioritized roadmap, and the single recommended next PR.
 - `docs/API_CONTRACT_DRAFT.md`: current read-only API surface, separate controlled writer API boundary, write-safety contracts, provider, and relocation endpoints.
 - `docs/OPERATOR_RUNBOOK.md`: current PowerShell commands and safety sequence for read-only API startup, explicitly enabled localhost writer startup, search, ingestion preflight, controlled registration, exact-hash persistence, backups, and operator handoff.
 - `docs/SEARCH_CAPABILITY_INVENTORY.md`: read-only registry for available, partial, and blocked search modes based on live SQLite schema inspection.
@@ -67,6 +70,7 @@ These are historical/task-specific references, not mandatory context for every t
 
 ## Common Task Routing
 
+- Continuity, audit remediation, or next-work selection: read `docs/CURRENT_HANDOFF_AND_ROADMAP.md` and verify its cited implementation/tests against current `main`.
 - Git/release/import work: read `PROJECT_STATE.md`, this file, `.gitignore`, `.gitattributes`, and recent implementation report.
 - Build/distribution work: read `docs/BUILD_AND_DISTRIBUTION.md`, `.github/workflows/`, and `tools/build_windows_portable.py`.
 - Root configuration work: read `docs/ROOT_CONFIGURATION.md`, `src/library_manager/config.py`, and `src/library_manager/root_config.py`.

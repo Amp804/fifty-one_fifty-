@@ -4,6 +4,8 @@
 
 This repository contains the local Image Library Manager application through Phase 2.
 
+The authoritative cross-session summary, audit reconciliation, safety boundaries, and prioritized roadmap are in `docs/CURRENT_HANDOFF_AND_ROADMAP.md`. At the 2026-07-19 reconciliation, current `main` was `d3b6eae` (PR #35), not the earlier PR #34 merge `7955522`. The original H/M/L audit-label source was not preserved in reachable repository/GitHub evidence, so reconstructed mappings are identified and unverifiable L1/L2 labels remain `needs_verification`.
+
 Implemented:
 
 - read-only FastAPI/OpenAPI service over authoritative SQLite;
@@ -65,6 +67,9 @@ Not implemented:
 
 ## Future High-Priority Scope
 
+- The next recommended corrective PR is narrowly scoped to M2: honor nonzero offsets in embedding-similarity and label-propagation result windows, and make `diversify_by_person` use truthful person evidence or reject the option where that evidence is unavailable. Do not combine it with UI, packaging, metadata, relocation, or provider work.
+- M10 is closed as a false positive: `httpx2` is a published package recommended by the installed FastAPI/Starlette for `TestClient`, and current Actions passed dependency installation before failing in tests. Do not replace it speculatively. The current Windows CI failures instead involve a leaked fixture SQLite handle, reparse/symlink classification assertions, and older relocation fixture-contract expectations; these need a separate corrective pass.
+- Repeated capability inspection still rebuilds schema/count evidence (M5), operation IDs are not a durable idempotency/audit ledger (M9), registration retains a narrow filesystem TOCTOU interval (M7), canonical Unicode path identity is undefined, and relocation destination validation needs explicit symlink/reparse containment hardening before cutover work. See the handoff reconciliation for code and test evidence.
 - Folder/global identity annotation belongs on a future folder/feed/identity page rather than normal search result reports. Any browser-side folder/global tags, aliases, NSFW flags, and notes must remain proposals until a reviewed importer and approved write contract exist.
 - Search criteria preflight should grow into a clearer estimate-and-confirm workflow for large searches. The user wants existing metadata/path/tag/root criteria such as `nsfw`, `asian`, `full-body`, root/folder, and exclude-tags filters to narrow candidate pools before expensive scans, with a preflight estimate mode that reports candidate count before the scan runs. Large candidate sets should require explicit confirmation such as `--allow-large-search` or a narrower query. Race/ethnicity filters must use existing user-provided metadata, tags, path, and folder data only, not pixel-based inference.
 - Saved scan profiles, saved search presets, and downloadable-app first-run settings remain deferred. They should stay machine-local, configurable, and separate from production metadata so future UI work can remember root/scope choices without hard-coded paths.
@@ -91,6 +96,8 @@ Not implemented:
 $env:PYTHONPATH = "G:\Programs\library_manager\src"
 python -m unittest discover -s tests
 ```
+
+Current reconciliation validation (2026-07-19): the latest `main` Windows/Python 3.11 Actions run installed `.[test]` successfully and ran all 383 tests, but finished with four failures and two errors involving an open fixture SQLite handle, reparse/symlink classifications, and older relocation fixture expectations. Local Python 3.11.9 reproduces the SQLite teardown-handle error (one error across 383 tests). The dependency-complete default Python 3.10.6 passes 383/383 but is below the declared `requires-python >=3.11`, so it is not the authoritative compatibility result. No production probe ran.
 
 Latest local result: 340 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-18 canonical logical-root proof correction. Configuration now declares database mapping intent, while only current SQLite roots/files evidence proves the executable mapping; unproven declarations block with `unproven_database_root`. Read-only production smoke used only the proven `ig` mapping: a count-only estimate reported 273 candidates with zero scanned/returned rows, and bounded ingestion preflight for literal scope `120901_` retained 25 of 32 discovered rows without hashing or writes. Production SQLite and WAL sizes/timestamps remained unchanged. SQLite's read-only handshake advanced the existing SHM modification time while preserving its 32,768-byte size; the timestamp was reported as observed and was not restored or manipulated. No report was written. The earlier read-only controlled hash-persistence smoke succeeded against `erome_new/black\\New black\\Drekacakez -`, the production `asset_hashes` rows remained unchanged during dry-run validation, the read-only model pipeline inventory smoke still classifies pose as historical/quarantined rather than an active workflow stage, and the earlier relocation preflight smoke completed read-only against `decided_people` with an ignored Markdown report under `reports\\relocation\\decided_people_plan.md`. After PR #20 merged, the owner ran the gated production apply for registered file IDs `715250` through `715259`: 10 SHA-256 rows were inserted with zero conflicts, the final idempotency check passed, and exact-hash coverage reached 715,259 of 715,259 registered files. The local apply report is `reports\\hash_persistence\\drekacakez_20260715_220711_apply.md`.
 
