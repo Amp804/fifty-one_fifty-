@@ -219,6 +219,25 @@ class LLMSearchToolApiTests(unittest.TestCase):
         body_crop = next(item for item in data["execution_modes"] if item["id"] == "body_crop_candidate_search")
         self.assertEqual(body_crop["request_contract"]["body_crop_result_window"]["requested_window"], "offset + limit")
         self.assertIn("would_run=false", body_crop["request_contract"]["body_crop_result_window"]["estimate_only_behavior"])
+        similarity = next(
+            item for item in data["execution_modes"] if item["id"] == "global_image_similarity_search"
+        )
+        self.assertTrue(similarity["request_contract"]["supports_offset"])
+        self.assertEqual(
+            similarity["request_contract"]["bounded_result_window"]["requested_window"],
+            "offset + limit",
+        )
+        self.assertEqual(
+            similarity["request_contract"]["person_diversification"]["availability"],
+            "available",
+        )
+        self.assertEqual(
+            similarity["request_contract"]["person_diversification"]["authoritative_combinations"],
+            [
+                {"source": "manual", "link_type": "manual_confirmed"},
+                {"source": "ig_parent_folder", "link_type": "home_folder_member"},
+            ],
+        )
         self.assertEqual(
             set(data),
             {
@@ -598,6 +617,69 @@ class LLMSearchToolApiTests(unittest.TestCase):
                 self.assertTrue(set(projected_metadata).issubset(SAFE_METADATA_FIELDS))
                 _assert_projected_safe(self, {"data": projection.data, "errors": projection.errors})
 
+    def test_projector_explains_partial_unknown_person_diversification_safely(self) -> None:
+        raw = _executor_result(
+            status="partially_available",
+            returned=1,
+            scanned=2,
+            results=[{"file_id": 104, "root_name": "ig", "relative_path": "person/unknown.jpg"}],
+        )
+        raw.update(
+            {
+                "would_run": True,
+                "person_diversification_status": "partial_unknown",
+                "person_diversification_unknown_count": 1,
+                "person_diversification_known_identity_count": 0,
+                "warnings": ["unsafe internal warning must not be echoed"],
+            }
+        )
+        projection = project_tool_response("result", raw)
+        self.assertEqual(projection.data["person_diversification_status"], "partial_unknown")
+        self.assertEqual(projection.data["person_diversification_unknown_count"], 1)
+        self.assertEqual(projection.data["person_diversification_known_identity_count"], 0)
+        self.assertTrue(any("cannot be guaranteed" in warning for warning in projection.data["warnings"]))
+        self.assertNotIn("unsafe internal warning", json.dumps(projection.data))
+
+    def test_projector_reports_ambiguous_count_without_identity_details(self) -> None:
+        raw = _executor_result(
+            status="partially_available",
+            returned=1,
+            scanned=3,
+            results=[
+                {
+                    "file_id": 102,
+                    "root_name": "ig",
+                    "relative_path": "person/ambiguous.jpg",
+                    "metadata": {
+                        "person_identity_status": "ambiguous",
+                        "person_identity_ids": [1, 2],
+                        "person_identity_labels": ["private-one", "private-two"],
+                    },
+                }
+            ],
+        )
+        raw.update(
+            {
+                "would_run": True,
+                "person_diversification_status": "partial_ambiguous",
+                "person_diversification_unknown_count": 0,
+                "person_diversification_ambiguous_count": 1,
+                "person_diversification_known_identity_count": 0,
+                "warnings": ["private ambiguous evidence"],
+            }
+        )
+        projection = project_tool_response("result", raw)
+        data = projection.data
+        self.assertEqual(data["person_diversification_status"], "partial_ambiguous")
+        self.assertEqual(data["person_diversification_ambiguous_count"], 1)
+        self.assertEqual(data["person_diversification_unknown_count"], 0)
+        self.assertTrue(any("cannot be guaranteed" in warning for warning in data["warnings"]))
+        serialized = json.dumps(data)
+        self.assertNotIn("person_identity_ids", serialized)
+        self.assertNotIn("person_identity_labels", serialized)
+        self.assertNotIn("private-one", serialized)
+        self.assertNotIn("private-two", serialized)
+
     def test_execute_small_caps_limit_and_candidate_limit_and_rejects_allow_large_search(self) -> None:
         client = TestClient(llm_tool_app.create_app(profile="fixture"))
         response = client.post(
@@ -669,10 +751,58 @@ class LLMSearchToolApiTests(unittest.TestCase):
         self.assertFalse(data["database_written"])
         self.assertEqual(
             data["blocked_reasons"],
-            ["Requested body-crop result window exceeds the effective candidate cap."],
+            ["Requested result window exceeds the effective candidate cap."],
         )
         self.assertEqual(len(execution_overrides), 1)
         self.assertTrue(execution_overrides[0]["estimate_only"])
+
+    def test_execute_small_applies_similarity_offset_once_after_estimate(self) -> None:
+        client = TestClient(llm_tool_app.create_app(profile="fixture"))
+        response = client.post(
+            "/tools/library-search/execute-small",
+            json={
+                "search_id": "global_image_similarity_search",
+                "anchor_file_id": 101,
+                "candidate_limit": 2,
+                "limit": 1,
+                "offset": 1,
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertTrue(payload["ok"])
+        data = payload["data"]
+        self.assertEqual(data["status"], "ok")
+        self.assertEqual(data["scanned"], 2)
+        self.assertEqual(data["returned"], 1)
+        self.assertEqual(data["results"][0]["file_id"], 104)
+        self.assertEqual(data["offset"], 1)
+        self.assertEqual(data["preflight"]["candidate_count_estimate"], 2)
+        self.assertFalse(data["database_written"])
+
+    def test_tool_person_diversification_unavailable_is_sanitized_and_does_not_score(self) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute("DROP TABLE identities")
+            conn.commit()
+        client = TestClient(llm_tool_app.create_app(profile="fixture"))
+        with mock.patch("library_manager.search_execution._execute_search_impl") as execute_impl:
+            response = client.post(
+                "/tools/library-search/estimate",
+                json={
+                    "search_id": "global_image_similarity_search",
+                    "anchor_file_id": 101,
+                    "candidate_limit": 2,
+                    "limit": 1,
+                    "diversify_by_person": True,
+                },
+            )
+        execute_impl.assert_not_called()
+        payload = response.json()
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["data"]["status"], "blocked")
+        self.assertEqual(payload["data"]["scanned"], 0)
+        self.assertTrue(any(error["code"] == "person_diversification_unavailable" for error in payload["errors"]))
+        self.assertNotIn(str(self.db_path), response.text)
 
     def test_tool_estimate_normalizes_blank_and_whitespace_ids(self) -> None:
         client = TestClient(llm_tool_app.create_app(profile="fixture"))
@@ -1144,6 +1274,7 @@ class LLMSearchToolApiTests(unittest.TestCase):
                 json={
                     "search_mode": "global_image_similarity_search",
                     "anchor_file_id": 101,
+                    "limit": 10,
                     "candidate_limit": 10,
                     "include_any_tags": ["portrait"],
                 },

@@ -20,6 +20,7 @@ from PIL import Image
 
 from library_manager.api.app import create_app
 from library_manager.db.readonly import ReadOnlySQLite
+from library_manager.person_identity_evidence import PersonEvidenceAvailability, is_authoritative_person_link
 from library_manager.search_export import (
     ANNOTATION_FIELDS,
     ANNOTATION_REVIEW_EXPORT_COLUMNS,
@@ -86,11 +87,15 @@ class SearchExecutionTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def _add_synthetic_image_embeddings(self) -> None:
-        rows = [
-            (101, _blob([1.0, 0.0, 0.0, 0.0])),
-            (103, _blob([0.8, 0.6, 0.0, 0.0])),
-            (104, _blob([0.0, 1.0, 0.0, 0.0])),
-        ]
+        self._add_image_embeddings(
+            [
+                (101, _blob([1.0, 0.0, 0.0, 0.0])),
+                (103, _blob([0.8, 0.6, 0.0, 0.0])),
+                (104, _blob([0.0, 1.0, 0.0, 0.0])),
+            ]
+        )
+
+    def _add_image_embeddings(self, rows: list[tuple[int, bytes]]) -> None:
         with closing(sqlite3.connect(self.db_path)) as conn:
             for file_id, blob in rows:
                 conn.execute(
@@ -108,6 +113,59 @@ class SearchExecutionTests(unittest.TestCase):
                 )
             conn.commit()
 
+    def _add_person_diversification_fixture(self) -> None:
+        self._add_image_embeddings(
+            [
+                (102, _blob([0.995, 0.1, 0.0, 0.0])),
+                (109, _blob([0.95, 0.312, 0.0, 0.0])),
+            ]
+        )
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            next_link_id = int(conn.execute("SELECT COALESCE(MAX(link_id), 0) + 1 FROM file_identity_links").fetchone()[0])
+            conn.execute(
+                """
+                INSERT INTO file_identity_links (
+                    link_id, file_id, identity_id, link_type, source, confidence,
+                    face_similarity, notes, created_at, updated_at
+                ) VALUES (?, 102, 1, 'manual_confirmed', 'manual', 1.0, 0.99,
+                          'M2 fixture confirmed', '2026-07-20T00:00:00Z', '2026-07-20T00:00:00Z')
+                """,
+                (next_link_id,),
+            )
+            conn.execute(
+                """
+                INSERT INTO file_identity_links (
+                    link_id, file_id, identity_id, link_type, source, confidence,
+                    face_similarity, notes, created_at, updated_at
+                ) VALUES (?, 103, 2, 'home_folder_member', 'ig_parent_folder', 1.0, NULL,
+                          'M2 fixture authoritative folder link', '2026-07-20T00:00:00Z', '2026-07-20T00:00:00Z')
+                """,
+                (next_link_id + 1,),
+            )
+            conn.commit()
+
+    def _add_identity_link(
+        self,
+        *,
+        file_id: int,
+        identity_id: int,
+        source: str,
+        link_type: str,
+    ) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            next_link_id = int(conn.execute("SELECT COALESCE(MAX(link_id), 0) + 1 FROM file_identity_links").fetchone()[0])
+            conn.execute(
+                """
+                INSERT INTO file_identity_links (
+                    link_id, file_id, identity_id, link_type, source, confidence,
+                    face_similarity, notes, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 1.0, NULL,
+                          'M2 exact policy fixture', '2026-07-20T00:00:00Z', '2026-07-20T00:00:00Z')
+                """,
+                (next_link_id, file_id, identity_id, link_type, source),
+            )
+            conn.commit()
+
     def test_api_executes_fixture_backed_global_similarity(self) -> None:
         client = TestClient(create_app())
         response = client.get(
@@ -122,6 +180,290 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertEqual(data["suggestions"], [])
         self.assertEqual(data["results"][0]["file_id"], 103)
         self.assertGreater(data["results"][0]["similarity"], data["results"][1]["similarity"])
+
+    def test_similarity_offset_zero_preserves_existing_window_and_nonzero_offset_advances_once(self) -> None:
+        db = ReadOnlySQLite(self.db_path)
+        base = execute_search(
+            db,
+            SearchExecutionOptions(
+                search_id="global_image_similarity_search",
+                anchor_file_id=101,
+                candidate_limit=2,
+                limit=1,
+                offset=0,
+            ),
+        )
+        advanced = execute_search(
+            db,
+            SearchExecutionOptions(
+                search_id="global_image_similarity_search",
+                anchor_file_id=101,
+                candidate_limit=2,
+                limit=1,
+                offset=1,
+            ),
+        )
+        self.assertEqual([row["file_id"] for row in base["results"]], [103])
+        self.assertEqual([row["file_id"] for row in advanced["results"]], [104])
+        self.assertEqual(advanced["returned"], 1)
+        self.assertEqual(advanced["scanned"], 2)
+        self.assertEqual(advanced["requested_window"], 2)
+        self.assertTrue(advanced["result_window_within_cap"])
+
+    def test_similarity_score_ties_break_by_file_id(self) -> None:
+        self._add_image_embeddings(
+            [
+                (105, _blob([0.5, 0.5, 0.0, 0.0])),
+                (107, _blob([0.5, 0.5, 0.0, 0.0])),
+            ]
+        )
+        result = execute_search(
+            ReadOnlySQLite(self.db_path),
+            SearchExecutionOptions(
+                search_id="global_image_similarity_search",
+                anchor_file_id=101,
+                candidate_limit=10,
+                limit=10,
+            ),
+        )
+        file_ids = [row["file_id"] for row in result["results"]]
+        self.assertLess(file_ids.index(105), file_ids.index(107))
+        self.assertEqual(result["results"][file_ids.index(105)]["score"], result["results"][file_ids.index(107)]["score"])
+
+    def test_similarity_offset_agrees_across_get_post_cli_and_review(self) -> None:
+        client = TestClient(create_app())
+        query = "profile=fixture&anchor_file_id=101&candidate_limit=2&limit=1&offset=1"
+        get_data = client.get(f"/search/execute/global_image_similarity_search?{query}").json()["data"]
+        post_data = client.post(
+            "/search/execute",
+            json={
+                "profile": "fixture",
+                "search_id": "global_image_similarity_search",
+                "anchor_file_id": 101,
+                "candidate_limit": 2,
+                "limit": 1,
+                "offset": 1,
+            },
+        ).json()["data"]
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            code = run_search_cli(
+                [
+                    "global_image_similarity_search",
+                    "--profile",
+                    "fixture",
+                    "--anchor-file-id",
+                    "101",
+                    "--candidate-limit",
+                    "2",
+                    "--limit",
+                    "1",
+                    "--offset",
+                    "1",
+                    "--summary",
+                ]
+            )
+        review = client.get(f"/search/review/global_image_similarity_search.html?{query}")
+        self.assertEqual(code, 0)
+        self.assertEqual(get_data["results"][0]["file_id"], 104)
+        self.assertEqual(post_data["results"][0]["file_id"], 104)
+        self.assertEqual(json.loads(stdout.getvalue())["top_results"][0]["file_id"], 104)
+        self.assertIn("candidate.jpg", review.text)
+        self.assertNotIn("portrait.jpg", review.text)
+
+    def test_similarity_impossible_window_blocks_before_executor_and_estimate_never_scores(self) -> None:
+        request = SearchExecutionOptions(
+            search_id="global_image_similarity_search",
+            anchor_file_id=101,
+            candidate_limit=2,
+            limit=2,
+            offset=1,
+        )
+        with mock.patch("library_manager.search_execution._execute_search_impl") as execute_impl:
+            blocked = execute_search(ReadOnlySQLite(self.db_path), request)
+        execute_impl.assert_not_called()
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertEqual(blocked["scanned"], 0)
+        self.assertEqual(blocked["returned"], 0)
+        self.assertFalse(blocked["result_window_within_cap"])
+
+        estimated = execute_search(
+            ReadOnlySQLite(self.db_path),
+            SearchExecutionOptions(**{**request.__dict__, "estimate_only": True}),
+        )
+        self.assertEqual(estimated["scanned"], 0)
+        self.assertEqual(estimated["returned"], 0)
+        self.assertFalse(estimated["would_run"])
+
+    def test_authoritative_person_link_policy_uses_exact_normalized_combinations(self) -> None:
+        self.assertTrue(is_authoritative_person_link(" manual ", " MANUAL_CONFIRMED "))
+        self.assertTrue(is_authoritative_person_link("IG_PARENT_FOLDER", "home_folder_member"))
+        self.assertFalse(is_authoritative_person_link("home_folder_member", "ig_parent_folder"))
+        self.assertFalse(is_authoritative_person_link("arbitrary_folder", "home_folder_member"))
+        self.assertFalse(is_authoritative_person_link("model", "model_candidate"))
+        self.assertFalse(is_authoritative_person_link("manual", "unconfirmed"))
+        self.assertFalse(is_authoritative_person_link("not_manual", "manual_confirmed"))
+
+    def test_person_diversification_uses_authoritative_canonical_identity_and_explicit_unknown_policy(self) -> None:
+        self._add_person_diversification_fixture()
+        before = _count(self.db_path, "file_identity_links")
+        options = SearchExecutionOptions(
+            search_id="global_image_similarity_search",
+            anchor_file_id=101,
+            candidate_limit=10,
+            limit=3,
+            diversify_by_person=True,
+        )
+        first = execute_search(ReadOnlySQLite(self.db_path), options)
+        second = execute_search(ReadOnlySQLite(self.db_path), options)
+        after = _count(self.db_path, "file_identity_links")
+
+        first_ids = [row["file_id"] for row in first["results"]]
+        self.assertEqual(first_ids, [102, 103, 104])
+        self.assertEqual(first_ids, [row["file_id"] for row in second["results"]])
+        self.assertNotIn(109, first_ids)
+        self.assertEqual(first["results"][0]["metadata"]["person_identity_ids"], [1])
+        self.assertEqual(first["results"][1]["metadata"]["person_identity_ids"], [2])
+        self.assertEqual(first["results"][0]["metadata"]["person_identity_status"], "authoritative")
+        self.assertEqual(first["results"][1]["metadata"]["person_identity_status"], "authoritative")
+        self.assertEqual(first["results"][2]["metadata"]["person_identity_status"], "unassigned")
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM file_identity_links WHERE file_id = 104").fetchone()[0], 0)
+        self.assertEqual(first["person_diversification_status"], "partial_unknown")
+        self.assertEqual(first["person_diversification_unknown_count"], 1)
+        self.assertEqual(first["person_diversification_known_identity_count"], 2)
+        self.assertEqual(first["status"], "partially_available")
+        self.assertTrue(any("cannot be guaranteed" in warning for warning in first["warnings"]))
+        self.assertEqual(before, after)
+
+    def test_ambiguous_file_consumes_one_uncertain_slot_without_collapsing_people(self) -> None:
+        self._add_person_diversification_fixture()
+        self._add_identity_link(
+            file_id=102,
+            identity_id=2,
+            source="ig_parent_folder",
+            link_type="home_folder_member",
+        )
+        before = _count(self.db_path, "file_identity_links")
+        result = execute_search(
+            ReadOnlySQLite(self.db_path),
+            SearchExecutionOptions(
+                search_id="global_image_similarity_search",
+                anchor_file_id=101,
+                candidate_limit=10,
+                limit=4,
+                diversify_by_person=True,
+            ),
+        )
+        after = _count(self.db_path, "file_identity_links")
+
+        self.assertEqual([row["file_id"] for row in result["results"]], [102, 109, 103])
+        ambiguous = result["results"][0]["metadata"]
+        self.assertEqual(ambiguous["person_identity_status"], "ambiguous")
+        self.assertEqual(ambiguous["person_identity_candidate_count"], 2)
+        self.assertEqual(ambiguous["person_identity_ids"], [])
+        self.assertEqual(ambiguous["person_identity_labels"], [])
+        self.assertEqual(result["person_diversification_status"], "partial_ambiguous")
+        self.assertEqual(result["person_diversification_ambiguous_count"], 1)
+        self.assertEqual(result["person_diversification_unknown_count"], 0)
+        self.assertEqual(result["person_diversification_known_identity_count"], 2)
+        self.assertTrue(any("multiple authoritative person links" in warning for warning in result["warnings"]))
+        self.assertEqual(before, after)
+
+    def test_established_folder_link_requires_canonical_person_identity_type(self) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute("UPDATE file_identity_links SET source = 'ig_parent_folder', link_type = 'home_folder_member'")
+            conn.execute("UPDATE identities SET identity_type = 'ig_folder'")
+            conn.commit()
+        with mock.patch("library_manager.search_execution._execute_search_impl") as execute_impl:
+            result = execute_search(
+                ReadOnlySQLite(self.db_path),
+                SearchExecutionOptions(
+                    search_id="global_image_similarity_search",
+                    anchor_file_id=101,
+                    candidate_limit=2,
+                    limit=1,
+                    diversify_by_person=True,
+                ),
+            )
+        execute_impl.assert_not_called()
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["scanned"], 0)
+        self.assertTrue(
+            any(error["code"] == "person_diversification_unavailable" for error in result["validation_errors"])
+        )
+
+    def test_person_diversification_unavailable_blocks_before_scoring(self) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute("DROP TABLE identities")
+            conn.commit()
+        with mock.patch("library_manager.search_execution._execute_search_impl") as execute_impl:
+            result = execute_search(
+                ReadOnlySQLite(self.db_path),
+                SearchExecutionOptions(
+                    search_id="global_image_similarity_search",
+                    anchor_file_id=101,
+                    candidate_limit=2,
+                    limit=1,
+                    diversify_by_person=True,
+                ),
+            )
+        execute_impl.assert_not_called()
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["scanned"], 0)
+        self.assertTrue(
+            any(error["code"] == "person_diversification_unavailable" for error in result["validation_errors"])
+        )
+
+    def test_person_diversification_without_authoritative_links_blocks_before_scoring(self) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                """
+                UPDATE file_identity_links
+                SET source = 'model', link_type = 'model_candidate'
+                """
+            )
+            conn.commit()
+        with mock.patch("library_manager.search_execution._execute_search_impl") as execute_impl:
+            result = execute_search(
+                ReadOnlySQLite(self.db_path),
+                SearchExecutionOptions(
+                    search_id="global_image_similarity_search",
+                    anchor_file_id=101,
+                    candidate_limit=2,
+                    limit=1,
+                    diversify_by_person=True,
+                ),
+            )
+        execute_impl.assert_not_called()
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["scanned"], 0)
+        self.assertTrue(
+            any(error["code"] == "person_diversification_unavailable" for error in result["validation_errors"])
+        )
+
+    def test_person_diversification_evidence_read_failure_blocks_before_scoring(self) -> None:
+        with mock.patch(
+            "library_manager.search_capabilities.authoritative_person_evidence_availability",
+            return_value=PersonEvidenceAvailability(
+                available=False,
+                reason="Authoritative canonical person identity evidence could not be read safely.",
+            ),
+        ), mock.patch("library_manager.search_execution._execute_search_impl") as execute_impl:
+            result = execute_search(
+                ReadOnlySQLite(self.db_path),
+                SearchExecutionOptions(
+                    search_id="global_image_similarity_search",
+                    anchor_file_id=101,
+                    candidate_limit=2,
+                    limit=1,
+                    diversify_by_person=True,
+                ),
+            )
+        execute_impl.assert_not_called()
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["scanned"], 0)
+        self.assertTrue(any("could not be read safely" in reason for reason in result["blocked_reasons"]))
 
     def test_capabilities_endpoint_exposes_deterministic_request_contract(self) -> None:
         client = TestClient(create_app())
@@ -168,7 +510,7 @@ class SearchExecutionTests(unittest.TestCase):
             {
                 "requested_window": "offset + limit",
                 "effective_candidate_cap": "candidate_limit when supplied, otherwise hard_caps.candidate_limit",
-                "impossible_window_behavior": "blocked before body-crop result rows are fetched",
+                "impossible_window_behavior": "blocked before candidate scoring or result-row fetching",
                 "estimate_only_behavior": "candidate sizing only; impossible windows report would_run=false",
             },
         )
@@ -490,6 +832,7 @@ class SearchExecutionTests(unittest.TestCase):
                     "profile": "fixture",
                     "search_mode": "global_image_similarity_search",
                     "anchor_file_id": 101,
+                    "limit": 10,
                     "candidate_limit": 10,
                     "estimate_only": True,
                     "include_any_tags": ["portrait"],
@@ -827,6 +1170,7 @@ class SearchExecutionTests(unittest.TestCase):
             SearchExecutionOptions(
                 search_id="global_image_similarity_search",
                 anchor_file_id=101,
+                limit=5,
                 candidate_limit=5,
             ),
         )
@@ -948,6 +1292,30 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertEqual([item["file_id"] for item in result["results"]], [101, 103])
         self.assertEqual([item["metadata"]["region_id"] for item in result["results"]], [2, 3])
         self.assertFalse(result["database_written"])
+
+    def test_body_crop_person_diversification_uses_file_identity_links_not_file_ids(self) -> None:
+        self._add_person_diversification_fixture()
+        self._create_pose_derived_regions(
+            [
+                (1, 101, "full_person", 1.0, 0, 0, 100, 160, 100, 160, 100, 200),
+                (2, 109, "full_person", 0.9, 0, 0, 90, 150, 90, 150, 100, 200),
+                (3, 103, "full_person", 0.8, 0, 0, 80, 140, 80, 140, 100, 200),
+                (4, 104, "full_person", 0.7, 0, 0, 70, 130, 70, 130, 100, 200),
+            ]
+        )
+        result = execute_search(
+            ReadOnlySQLite(self.db_path),
+            SearchExecutionOptions(
+                search_id="body_crop_candidate_search",
+                candidate_limit=10,
+                limit=3,
+                diversify_by_person=True,
+            ),
+        )
+        self.assertEqual([row["file_id"] for row in result["results"]], [101, 103, 104])
+        self.assertNotIn(109, [row["file_id"] for row in result["results"]])
+        self.assertEqual(result["person_diversification_status"], "partial_unknown")
+        self.assertEqual(result["status"], "partially_available")
 
     def test_body_crop_pool_limit_never_exceeds_effective_candidate_cap(self) -> None:
         self.assertEqual(
@@ -1447,7 +1815,7 @@ class SearchExecutionTests(unittest.TestCase):
                 anchor_file_id=101,
                 include_any_tags=("portrait", "black"),
                 candidate_limit=1,
-                limit=5,
+                limit=1,
             ),
         )
         self.assertEqual(result["status"], "ok")
@@ -1481,6 +1849,7 @@ class SearchExecutionTests(unittest.TestCase):
             SearchExecutionOptions(
                 search_id="global_image_similarity_search",
                 anchor_file_id=101,
+                limit=10,
                 candidate_limit=10,
                 include_any_tags=("portrait",),
             ),
@@ -2070,6 +2439,24 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertFalse(result["database_written"])
         self.assertTrue(result["results"])
         self.assertIn("no label is written", result["results"][0]["reason"])
+
+    def test_label_propagation_offset_uses_ranked_window(self) -> None:
+        base = SearchExecutionOptions(
+            search_id="label_propagation_queue",
+            seed_tag="portrait",
+            candidate_limit=2,
+            limit=1,
+            min_similarity=0.0,
+        )
+        first = execute_search(ReadOnlySQLite(self.db_path), base)
+        second = execute_search(
+            ReadOnlySQLite(self.db_path),
+            SearchExecutionOptions(**{**base.__dict__, "offset": 1}),
+        )
+        self.assertEqual([row["file_id"] for row in first["results"]], [103])
+        self.assertEqual([row["file_id"] for row in second["results"]], [104])
+        self.assertEqual(second["scanned"], 2)
+        self.assertEqual(second["returned"], 1)
 
     def test_conservative_limits_are_enforced(self) -> None:
         result = execute_search(

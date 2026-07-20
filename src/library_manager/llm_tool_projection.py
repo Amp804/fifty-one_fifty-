@@ -6,6 +6,8 @@ import re
 from typing import Any, Iterable, Mapping, Sequence
 from urllib.parse import urlparse
 
+from library_manager.person_identity_evidence import AUTHORITATIVE_PERSON_LINK_COMBINATIONS
+
 
 TOOL_RESULT_FIELDS = (
     "search_id",
@@ -24,6 +26,10 @@ TOOL_RESULT_FIELDS = (
     "requested_window",
     "effective_candidate_cap",
     "result_window_within_cap",
+    "person_diversification_status",
+    "person_diversification_unknown_count",
+    "person_diversification_ambiguous_count",
+    "person_diversification_known_identity_count",
     "criteria",
     "results",
     "blocked_reasons",
@@ -195,6 +201,7 @@ PUBLIC_ERROR_MESSAGES = {
     "unknown_search_mode": "Requested search mode is not available.",
     "search_mode_not_executable": "Requested search mode is not callable through this tool API.",
     "unsupported_request_option": "Request contains an option not supported by this search mode.",
+    "person_diversification_unavailable": "Recognized authoritative canonical person evidence is unavailable for this diversification request.",
     "search_blocked": "Search is blocked by the bounded read-only tool contract.",
     "search_partially_available": "Search data is only partially available for this request.",
     "search_error": "Search could not be completed through the stable tool contract.",
@@ -341,7 +348,16 @@ def _project_result(raw: Mapping[str, Any], raw_errors: Sequence[Mapping[str, An
 
     error_codes = _error_codes(raw_errors)
     messages, suggestions = _public_status_messages(raw, status, error_codes)
+    person_diversification_status = _person_diversification_status(raw.get("person_diversification_status"))
     warnings = list(dict.fromkeys(row_warnings))
+    if person_diversification_status == "partial_unknown":
+        warnings.append(
+            "One returned file lacks authoritative person identity evidence; distinct-person behavior cannot be guaranteed for that result."
+        )
+    elif person_diversification_status == "partial_ambiguous":
+        warnings.append(
+            "One returned file has multiple authoritative person links; distinct-person behavior cannot be guaranteed for that result."
+        )
     if raw.get("warnings"):
         warnings.append("Some stored candidate evidence could not be represented in the stable tool response.")
     warnings = list(dict.fromkeys(warnings))
@@ -364,6 +380,10 @@ def _project_result(raw: Mapping[str, Any], raw_errors: Sequence[Mapping[str, An
         "requested_window": _optional_nonnegative_int(raw.get("requested_window")),
         "effective_candidate_cap": _optional_nonnegative_int(raw.get("effective_candidate_cap")),
         "result_window_within_cap": _optional_bool(raw.get("result_window_within_cap")),
+        "person_diversification_status": person_diversification_status,
+        "person_diversification_unknown_count": _optional_nonnegative_int(raw.get("person_diversification_unknown_count")),
+        "person_diversification_ambiguous_count": _optional_nonnegative_int(raw.get("person_diversification_ambiguous_count")),
+        "person_diversification_known_identity_count": _optional_nonnegative_int(raw.get("person_diversification_known_identity_count")),
         "criteria": _project_criteria(raw.get("criteria")),
         "results": response_rows,
         "blocked_reasons": messages if status != "ok" or not data_would_run(raw) else [],
@@ -418,6 +438,10 @@ def _unsafe_result(search_id: str) -> dict[str, Any]:
         "requested_window": None,
         "effective_candidate_cap": None,
         "result_window_within_cap": None,
+        "person_diversification_status": None,
+        "person_diversification_unknown_count": None,
+        "person_diversification_ambiguous_count": None,
+        "person_diversification_known_identity_count": None,
         "criteria": _empty_criteria(),
         "results": [],
         "blocked_reasons": [PUBLIC_ERROR_MESSAGES["unsafe_executor_result"]],
@@ -579,14 +603,47 @@ def _project_request_contract(value: Any) -> dict[str, Any]:
         },
         "hard_caps": _project_hard_caps(raw.get("hard_caps")),
         "requires_candidate_limit": raw.get("requires_candidate_limit") is True,
+        "supports_offset": raw.get("supports_offset") is True,
         "read_only": True,
     }
+    if raw.get("bounded_result_window") is not None:
+        projected["bounded_result_window"] = {
+            "requested_window": "offset + limit",
+            "effective_candidate_cap": "candidate_limit when supplied, otherwise the core hard cap",
+            "impossible_window_behavior": "blocked before candidate scoring or result-row fetching",
+            "estimate_only_behavior": "candidate sizing only; impossible windows report would_run=false",
+        }
     if raw.get("body_crop_result_window") is not None:
         projected["body_crop_result_window"] = {
             "requested_window": "offset + limit",
             "effective_candidate_cap": "candidate_limit when supplied, otherwise the core hard cap",
-            "impossible_window_behavior": "blocked before result rows are fetched",
+            "impossible_window_behavior": "blocked before candidate scoring or result-row fetching",
             "estimate_only_behavior": "candidate sizing only; impossible windows report would_run=false",
+        }
+    person = raw.get("person_diversification") if isinstance(raw.get("person_diversification"), Mapping) else None
+    if person is not None:
+        availability = str(person.get("availability") or "unavailable")
+        if availability not in {"available", "profile_evidence_dependent", "unavailable"}:
+            availability = "unavailable"
+        projected["person_diversification"] = {
+            "supported": person.get("supported") is True,
+            "availability": availability,
+            "required_evidence": "Recognized authoritative canonical person identity links already stored by the library.",
+            "authoritative_combinations": [
+                {"source": source, "link_type": link_type}
+                for source, link_type in AUTHORITATIVE_PERSON_LINK_COMBINATIONS
+            ],
+            "unknown_policy": (
+                "At most one unassigned or ambiguous result may be returned with partial status and a warning."
+            ),
+            "ambiguous_policy": (
+                "Multiple qualifying person links make a file ambiguous; it consumes no known-person slot."
+            ),
+            "unavailable_reason": (
+                "Recognized authoritative canonical person identity evidence is unavailable in this profile."
+                if availability == "unavailable"
+                else None
+            ),
         }
     return projected
 
@@ -626,7 +683,7 @@ def _public_status_messages(
 ) -> tuple[list[str], list[str]]:
     if raw.get("result_window_within_cap") is False:
         return (
-            ["Requested body-crop result window exceeds the effective candidate cap."],
+            ["Requested result window exceeds the effective candidate cap."],
             ["Lower offset or limit, or raise candidate_limit within the advertised hard cap."],
         )
     if raw.get("would_exceed_threshold") is True:
@@ -649,6 +706,11 @@ def _public_status_messages(
 def _public_error(code: str) -> dict[str, str]:
     public_code = code if code in PUBLIC_ERROR_MESSAGES else "search_error"
     return {"code": public_code, "message": PUBLIC_ERROR_MESSAGES[public_code]}
+
+
+def _person_diversification_status(value: Any) -> str | None:
+    status = str(value or "").strip().lower()
+    return status if status in {"complete", "partial_unknown", "partial_ambiguous", "unavailable"} else None
 
 
 def _error_codes(errors: Sequence[Mapping[str, Any] | str]) -> list[str]:

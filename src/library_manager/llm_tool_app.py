@@ -437,11 +437,16 @@ def _tool_mode_info(capability: dict[str, Any]) -> dict[str, Any]:
         "required_request_options": request_contract.get("required_request_options", []),
         "anchor_input": request_contract.get("anchor_input", {"required": False, "one_of": []}),
         "requires_candidate_limit": request_contract.get("requires_candidate_limit", False),
+        "supports_offset": request_contract.get("supports_offset", False),
         "hard_caps": request_contract.get("hard_caps", {}),
         "read_only": request_contract.get("read_only", True),
     }
+    if request_contract.get("bounded_result_window") is not None:
+        tool_request_contract["bounded_result_window"] = request_contract["bounded_result_window"]
     if request_contract.get("body_crop_result_window") is not None:
         tool_request_contract["body_crop_result_window"] = request_contract["body_crop_result_window"]
+    if request_contract.get("person_diversification") is not None:
+        tool_request_contract["person_diversification"] = request_contract["person_diversification"]
     return {
         "id": capability["id"],
         "name": capability["name"],

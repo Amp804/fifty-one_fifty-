@@ -10,7 +10,12 @@ from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.db.repositories import display_path
 from library_manager.db.schema_catalog import quote_identifier
 from library_manager.face_search.similarity import cosine_similarity, decode_float32_vector, normalize
-from library_manager.search_capabilities import EXECUTION_MODE_SET, get_search_capability
+from library_manager.person_identity_evidence import authoritative_person_evidence_for_files
+from library_manager.search_capabilities import (
+    BOUNDED_RESULT_WINDOW_MODES,
+    EXECUTION_MODE_SET,
+    get_search_capability,
+)
 
 if TYPE_CHECKING:
     from library_manager.search_request import SearchRequestCommon
@@ -261,6 +266,10 @@ def _estimated(
     payload["results"] = []
     payload["scanned"] = 0
     payload["returned"] = 0
+    if opts.search_id in BOUNDED_RESULT_WINDOW_MODES and not _result_window_within_cap(opts):
+        payload["would_run"] = False
+        payload["warnings"] = [_result_window_reason(opts)]
+        payload["suggestions"] = [_result_window_suggestion()]
     return payload
 
 
@@ -613,25 +622,32 @@ def _body_crop(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dic
         """,
         query_params,
     )
+    if opts.diversify_by_person:
+        identity_error = _attach_authoritative_person_identity_evidence(db, rows)
+        if identity_error is not None:
+            return _blocked(opts, capability, [identity_error])
     scanned = len(rows)
+    selected_scored: list[tuple[float, dict[str, Any]]] = []
     if needs_post_filter:
         scored_rows = [(float(row.get("body_crop_score") or 0.0), row) for row in rows]
         if opts.distinct_files:
             scored_rows = _distinct_file_rows(scored_rows)
         if opts.diversify_by_folder or opts.diversify_by_person:
             scored_rows = _diversify(scored_rows, opts, target_limit=opts.offset + opts.limit)
-        rows = [row for _, row in scored_rows[opts.offset : opts.offset + opts.limit]]
+        selected_scored = scored_rows[opts.offset : opts.offset + opts.limit]
+        rows = [row for _, row in selected_scored]
     results = [
         _result_payload(
             row,
             score=_coalesce_float(row, "body_crop_score"),
             reason=f"Stored pose_derived_regions {row.get('region_type')} crop is marked usable.",
-            metadata=_region_metadata(row),
+            metadata={**_region_metadata(row), **_person_identity_metadata(row, opts)},
         )
         for row in rows
     ]
     result = _complete(opts, capability, results, scanned=scanned, method="read_only_body_crop_candidates")
     _add_body_crop_window_details(result, opts)
+    _apply_person_diversification_outcome(result, selected_scored, opts)
     return result
 
 
@@ -655,25 +671,40 @@ def _body_crop_pool_limit(opts: SearchExecutionOptions) -> int:
 
 
 def _effective_body_crop_pool_cap(opts: SearchExecutionOptions) -> int:
+    return _effective_result_window_cap(opts)
+
+
+def _effective_result_window_cap(opts: SearchExecutionOptions) -> int:
     if opts.candidate_limit is None:
         return MAX_CANDIDATE_LIMIT
     return min(int(opts.candidate_limit), MAX_CANDIDATE_LIMIT)
 
 
 def _body_crop_window_within_cap(opts: SearchExecutionOptions) -> bool:
-    return opts.offset + opts.limit <= _effective_body_crop_pool_cap(opts)
+    return _result_window_within_cap(opts)
+
+
+def _result_window_within_cap(opts: SearchExecutionOptions) -> bool:
+    return opts.offset + opts.limit <= _effective_result_window_cap(opts)
 
 
 def _body_crop_window_reason(opts: SearchExecutionOptions) -> str:
-    requested_window = opts.offset + opts.limit
-    effective_cap = _effective_body_crop_pool_cap(opts)
+    return _result_window_reason(opts)
+
+
+def _result_window_reason(opts: SearchExecutionOptions) -> str:
     return (
-        f"Body-crop requested_window={requested_window} exceeds effective_candidate_cap={effective_cap}; "
+        f"Requested_window={opts.offset + opts.limit} exceeds "
+        f"effective_candidate_cap={_effective_result_window_cap(opts)}; "
         "offset cannot enlarge the bounded candidate pool."
     )
 
 
 def _body_crop_window_suggestion() -> str:
+    return _result_window_suggestion()
+
+
+def _result_window_suggestion() -> str:
     return (
         "Lower offset or limit, or raise candidate_limit within "
         f"the hard cap of {MAX_CANDIDATE_LIMIT}."
@@ -681,9 +712,13 @@ def _body_crop_window_suggestion() -> str:
 
 
 def _add_body_crop_window_details(payload: dict[str, Any], opts: SearchExecutionOptions) -> None:
+    _add_result_window_details(payload, opts)
+
+
+def _add_result_window_details(payload: dict[str, Any], opts: SearchExecutionOptions) -> None:
     payload["requested_window"] = opts.offset + opts.limit
-    payload["effective_candidate_cap"] = _effective_body_crop_pool_cap(opts)
-    payload["result_window_within_cap"] = _body_crop_window_within_cap(opts)
+    payload["effective_candidate_cap"] = _effective_result_window_cap(opts)
+    payload["result_window_within_cap"] = _result_window_within_cap(opts)
 
 
 def _body_crop_window_block(opts: SearchExecutionOptions, capability: dict[str, Any]) -> dict[str, Any]:
@@ -804,6 +839,10 @@ def _label_propagation_queue(db: ReadOnlySQLite, opts: SearchExecutionOptions, c
     if opts.candidate_limit is None:
         return _blocked(opts, capability, ["candidate_limit is required for read-only label propagation candidate scans"])
     rows = _embedding_candidate_rows(db, opts, source, anchor_ids=anchor_ids)
+    if opts.diversify_by_person:
+        identity_error = _attach_authoritative_person_identity_evidence(db, rows)
+        if identity_error is not None:
+            return _blocked(opts, capability, [identity_error])
     anchor_vectors = []
     for row in anchors:
         try:
@@ -822,7 +861,8 @@ def _label_propagation_queue(db: ReadOnlySQLite, opts: SearchExecutionOptions, c
         if opts.min_similarity is not None and score < float(opts.min_similarity):
             continue
         scored.append((score, row))
-    scored.sort(key=lambda item: (item[0], -int(item[1].get("file_id") or 0)), reverse=True)
+    _sort_scored(scored)
+    selected = _window_scored(scored, opts)
     results = [
         _result_payload(
             row,
@@ -834,11 +874,14 @@ def _label_propagation_queue(db: ReadOnlySQLite, opts: SearchExecutionOptions, c
                 "score_basis": "max_seed_embedding_cosine",
                 "embedding_source": source["embedding_table"],
                 "database_written": False,
+                **_person_identity_metadata(row, opts),
             },
         )
-        for score, row in _diversify(scored, opts)[: opts.limit]
+        for score, row in selected
     ]
-    return _complete(opts, capability, results, scanned=len(rows), method="read_only_label_propagation_candidates")
+    payload = _complete(opts, capability, results, scanned=len(rows), method="read_only_label_propagation_candidates")
+    _apply_person_diversification_outcome(payload, selected, opts)
+    return payload
 
 
 def _embedding_similarity(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dict[str, Any], source: dict[str, str]) -> dict[str, Any]:
@@ -875,6 +918,10 @@ def _embedding_similarity(db: ReadOnlySQLite, opts: SearchExecutionOptions, capa
     if opts.candidate_limit is None:
         return _blocked(opts, capability, ["candidate_limit is required for exact embedding similarity scans"])
     rows = _embedding_candidate_rows(db, opts, source, anchor_ids=anchor_ids)
+    if opts.diversify_by_person:
+        identity_error = _attach_authoritative_person_identity_evidence(db, rows)
+        if identity_error is not None:
+            return _blocked(opts, capability, [identity_error])
     scored = []
     warnings: list[str] = []
     for row in rows:
@@ -889,7 +936,8 @@ def _embedding_similarity(db: ReadOnlySQLite, opts: SearchExecutionOptions, capa
         if opts.max_similarity is not None and score > float(opts.max_similarity):
             continue
         scored.append((score, row))
-    scored.sort(key=lambda item: (item[0], -int(item[1].get("file_id") or 0)), reverse=True)
+    _sort_scored(scored)
+    selected = _window_scored(scored, opts)
     results = [
         _result_payload(
             row,
@@ -902,13 +950,15 @@ def _embedding_similarity(db: ReadOnlySQLite, opts: SearchExecutionOptions, capa
                 "embedding_dim": row.get("embedding_dim"),
                 "source_kind": source["kind"],
                 **_region_metadata(row),
+                **_person_identity_metadata(row, opts),
             },
         )
-        for score, row in _diversify(scored, opts)[: opts.limit]
+        for score, row in selected
     ]
     payload = _complete(opts, capability, results, scanned=len(rows), method=f"read_only_exact_cosine_{source['kind']}")
     payload["anchor"] = _result_payload(anchor, score=None, reason="Anchor embedding", metadata={"embedding_source": source["embedding_table"]})
     payload["warnings"] = warnings[:20]
+    _apply_person_diversification_outcome(payload, selected, opts)
     return payload
 
 
@@ -1215,14 +1265,13 @@ def _diversify(
     if not (opts.diversify_by_folder or opts.diversify_by_person):
         return list(scored)
     limit = target_limit or opts.limit
+    if opts.diversify_by_person:
+        return _diversify_by_authoritative_person(scored, limit=limit)
+
     selected: list[tuple[float, dict[str, Any]]] = []
     seen: set[tuple[Any, ...]] = set()
     for score, row in scored:
-        group: tuple[Any, ...]
-        if opts.diversify_by_folder:
-            group = ("folder", row.get("root_name"), row.get("parent_folder"))
-        else:
-            group = ("file", row.get("file_id"))
+        group = ("folder", row.get("root_name"), row.get("parent_folder"))
         if group in seen:
             continue
         seen.add(group)
@@ -1238,6 +1287,147 @@ def _diversify(
             if len(selected) >= limit:
                 break
     return selected
+
+
+def _diversify_by_authoritative_person(
+    scored: Sequence[tuple[float, dict[str, Any]]],
+    *,
+    limit: int,
+) -> list[tuple[float, dict[str, Any]]]:
+    selected: list[tuple[float, dict[str, Any]]] = []
+    seen_identity_ids: set[int] = set()
+    uncertain_selected = False
+    for item in scored:
+        identity_id = _assigned_person_identity_id(item[1])
+        if identity_id is not None:
+            if identity_id in seen_identity_ids:
+                continue
+            seen_identity_ids.add(identity_id)
+        elif uncertain_selected:
+            continue
+        else:
+            uncertain_selected = True
+        selected.append(item)
+        if len(selected) >= limit:
+            break
+    return selected
+
+
+def _window_scored(
+    scored: Sequence[tuple[float, dict[str, Any]]],
+    opts: SearchExecutionOptions,
+) -> list[tuple[float, dict[str, Any]]]:
+    diversified = _diversify(scored, opts, target_limit=opts.offset + opts.limit)
+    return diversified[opts.offset : opts.offset + opts.limit]
+
+
+def _sort_scored(scored: list[tuple[float, dict[str, Any]]]) -> None:
+    scored.sort(
+        key=lambda item: (
+            -float(item[0]),
+            _stable_int(item[1].get("file_id")),
+            _stable_int(item[1].get("region_id")),
+            _stable_int(item[1].get("derived_region_id")),
+        )
+    )
+
+
+def _stable_int(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 2**63 - 1
+
+
+def _attach_authoritative_person_identity_evidence(
+    db: ReadOnlySQLite,
+    rows: Sequence[dict[str, Any]],
+) -> str | None:
+    file_ids = sorted({int(row["file_id"]) for row in rows if row.get("file_id") is not None})
+    try:
+        evidence = authoritative_person_evidence_for_files(db, file_ids)
+    except Exception:
+        return "Authoritative canonical person identity evidence could not be read safely."
+
+    for row in rows:
+        linked = evidence.get(int(row.get("file_id") or -1), {})
+        row["_authoritative_person_identity_ids"] = tuple(sorted(linked))
+        row["_authoritative_person_identity_labels"] = tuple(
+            linked[identity_id] for identity_id in sorted(linked)
+        )
+    return None
+
+
+def _authoritative_person_identity_ids(row: dict[str, Any]) -> tuple[int, ...]:
+    values = row.get("_authoritative_person_identity_ids") or ()
+    return tuple(int(value) for value in values)
+
+
+def _assigned_person_identity_id(row: dict[str, Any]) -> int | None:
+    identity_ids = _authoritative_person_identity_ids(row)
+    return identity_ids[0] if len(identity_ids) == 1 else None
+
+
+def _person_identity_status(row: dict[str, Any]) -> str:
+    identity_count = len(_authoritative_person_identity_ids(row))
+    if identity_count == 1:
+        return "authoritative"
+    if identity_count > 1:
+        return "ambiguous"
+    return "unassigned"
+
+
+def _person_identity_metadata(row: dict[str, Any], opts: SearchExecutionOptions) -> dict[str, Any]:
+    if not opts.diversify_by_person:
+        return {}
+    status = _person_identity_status(row)
+    identity_ids = list(_authoritative_person_identity_ids(row)) if status == "authoritative" else []
+    labels = list(row.get("_authoritative_person_identity_labels") or ()) if status == "authoritative" else []
+    return {
+        "person_identity_status": status,
+        "person_identity_ids": identity_ids,
+        "person_identity_labels": labels,
+        "person_identity_candidate_count": len(_authoritative_person_identity_ids(row)),
+        "person_identity_evidence": "authoritative_file_identity_link" if status == "authoritative" else status,
+    }
+
+
+def _apply_person_diversification_outcome(
+    payload: dict[str, Any],
+    selected: Sequence[tuple[float, dict[str, Any]]],
+    opts: SearchExecutionOptions,
+) -> None:
+    if not opts.diversify_by_person:
+        return
+    unknown_count = sum(1 for _, row in selected if _person_identity_status(row) == "unassigned")
+    ambiguous_count = sum(1 for _, row in selected if _person_identity_status(row) == "ambiguous")
+    known_identity_ids = {
+        identity_id
+        for _, row in selected
+        if (identity_id := _assigned_person_identity_id(row)) is not None
+    }
+    if ambiguous_count:
+        diversification_status = "partial_ambiguous"
+    elif unknown_count:
+        diversification_status = "partial_unknown"
+    else:
+        diversification_status = "complete"
+    payload["person_diversification_status"] = diversification_status
+    payload["person_diversification_unknown_count"] = unknown_count
+    payload["person_diversification_ambiguous_count"] = ambiguous_count
+    payload["person_diversification_known_identity_count"] = len(known_identity_ids)
+    if ambiguous_count or unknown_count:
+        payload["status"] = "partially_available"
+        if ambiguous_count:
+            warning = (
+                "At most one ambiguous file was retained; multiple authoritative person links exist for that file, "
+                "so distinct-person behavior cannot be guaranteed for that result."
+            )
+        else:
+            warning = (
+                "At most one unassigned file was retained; distinct-person behavior cannot be guaranteed for that result."
+            )
+        payload.setdefault("warnings", []).append(warning)
 
 
 def _has_table(db: ReadOnlySQLite, name: str) -> bool:
@@ -1288,7 +1478,7 @@ def _complete(
     scanned: int,
     method: str,
 ) -> dict[str, Any]:
-    return {
+    payload = {
         "search_id": opts.search_id,
         "status": "ok",
         "capability_status": capability.get("status"),
@@ -1310,10 +1500,13 @@ def _complete(
         "warnings": [],
         "suggestions": [],
     }
+    if opts.search_id in BOUNDED_RESULT_WINDOW_MODES:
+        _add_result_window_details(payload, opts)
+    return payload
 
 
 def _blocked(opts: SearchExecutionOptions, capability: dict[str, Any] | None, reasons: Sequence[str]) -> dict[str, Any]:
-    return {
+    payload = {
         "search_id": opts.search_id,
         "status": "blocked",
         "capability_status": capability.get("status") if capability else "unknown",
@@ -1336,6 +1529,9 @@ def _blocked(opts: SearchExecutionOptions, capability: dict[str, Any] | None, re
         "suggestions": [],
         "capability": capability,
     }
+    if opts.search_id in BOUNDED_RESULT_WINDOW_MODES:
+        _add_result_window_details(payload, opts)
+    return payload
 
 
 def _validation_block(
@@ -1349,10 +1545,10 @@ def _validation_block(
         payload["execution_state"] = capability.get("execution_state") or "not_implemented"
         payload["execution_reason"] = capability.get("execution_reason")
         payload["request_contract"] = capability.get("request_contract") or {}
-    if opts.search_id == "body_crop_candidate_search":
-        _add_body_crop_window_details(payload, opts)
+    if opts.search_id in BOUNDED_RESULT_WINDOW_MODES:
+        _add_result_window_details(payload, opts)
         if not payload["result_window_within_cap"]:
-            payload["suggestions"] = [_body_crop_window_suggestion()]
+            payload["suggestions"] = [_result_window_suggestion()]
     return payload
 
 

@@ -116,7 +116,10 @@ Tool search results expose only these deterministic top-level data fields:
 search_id, status, read_only, database_written, returned, scanned, would_run,
 would_exceed_threshold, candidate_count, candidate_count_estimate, limit, offset,
 candidate_limit, requested_window, effective_candidate_cap,
-result_window_within_cap, criteria, results, blocked_reasons, warnings,
+result_window_within_cap, person_diversification_status,
+person_diversification_unknown_count, person_diversification_ambiguous_count,
+person_diversification_known_identity_count,
+criteria, results, blocked_reasons, warnings,
 suggestions, timing_ms, preflight
 ```
 
@@ -146,8 +149,10 @@ Cleanup accepts only internally generated direct children of the configured prev
 - No model execution.
 - No allow-large-search bypass in the tool surface.
 - Large candidate pools are blocked unless the request is narrow enough for the bounded tool contract.
-- The execute-small schema still enforces `limit <= 25` and `candidate_limit <= 1000`; for body-crop searches, `offset + limit` must also fit within the supplied candidate limit, or within the core 10000 hard cap when no candidate limit is supplied.
-- Body-crop estimates remain count-only and report `would_run=false` for an impossible result window, so execute-small stops after preflight without fetching candidate rows.
+- The execute-small schema still enforces `limit <= 25` and `candidate_limit <= 1000`; for global/setting/outfit similarity, label propagation, and body-crop search, `offset + limit` must also fit within the supplied candidate limit, or within the core 10000 hard cap when no candidate limit is supplied.
+- Estimates remain count-only and report `would_run=false` for an impossible bounded result window, so execute-small stops after preflight without scoring or fetching result rows.
+- `diversify_by_person=true` uses only exact normalized authoritative combinations: `manual/manual_confirmed` and `ig_parent_folder/home_folder_member`, each joined to an existing nonblank canonical identity of type `person`. Substring lookalikes, model/candidate links, arbitrary folder names, filenames, and pixel inference do not qualify. Missing schema, zero recognized rows, or an evidence-read failure returns sanitized `person_diversification_unavailable` before scoring.
+- A mixed result may contain at most one unassigned or ambiguous file. Multiple qualifying person links make a file ambiguous; it consumes no known-person slots. The tool reports partial status plus sanitized unknown/ambiguous counts and a warning, but never exposes canonical identity IDs or labels.
 - Race, ethnicity, age, identity, NSFW, watermark, country, and style criteria may only use existing user-provided metadata, tags, paths, folders, or stored evidence.
 - The preview routes serve only generated derivative thumbnails; they do not serve original images, unrestricted downloads, arbitrary paths, or file URIs.
 - Preview HTML and JPEG responses set `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`. Review HTML also sets `Content-Security-Policy: default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'self'`.

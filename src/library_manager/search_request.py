@@ -8,7 +8,11 @@ from pydantic import BaseModel, ConfigDict, Field
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.config import load_config
 from library_manager.root_resolution import LibraryRootResolutionError, LibraryRootResolver
-from library_manager.search_capabilities import get_search_capability
+from library_manager.person_identity_evidence import authoritative_person_evidence_availability
+from library_manager.search_capabilities import (
+    BOUNDED_RESULT_WINDOW_MODES,
+    get_search_capability,
+)
 from library_manager.search_execution import (
     BODY_CROP_REGION_TYPES,
     DEFAULT_LIMIT,
@@ -291,17 +295,56 @@ def validate_search_request(
                     ),
                 }
             )
+
+    if options.search_id in BOUNDED_RESULT_WINDOW_MODES:
         effective_cap = options.candidate_limit if options.candidate_limit is not None else MAX_CANDIDATE_LIMIT
         if not options.estimate_only and options.offset + options.limit > effective_cap:
             errors.append(
                 {
                     "code": "invalid_request",
                     "message": (
-                        f"Body-crop requested_window={options.offset + options.limit} exceeds "
+                        f"Requested_window={options.offset + options.limit} exceeds "
                         f"effective_candidate_cap={effective_cap}; offset cannot enlarge the bounded candidate pool."
                     ),
                 }
             )
+
+    if options.diversify_by_person and options.diversify_by_folder:
+        errors.append(
+            {
+                "code": "invalid_request",
+                "message": "diversify_by_person and diversify_by_folder are mutually exclusive",
+            }
+        )
+
+    if options.diversify_by_person:
+        person_contract = request_contract.get("person_diversification") or {}
+        if person_contract.get("availability") == "unavailable":
+            errors.append(
+                {
+                    "code": "person_diversification_unavailable",
+                    "message": str(person_contract.get("unavailable_reason") or "Canonical person identity evidence is unavailable."),
+                }
+            )
+        elif options.unassigned_only:
+            errors.append(
+                {
+                    "code": "invalid_request",
+                    "message": "diversify_by_person cannot be combined with unassigned_only because distinct people cannot be proven",
+                }
+            )
+        elif not errors:
+            evidence_availability = authoritative_person_evidence_availability(db)
+            if not evidence_availability.available:
+                errors.append(
+                    {
+                        "code": "person_diversification_unavailable",
+                        "message": str(
+                            evidence_availability.reason
+                            or "Authoritative canonical person identity evidence is unavailable."
+                        ),
+                    }
+                )
 
     if not errors:
         resolver = LibraryRootResolver(db, load_config())
