@@ -121,8 +121,16 @@ class SearchCapabilityInventoryTests(unittest.TestCase):
         self.assertNotIn("required_anchor_inputs", similarity)
         self.assertTrue(similarity["supports_offset"])
         self.assertEqual(similarity["bounded_result_window"]["requested_window"], "offset + limit")
-        self.assertEqual(similarity["person_diversification"]["availability"], "profile_evidence_dependent")
-        self.assertIn("At most one unassigned", similarity["person_diversification"]["unknown_policy"])
+        self.assertEqual(similarity["person_diversification"]["availability"], "available")
+        self.assertEqual(
+            similarity["person_diversification"]["authoritative_combinations"],
+            [
+                {"source": "manual", "link_type": "manual_confirmed"},
+                {"source": "ig_parent_folder", "link_type": "home_folder_member"},
+            ],
+        )
+        self.assertIn("At most one unassigned or ambiguous", similarity["person_diversification"]["unknown_policy"])
+        self.assertIn("ambiguous", similarity["person_diversification"]["ambiguous_policy"])
 
         body_crop = items["body_crop_candidate_search"]["request_contract"]
         self.assertEqual(body_crop["body_crop_result_window"]["requested_window"], "offset + limit")
@@ -143,6 +151,21 @@ class SearchCapabilityInventoryTests(unittest.TestCase):
         person = similarity["request_contract"]["person_diversification"]
         self.assertEqual(person["availability"], "unavailable")
         self.assertIn("unavailable", person["unavailable_reason"].lower())
+
+    def test_person_diversification_capability_requires_recognized_authoritative_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "candidate-only.sqlite"
+            shutil.copy2(FIXTURE, db_path)
+            with closing(sqlite3.connect(db_path)) as conn:
+                conn.execute("UPDATE file_identity_links SET source = 'model', link_type = 'model_candidate'")
+                conn.commit()
+            registry = search_capability_registry(ReadOnlySQLite(db_path))
+        similarity = next(
+            item for item in registry["capabilities"] if item["id"] == "global_image_similarity_search"
+        )
+        person = similarity["request_contract"]["person_diversification"]
+        self.assertEqual(person["availability"], "unavailable")
+        self.assertIn("No recognized authoritative", person["unavailable_reason"])
 
     def test_inventory_uses_read_only_queries(self) -> None:
         before = self.db.fetch_one("SELECT COUNT(*) AS n FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")["n"]

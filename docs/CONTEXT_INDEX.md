@@ -16,7 +16,7 @@ For continuity, audit status, current safety boundaries, and the prioritized roa
 - `docs/API_CONTRACT_DRAFT.md`: current read-only API surface, separate controlled writer API boundary, write-safety contracts, provider, and relocation endpoints.
 - `docs/OPERATOR_RUNBOOK.md`: current PowerShell commands and safety sequence for read-only API startup, explicitly enabled localhost writer startup, search, ingestion preflight, controlled registration, exact-hash persistence, backups, and operator handoff.
 - `docs/SEARCH_CAPABILITY_INVENTORY.md`: read-only registry for available, partial, and blocked search modes based on live SQLite schema inspection.
-- `docs/SEARCH_EXECUTION_TRACK_A.md`: read-only execution layer for the focused Track A search modes, including deterministic offset windows, evidence-backed person diversification, API/CLI contracts, limits, and safety boundaries.
+- `docs/SEARCH_EXECUTION_TRACK_A.md`: read-only execution layer for the focused Track A search modes, including deterministic offset windows, exact-allowlist person diversification and ambiguity policy, API/CLI contracts, limits, and safety boundaries.
 - `docs/LLM_SEARCH_TOOL_API.md`: provider-neutral localhost-only OpenAPI tool server, sanitized M2 pagination/diversification outcomes, and optional bounded token-scoped search-result previews for LLM-capable clients.
 - `docs/LOCAL_LLM_OPERATOR_WORKFLOW.md`: canonical startup, doctor, bounded smoke, preview, Open WebUI, Windows launcher, and stale-schema troubleshooting commands for the local LLM tool server.
 - `docs/INGESTION_PREFLIGHT.md`: read-only filesystem ingestion preflight for approved logical roots and root-relative scopes.

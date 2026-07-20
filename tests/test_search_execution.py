@@ -20,6 +20,7 @@ from PIL import Image
 
 from library_manager.api.app import create_app
 from library_manager.db.readonly import ReadOnlySQLite
+from library_manager.person_identity_evidence import PersonEvidenceAvailability, is_authoritative_person_link
 from library_manager.search_export import (
     ANNOTATION_FIELDS,
     ANNOTATION_REVIEW_EXPORT_COLUMNS,
@@ -136,10 +137,32 @@ class SearchExecutionTests(unittest.TestCase):
                 INSERT INTO file_identity_links (
                     link_id, file_id, identity_id, link_type, source, confidence,
                     face_similarity, notes, created_at, updated_at
-                ) VALUES (?, 103, 2, 'manual_confirmed', 'manual', 1.0, 0.99,
-                          'M2 fixture confirmed', '2026-07-20T00:00:00Z', '2026-07-20T00:00:00Z')
+                ) VALUES (?, 103, 2, 'home_folder_member', 'ig_parent_folder', 1.0, NULL,
+                          'M2 fixture authoritative folder link', '2026-07-20T00:00:00Z', '2026-07-20T00:00:00Z')
                 """,
                 (next_link_id + 1,),
+            )
+            conn.commit()
+
+    def _add_identity_link(
+        self,
+        *,
+        file_id: int,
+        identity_id: int,
+        source: str,
+        link_type: str,
+    ) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            next_link_id = int(conn.execute("SELECT COALESCE(MAX(link_id), 0) + 1 FROM file_identity_links").fetchone()[0])
+            conn.execute(
+                """
+                INSERT INTO file_identity_links (
+                    link_id, file_id, identity_id, link_type, source, confidence,
+                    face_similarity, notes, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 1.0, NULL,
+                          'M2 exact policy fixture', '2026-07-20T00:00:00Z', '2026-07-20T00:00:00Z')
+                """,
+                (next_link_id, file_id, identity_id, link_type, source),
             )
             conn.commit()
 
@@ -272,7 +295,16 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertEqual(estimated["returned"], 0)
         self.assertFalse(estimated["would_run"])
 
-    def test_person_diversification_uses_confirmed_canonical_identity_and_explicit_unknown_policy(self) -> None:
+    def test_authoritative_person_link_policy_uses_exact_normalized_combinations(self) -> None:
+        self.assertTrue(is_authoritative_person_link(" manual ", " MANUAL_CONFIRMED "))
+        self.assertTrue(is_authoritative_person_link("IG_PARENT_FOLDER", "home_folder_member"))
+        self.assertFalse(is_authoritative_person_link("home_folder_member", "ig_parent_folder"))
+        self.assertFalse(is_authoritative_person_link("arbitrary_folder", "home_folder_member"))
+        self.assertFalse(is_authoritative_person_link("model", "model_candidate"))
+        self.assertFalse(is_authoritative_person_link("manual", "unconfirmed"))
+        self.assertFalse(is_authoritative_person_link("not_manual", "manual_confirmed"))
+
+    def test_person_diversification_uses_authoritative_canonical_identity_and_explicit_unknown_policy(self) -> None:
         self._add_person_diversification_fixture()
         before = _count(self.db_path, "file_identity_links")
         options = SearchExecutionOptions(
@@ -292,13 +324,74 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertNotIn(109, first_ids)
         self.assertEqual(first["results"][0]["metadata"]["person_identity_ids"], [1])
         self.assertEqual(first["results"][1]["metadata"]["person_identity_ids"], [2])
+        self.assertEqual(first["results"][0]["metadata"]["person_identity_status"], "authoritative")
+        self.assertEqual(first["results"][1]["metadata"]["person_identity_status"], "authoritative")
         self.assertEqual(first["results"][2]["metadata"]["person_identity_status"], "unassigned")
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM file_identity_links WHERE file_id = 104").fetchone()[0], 0)
         self.assertEqual(first["person_diversification_status"], "partial_unknown")
         self.assertEqual(first["person_diversification_unknown_count"], 1)
         self.assertEqual(first["person_diversification_known_identity_count"], 2)
         self.assertEqual(first["status"], "partially_available")
         self.assertTrue(any("cannot be guaranteed" in warning for warning in first["warnings"]))
         self.assertEqual(before, after)
+
+    def test_ambiguous_file_consumes_one_uncertain_slot_without_collapsing_people(self) -> None:
+        self._add_person_diversification_fixture()
+        self._add_identity_link(
+            file_id=102,
+            identity_id=2,
+            source="ig_parent_folder",
+            link_type="home_folder_member",
+        )
+        before = _count(self.db_path, "file_identity_links")
+        result = execute_search(
+            ReadOnlySQLite(self.db_path),
+            SearchExecutionOptions(
+                search_id="global_image_similarity_search",
+                anchor_file_id=101,
+                candidate_limit=10,
+                limit=4,
+                diversify_by_person=True,
+            ),
+        )
+        after = _count(self.db_path, "file_identity_links")
+
+        self.assertEqual([row["file_id"] for row in result["results"]], [102, 109, 103])
+        ambiguous = result["results"][0]["metadata"]
+        self.assertEqual(ambiguous["person_identity_status"], "ambiguous")
+        self.assertEqual(ambiguous["person_identity_candidate_count"], 2)
+        self.assertEqual(ambiguous["person_identity_ids"], [])
+        self.assertEqual(ambiguous["person_identity_labels"], [])
+        self.assertEqual(result["person_diversification_status"], "partial_ambiguous")
+        self.assertEqual(result["person_diversification_ambiguous_count"], 1)
+        self.assertEqual(result["person_diversification_unknown_count"], 0)
+        self.assertEqual(result["person_diversification_known_identity_count"], 2)
+        self.assertTrue(any("multiple authoritative person links" in warning for warning in result["warnings"]))
+        self.assertEqual(before, after)
+
+    def test_established_folder_link_requires_canonical_person_identity_type(self) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute("UPDATE file_identity_links SET source = 'ig_parent_folder', link_type = 'home_folder_member'")
+            conn.execute("UPDATE identities SET identity_type = 'ig_folder'")
+            conn.commit()
+        with mock.patch("library_manager.search_execution._execute_search_impl") as execute_impl:
+            result = execute_search(
+                ReadOnlySQLite(self.db_path),
+                SearchExecutionOptions(
+                    search_id="global_image_similarity_search",
+                    anchor_file_id=101,
+                    candidate_limit=2,
+                    limit=1,
+                    diversify_by_person=True,
+                ),
+            )
+        execute_impl.assert_not_called()
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["scanned"], 0)
+        self.assertTrue(
+            any(error["code"] == "person_diversification_unavailable" for error in result["validation_errors"])
+        )
 
     def test_person_diversification_unavailable_blocks_before_scoring(self) -> None:
         with closing(sqlite3.connect(self.db_path)) as conn:
@@ -322,7 +415,7 @@ class SearchExecutionTests(unittest.TestCase):
             any(error["code"] == "person_diversification_unavailable" for error in result["validation_errors"])
         )
 
-    def test_person_diversification_without_confirmed_links_blocks_before_scoring(self) -> None:
+    def test_person_diversification_without_authoritative_links_blocks_before_scoring(self) -> None:
         with closing(sqlite3.connect(self.db_path)) as conn:
             conn.execute(
                 """
@@ -348,6 +441,29 @@ class SearchExecutionTests(unittest.TestCase):
         self.assertTrue(
             any(error["code"] == "person_diversification_unavailable" for error in result["validation_errors"])
         )
+
+    def test_person_diversification_evidence_read_failure_blocks_before_scoring(self) -> None:
+        with mock.patch(
+            "library_manager.search_capabilities.authoritative_person_evidence_availability",
+            return_value=PersonEvidenceAvailability(
+                available=False,
+                reason="Authoritative canonical person identity evidence could not be read safely.",
+            ),
+        ), mock.patch("library_manager.search_execution._execute_search_impl") as execute_impl:
+            result = execute_search(
+                ReadOnlySQLite(self.db_path),
+                SearchExecutionOptions(
+                    search_id="global_image_similarity_search",
+                    anchor_file_id=101,
+                    candidate_limit=2,
+                    limit=1,
+                    diversify_by_person=True,
+                ),
+            )
+        execute_impl.assert_not_called()
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["scanned"], 0)
+        self.assertTrue(any("could not be read safely" in reason for reason in result["blocked_reasons"]))
 
     def test_capabilities_endpoint_exposes_deterministic_request_contract(self) -> None:
         client = TestClient(create_app())

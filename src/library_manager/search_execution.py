@@ -10,6 +10,7 @@ from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.db.repositories import display_path
 from library_manager.db.schema_catalog import quote_identifier
 from library_manager.face_search.similarity import cosine_similarity, decode_float32_vector, normalize
+from library_manager.person_identity_evidence import authoritative_person_evidence_for_files
 from library_manager.search_capabilities import (
     BOUNDED_RESULT_WINDOW_MODES,
     EXECUTION_MODE_SET,
@@ -33,7 +34,6 @@ MAX_LIMIT = 100
 MAX_CANDIDATE_LIMIT = 10_000
 DEFAULT_LARGE_SEARCH_THRESHOLD = 50_000
 DEFAULT_LIMIT = 25
-IDENTITY_SQL_CHUNK_SIZE = 400
 BODY_CROP_REGION_TYPES = (
     "full_person",
     "upper_body",
@@ -623,7 +623,7 @@ def _body_crop(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dic
         query_params,
     )
     if opts.diversify_by_person:
-        identity_error = _attach_confirmed_person_identity_evidence(db, rows)
+        identity_error = _attach_authoritative_person_identity_evidence(db, rows)
         if identity_error is not None:
             return _blocked(opts, capability, [identity_error])
     scanned = len(rows)
@@ -840,7 +840,7 @@ def _label_propagation_queue(db: ReadOnlySQLite, opts: SearchExecutionOptions, c
         return _blocked(opts, capability, ["candidate_limit is required for read-only label propagation candidate scans"])
     rows = _embedding_candidate_rows(db, opts, source, anchor_ids=anchor_ids)
     if opts.diversify_by_person:
-        identity_error = _attach_confirmed_person_identity_evidence(db, rows)
+        identity_error = _attach_authoritative_person_identity_evidence(db, rows)
         if identity_error is not None:
             return _blocked(opts, capability, [identity_error])
     anchor_vectors = []
@@ -919,7 +919,7 @@ def _embedding_similarity(db: ReadOnlySQLite, opts: SearchExecutionOptions, capa
         return _blocked(opts, capability, ["candidate_limit is required for exact embedding similarity scans"])
     rows = _embedding_candidate_rows(db, opts, source, anchor_ids=anchor_ids)
     if opts.diversify_by_person:
-        identity_error = _attach_confirmed_person_identity_evidence(db, rows)
+        identity_error = _attach_authoritative_person_identity_evidence(db, rows)
         if identity_error is not None:
             return _blocked(opts, capability, [identity_error])
     scored = []
@@ -1266,7 +1266,7 @@ def _diversify(
         return list(scored)
     limit = target_limit or opts.limit
     if opts.diversify_by_person:
-        return _diversify_by_confirmed_person(scored, limit=limit)
+        return _diversify_by_authoritative_person(scored, limit=limit)
 
     selected: list[tuple[float, dict[str, Any]]] = []
     seen: set[tuple[Any, ...]] = set()
@@ -1289,24 +1289,24 @@ def _diversify(
     return selected
 
 
-def _diversify_by_confirmed_person(
+def _diversify_by_authoritative_person(
     scored: Sequence[tuple[float, dict[str, Any]]],
     *,
     limit: int,
 ) -> list[tuple[float, dict[str, Any]]]:
     selected: list[tuple[float, dict[str, Any]]] = []
     seen_identity_ids: set[int] = set()
-    unknown_selected = False
+    uncertain_selected = False
     for item in scored:
-        identity_ids = set(_person_identity_ids(item[1]))
-        if identity_ids:
-            if identity_ids.intersection(seen_identity_ids):
+        identity_id = _assigned_person_identity_id(item[1])
+        if identity_id is not None:
+            if identity_id in seen_identity_ids:
                 continue
-            seen_identity_ids.update(identity_ids)
-        elif unknown_selected:
+            seen_identity_ids.add(identity_id)
+        elif uncertain_selected:
             continue
         else:
-            unknown_selected = True
+            uncertain_selected = True
         selected.append(item)
         if len(selected) >= limit:
             break
@@ -1339,61 +1339,56 @@ def _stable_int(value: Any) -> int:
         return 2**63 - 1
 
 
-def _attach_confirmed_person_identity_evidence(
+def _attach_authoritative_person_identity_evidence(
     db: ReadOnlySQLite,
     rows: Sequence[dict[str, Any]],
 ) -> str | None:
     file_ids = sorted({int(row["file_id"]) for row in rows if row.get("file_id") is not None})
-    evidence: dict[int, dict[int, str]] = {}
     try:
-        for start in range(0, len(file_ids), IDENTITY_SQL_CHUNK_SIZE):
-            chunk = file_ids[start : start + IDENTITY_SQL_CHUNK_SIZE]
-            placeholders = ",".join("?" for _ in chunk)
-            identity_rows = db.fetch_all(
-                f"""
-                SELECT fil.file_id, fil.identity_id, i.canonical_label
-                FROM file_identity_links fil
-                JOIN identities i ON i.identity_id = fil.identity_id
-                WHERE fil.file_id IN ({placeholders})
-                  AND LOWER(COALESCE(i.identity_type, '')) = 'person'
-                  AND TRIM(COALESCE(i.canonical_label, '')) <> ''
-                  AND (
-                        LOWER(COALESCE(fil.source, '')) LIKE '%manual%'
-                        OR LOWER(COALESCE(fil.link_type, '')) LIKE '%confirmed%'
-                      )
-                ORDER BY fil.file_id, fil.identity_id
-                """,
-                chunk,
-            )
-            for identity_row in identity_rows:
-                evidence.setdefault(int(identity_row["file_id"]), {})[
-                    int(identity_row["identity_id"])
-                ] = str(identity_row["canonical_label"])
+        evidence = authoritative_person_evidence_for_files(db, file_ids)
     except Exception:
-        return "Confirmed canonical person identity evidence could not be read safely."
+        return "Authoritative canonical person identity evidence could not be read safely."
 
     for row in rows:
         linked = evidence.get(int(row.get("file_id") or -1), {})
-        row["_confirmed_person_identity_ids"] = tuple(sorted(linked))
-        row["_confirmed_person_identity_labels"] = tuple(linked[identity_id] for identity_id in sorted(linked))
+        row["_authoritative_person_identity_ids"] = tuple(sorted(linked))
+        row["_authoritative_person_identity_labels"] = tuple(
+            linked[identity_id] for identity_id in sorted(linked)
+        )
     return None
 
 
-def _person_identity_ids(row: dict[str, Any]) -> tuple[int, ...]:
-    values = row.get("_confirmed_person_identity_ids") or ()
+def _authoritative_person_identity_ids(row: dict[str, Any]) -> tuple[int, ...]:
+    values = row.get("_authoritative_person_identity_ids") or ()
     return tuple(int(value) for value in values)
+
+
+def _assigned_person_identity_id(row: dict[str, Any]) -> int | None:
+    identity_ids = _authoritative_person_identity_ids(row)
+    return identity_ids[0] if len(identity_ids) == 1 else None
+
+
+def _person_identity_status(row: dict[str, Any]) -> str:
+    identity_count = len(_authoritative_person_identity_ids(row))
+    if identity_count == 1:
+        return "authoritative"
+    if identity_count > 1:
+        return "ambiguous"
+    return "unassigned"
 
 
 def _person_identity_metadata(row: dict[str, Any], opts: SearchExecutionOptions) -> dict[str, Any]:
     if not opts.diversify_by_person:
         return {}
-    identity_ids = list(_person_identity_ids(row))
-    labels = list(row.get("_confirmed_person_identity_labels") or ())
+    status = _person_identity_status(row)
+    identity_ids = list(_authoritative_person_identity_ids(row)) if status == "authoritative" else []
+    labels = list(row.get("_authoritative_person_identity_labels") or ()) if status == "authoritative" else []
     return {
-        "person_identity_status": "confirmed" if identity_ids else "unassigned",
+        "person_identity_status": status,
         "person_identity_ids": identity_ids,
         "person_identity_labels": labels,
-        "person_identity_evidence": "confirmed_file_identity_link" if identity_ids else "none",
+        "person_identity_candidate_count": len(_authoritative_person_identity_ids(row)),
+        "person_identity_evidence": "authoritative_file_identity_link" if status == "authoritative" else status,
     }
 
 
@@ -1404,20 +1399,35 @@ def _apply_person_diversification_outcome(
 ) -> None:
     if not opts.diversify_by_person:
         return
-    unknown_count = sum(1 for _, row in selected if not _person_identity_ids(row))
+    unknown_count = sum(1 for _, row in selected if _person_identity_status(row) == "unassigned")
+    ambiguous_count = sum(1 for _, row in selected if _person_identity_status(row) == "ambiguous")
     known_identity_ids = {
         identity_id
         for _, row in selected
-        for identity_id in _person_identity_ids(row)
+        if (identity_id := _assigned_person_identity_id(row)) is not None
     }
-    payload["person_diversification_status"] = "partial_unknown" if unknown_count else "complete"
+    if ambiguous_count:
+        diversification_status = "partial_ambiguous"
+    elif unknown_count:
+        diversification_status = "partial_unknown"
+    else:
+        diversification_status = "complete"
+    payload["person_diversification_status"] = diversification_status
     payload["person_diversification_unknown_count"] = unknown_count
+    payload["person_diversification_ambiguous_count"] = ambiguous_count
     payload["person_diversification_known_identity_count"] = len(known_identity_ids)
-    if unknown_count:
+    if ambiguous_count or unknown_count:
         payload["status"] = "partially_available"
-        payload.setdefault("warnings", []).append(
-            "At most one unassigned file was retained; distinct-person behavior cannot be guaranteed for that result."
-        )
+        if ambiguous_count:
+            warning = (
+                "At most one ambiguous file was retained; multiple authoritative person links exist for that file, "
+                "so distinct-person behavior cannot be guaranteed for that result."
+            )
+        else:
+            warning = (
+                "At most one unassigned file was retained; distinct-person behavior cannot be guaranteed for that result."
+            )
+        payload.setdefault("warnings", []).append(warning)
 
 
 def _has_table(db: ReadOnlySQLite, name: str) -> bool:

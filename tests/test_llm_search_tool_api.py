@@ -229,7 +229,14 @@ class LLMSearchToolApiTests(unittest.TestCase):
         )
         self.assertEqual(
             similarity["request_contract"]["person_diversification"]["availability"],
-            "profile_evidence_dependent",
+            "available",
+        )
+        self.assertEqual(
+            similarity["request_contract"]["person_diversification"]["authoritative_combinations"],
+            [
+                {"source": "manual", "link_type": "manual_confirmed"},
+                {"source": "ig_parent_folder", "link_type": "home_folder_member"},
+            ],
         )
         self.assertEqual(
             set(data),
@@ -632,6 +639,46 @@ class LLMSearchToolApiTests(unittest.TestCase):
         self.assertEqual(projection.data["person_diversification_known_identity_count"], 0)
         self.assertTrue(any("cannot be guaranteed" in warning for warning in projection.data["warnings"]))
         self.assertNotIn("unsafe internal warning", json.dumps(projection.data))
+
+    def test_projector_reports_ambiguous_count_without_identity_details(self) -> None:
+        raw = _executor_result(
+            status="partially_available",
+            returned=1,
+            scanned=3,
+            results=[
+                {
+                    "file_id": 102,
+                    "root_name": "ig",
+                    "relative_path": "person/ambiguous.jpg",
+                    "metadata": {
+                        "person_identity_status": "ambiguous",
+                        "person_identity_ids": [1, 2],
+                        "person_identity_labels": ["private-one", "private-two"],
+                    },
+                }
+            ],
+        )
+        raw.update(
+            {
+                "would_run": True,
+                "person_diversification_status": "partial_ambiguous",
+                "person_diversification_unknown_count": 0,
+                "person_diversification_ambiguous_count": 1,
+                "person_diversification_known_identity_count": 0,
+                "warnings": ["private ambiguous evidence"],
+            }
+        )
+        projection = project_tool_response("result", raw)
+        data = projection.data
+        self.assertEqual(data["person_diversification_status"], "partial_ambiguous")
+        self.assertEqual(data["person_diversification_ambiguous_count"], 1)
+        self.assertEqual(data["person_diversification_unknown_count"], 0)
+        self.assertTrue(any("cannot be guaranteed" in warning for warning in data["warnings"]))
+        serialized = json.dumps(data)
+        self.assertNotIn("person_identity_ids", serialized)
+        self.assertNotIn("person_identity_labels", serialized)
+        self.assertNotIn("private-one", serialized)
+        self.assertNotIn("private-two", serialized)
 
     def test_execute_small_caps_limit_and_candidate_limit_and_rejects_allow_large_search(self) -> None:
         client = TestClient(llm_tool_app.create_app(profile="fixture"))

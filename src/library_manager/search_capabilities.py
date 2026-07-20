@@ -5,6 +5,11 @@ from typing import Any, Iterable, Sequence
 
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.db.schema_catalog import quote_identifier
+from library_manager.person_identity_evidence import (
+    AUTHORITATIVE_PERSON_LINK_COMBINATIONS,
+    PersonEvidenceAvailability,
+    authoritative_person_evidence_availability,
+)
 
 
 STATUS_AVAILABLE = "available"
@@ -160,7 +165,8 @@ class SchemaInventory:
 
 def search_capability_registry(db: ReadOnlySQLite) -> dict[str, Any]:
     inventory = inspect_search_schema(db)
-    capabilities = [evaluate_capability(spec, inventory) for spec in CAPABILITY_SPECS]
+    person_evidence = authoritative_person_evidence_availability(db)
+    capabilities = [evaluate_capability(spec, inventory, person_evidence) for spec in CAPABILITY_SPECS]
     by_status: dict[str, int] = {}
     by_category: dict[str, dict[str, int]] = {}
     by_execution_state: dict[str, int] = {}
@@ -247,7 +253,11 @@ def inspect_search_schema(db: ReadOnlySQLite) -> SchemaInventory:
     )
 
 
-def evaluate_capability(spec: CapabilitySpec, inventory: SchemaInventory) -> dict[str, Any]:
+def evaluate_capability(
+    spec: CapabilitySpec,
+    inventory: SchemaInventory,
+    person_evidence: PersonEvidenceAvailability | None = None,
+) -> dict[str, Any]:
     alternatives = list(spec.requirements or ((),))
     evaluated = [_evaluate_requirements(group, inventory) for group in alternatives]
     best = min(evaluated, key=lambda item: (len(item["missing"]), -len(item["available_fields"])))
@@ -293,7 +303,7 @@ def evaluate_capability(spec: CapabilitySpec, inventory: SchemaInventory) -> dic
         "safety_notes": list(spec.safety_notes),
         "example_api_usage": spec.example_api_usage,
         "example_query": spec.example_query,
-        "request_contract": capability_request_contract(spec, inventory),
+        "request_contract": capability_request_contract(spec, inventory, person_evidence),
         "recommended_next_data_run": spec.recommended_next_data_run if missing_requirements or status == STATUS_PARTIAL else None,
     }
 
@@ -419,6 +429,7 @@ def search_request_contract() -> dict[str, Any]:
 def capability_request_contract(
     spec: CapabilitySpec,
     inventory: SchemaInventory | None = None,
+    person_evidence: PersonEvidenceAvailability | None = None,
 ) -> dict[str, Any]:
     mode_options = tuple(dict.fromkeys((*COMMON_REQUEST_OPTIONS, *MODE_REQUEST_OPTIONS.get(spec.id, ()))))
     anchor_required = spec.id in SIMILARITY_EXECUTION_MODES
@@ -446,11 +457,14 @@ def capability_request_contract(
     if spec.id == "body_crop_candidate_search":
         contract["body_crop_result_window"] = dict(BODY_CROP_RESULT_WINDOW_CONTRACT)
     if spec.id in PERSON_DIVERSIFICATION_MODES:
-        contract["person_diversification"] = _person_diversification_contract(inventory)
+        contract["person_diversification"] = _person_diversification_contract(inventory, person_evidence)
     return contract
 
 
-def _person_diversification_contract(inventory: SchemaInventory | None) -> dict[str, Any]:
+def _person_diversification_contract(
+    inventory: SchemaInventory | None,
+    person_evidence: PersonEvidenceAvailability | None,
+) -> dict[str, Any]:
     required = {
         "identities": {"identity_id", "identity_type", "canonical_label"},
         "file_identity_links": {"file_id", "identity_id", "link_type", "source"},
@@ -463,18 +477,36 @@ def _person_diversification_contract(inventory: SchemaInventory | None) -> dict[
                 missing.append(f"missing object: {name}")
                 continue
             missing.extend(f"missing column: {name}.{column}" for column in sorted(columns - set(obj.columns)))
-    availability = "profile_evidence_dependent" if inventory is None or not missing else "unavailable"
+    if missing:
+        availability = "unavailable"
+        unavailable_reason = "Canonical person identity tables or required identity-link fields are unavailable in this profile."
+    elif person_evidence is None:
+        availability = "profile_evidence_dependent"
+        unavailable_reason = None
+    elif person_evidence.available:
+        availability = "available"
+        unavailable_reason = None
+    else:
+        availability = "unavailable"
+        unavailable_reason = person_evidence.reason or "Authoritative canonical person identity evidence is unavailable."
     return {
         "supported": True,
         "availability": availability,
-        "required_evidence": "Confirmed file-to-canonical-person identity links already stored by the library.",
-        "confirmed_link_policy": "A link is confirmed when its source is manual or its link type is confirmed.",
-        "unknown_policy": "At most one unassigned result may be returned, with partial status and a warning.",
-        "unavailable_reason": (
-            None
-            if not missing
-            else "Canonical person identity tables or required identity-link fields are unavailable in this profile."
+        "required_evidence": "Recognized authoritative file-to-canonical-person identity links already stored by the library.",
+        "authoritative_combinations": [
+            {"source": source, "link_type": link_type}
+            for source, link_type in AUTHORITATIVE_PERSON_LINK_COMBINATIONS
+        ],
+        "authoritative_link_policy": (
+            "Source and link_type are normalized with trim/lower and must exactly match a reviewed combination."
         ),
+        "unknown_policy": (
+            "At most one unassigned or ambiguous result may be returned, with partial status and a warning."
+        ),
+        "ambiguous_policy": (
+            "A file with multiple qualifying canonical person identities is ambiguous and consumes no known-person slot."
+        ),
+        "unavailable_reason": unavailable_reason,
     }
 
 

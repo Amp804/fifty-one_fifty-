@@ -6,6 +6,8 @@ import re
 from typing import Any, Iterable, Mapping, Sequence
 from urllib.parse import urlparse
 
+from library_manager.person_identity_evidence import AUTHORITATIVE_PERSON_LINK_COMBINATIONS
+
 
 TOOL_RESULT_FIELDS = (
     "search_id",
@@ -26,6 +28,7 @@ TOOL_RESULT_FIELDS = (
     "result_window_within_cap",
     "person_diversification_status",
     "person_diversification_unknown_count",
+    "person_diversification_ambiguous_count",
     "person_diversification_known_identity_count",
     "criteria",
     "results",
@@ -198,7 +201,7 @@ PUBLIC_ERROR_MESSAGES = {
     "unknown_search_mode": "Requested search mode is not available.",
     "search_mode_not_executable": "Requested search mode is not callable through this tool API.",
     "unsupported_request_option": "Request contains an option not supported by this search mode.",
-    "person_diversification_unavailable": "Confirmed canonical person evidence is unavailable for this diversification request.",
+    "person_diversification_unavailable": "Recognized authoritative canonical person evidence is unavailable for this diversification request.",
     "search_blocked": "Search is blocked by the bounded read-only tool contract.",
     "search_partially_available": "Search data is only partially available for this request.",
     "search_error": "Search could not be completed through the stable tool contract.",
@@ -349,7 +352,11 @@ def _project_result(raw: Mapping[str, Any], raw_errors: Sequence[Mapping[str, An
     warnings = list(dict.fromkeys(row_warnings))
     if person_diversification_status == "partial_unknown":
         warnings.append(
-            "One returned file lacks confirmed person identity evidence; distinct-person behavior cannot be guaranteed for that result."
+            "One returned file lacks authoritative person identity evidence; distinct-person behavior cannot be guaranteed for that result."
+        )
+    elif person_diversification_status == "partial_ambiguous":
+        warnings.append(
+            "One returned file has multiple authoritative person links; distinct-person behavior cannot be guaranteed for that result."
         )
     if raw.get("warnings"):
         warnings.append("Some stored candidate evidence could not be represented in the stable tool response.")
@@ -375,6 +382,7 @@ def _project_result(raw: Mapping[str, Any], raw_errors: Sequence[Mapping[str, An
         "result_window_within_cap": _optional_bool(raw.get("result_window_within_cap")),
         "person_diversification_status": person_diversification_status,
         "person_diversification_unknown_count": _optional_nonnegative_int(raw.get("person_diversification_unknown_count")),
+        "person_diversification_ambiguous_count": _optional_nonnegative_int(raw.get("person_diversification_ambiguous_count")),
         "person_diversification_known_identity_count": _optional_nonnegative_int(raw.get("person_diversification_known_identity_count")),
         "criteria": _project_criteria(raw.get("criteria")),
         "results": response_rows,
@@ -432,6 +440,7 @@ def _unsafe_result(search_id: str) -> dict[str, Any]:
         "result_window_within_cap": None,
         "person_diversification_status": None,
         "person_diversification_unknown_count": None,
+        "person_diversification_ambiguous_count": None,
         "person_diversification_known_identity_count": None,
         "criteria": _empty_criteria(),
         "results": [],
@@ -614,15 +623,24 @@ def _project_request_contract(value: Any) -> dict[str, Any]:
     person = raw.get("person_diversification") if isinstance(raw.get("person_diversification"), Mapping) else None
     if person is not None:
         availability = str(person.get("availability") or "unavailable")
-        if availability not in {"profile_evidence_dependent", "unavailable"}:
+        if availability not in {"available", "profile_evidence_dependent", "unavailable"}:
             availability = "unavailable"
         projected["person_diversification"] = {
             "supported": person.get("supported") is True,
             "availability": availability,
-            "required_evidence": "Confirmed canonical person identity links already stored by the library.",
-            "unknown_policy": "At most one unassigned result may be returned with partial status and a warning.",
+            "required_evidence": "Recognized authoritative canonical person identity links already stored by the library.",
+            "authoritative_combinations": [
+                {"source": source, "link_type": link_type}
+                for source, link_type in AUTHORITATIVE_PERSON_LINK_COMBINATIONS
+            ],
+            "unknown_policy": (
+                "At most one unassigned or ambiguous result may be returned with partial status and a warning."
+            ),
+            "ambiguous_policy": (
+                "Multiple qualifying person links make a file ambiguous; it consumes no known-person slot."
+            ),
             "unavailable_reason": (
-                "Confirmed canonical person identity evidence is unavailable in this profile."
+                "Recognized authoritative canonical person identity evidence is unavailable in this profile."
                 if availability == "unavailable"
                 else None
             ),
@@ -692,7 +710,7 @@ def _public_error(code: str) -> dict[str, str]:
 
 def _person_diversification_status(value: Any) -> str | None:
     status = str(value or "").strip().lower()
-    return status if status in {"complete", "partial_unknown", "unavailable"} else None
+    return status if status in {"complete", "partial_unknown", "partial_ambiguous", "unavailable"} else None
 
 
 def _error_codes(errors: Sequence[Mapping[str, Any] | str]) -> list[str]:
