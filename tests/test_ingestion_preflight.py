@@ -562,7 +562,7 @@ class IngestionPreflightTests(unittest.TestCase):
         escape_dir = self.root / "junction"
 
         def fake_scandir(path):
-            if Path(path) == self.root:
+            if Path(path).resolve(strict=False) == self.root.resolve(strict=False):
                 return FakeScandir([FakeEntry("junction", escape_dir)])
             return FakeScandir([])
 
@@ -1009,7 +1009,7 @@ class IngestionPreflightTests(unittest.TestCase):
         escape_dir = self.root / "escape"
 
         def fake_scandir(path):
-            if Path(path) == self.root:
+            if Path(path).resolve(strict=False) == self.root.resolve(strict=False):
                 return FakeScandir([FakeEntry("escape", escape_dir, is_dir=True, is_symlink=True)])
             return FakeScandir([])
 
@@ -1044,6 +1044,18 @@ class IngestionPreflightTests(unittest.TestCase):
         self.assertEqual(before, after)
         self.assertTrue(result["read_only"])
         self.assertFalse(result["database_written"])
+
+    def test_count_helper_releases_fixture_for_immediate_removal(self) -> None:
+        disposable_db = self.repo_root / "immediate-removal.sqlite"
+        shutil.copy2(self.db_path, disposable_db)
+
+        for _ in range(3):
+            self.assertGreater(self._count_at(disposable_db, "files"), 0)
+        with self.assertRaises(sqlite3.OperationalError):
+            self._count_at(disposable_db, "missing_table")
+
+        disposable_db.unlink()
+        self.assertFalse(disposable_db.exists())
 
     def _service(self) -> IngestionPreflightService:
         return IngestionPreflightService(ReadOnlySQLite(self.db_path), config=self._config())
@@ -1306,7 +1318,11 @@ class IngestionPreflightTests(unittest.TestCase):
         return AppConfig.from_dict(payload)
 
     def _count(self, table: str) -> int:
-        with sqlite3.connect(self.db_path) as conn:
+        return self._count_at(self.db_path, table)
+
+    @staticmethod
+    def _count_at(db_path: Path, table: str) -> int:
+        with closing(sqlite3.connect(db_path)) as conn:
             return int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
 
     def _sample_by_name(self, result: dict, filename: str) -> dict:

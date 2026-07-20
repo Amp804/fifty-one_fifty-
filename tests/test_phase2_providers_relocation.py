@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import os
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -74,7 +76,32 @@ class ProviderTests(unittest.TestCase):
 
 class RelocationTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.service = RelocationService(ReadOnlySQLite(FIXTURE))
+        self.tmp = tempfile.TemporaryDirectory()
+        self.config_path = Path(self.tmp.name) / "config.json"
+        config_payload = {
+            "database": {"production_path": str(FIXTURE), "fixture_path": str(FIXTURE)},
+            "library_roots": [
+                {
+                    "root_id": "ig",
+                    "name": "ig",
+                    "database_root_name": "ig",
+                    "path": r"G:\photo_data\working_sets\ig",
+                    "role": "library",
+                    "enabled": True,
+                }
+            ],
+        }
+        self.config_path.write_text(json.dumps(config_payload), encoding="utf-8")
+        self.previous_config = os.environ.get("LIBRARY_MANAGER_CONFIG")
+        os.environ["LIBRARY_MANAGER_CONFIG"] = str(self.config_path)
+        self.service = RelocationService(ReadOnlySQLite(FIXTURE), config=AppConfig.from_dict(config_payload))
+
+    def tearDown(self) -> None:
+        if self.previous_config is None:
+            os.environ.pop("LIBRARY_MANAGER_CONFIG", None)
+        else:
+            os.environ["LIBRARY_MANAGER_CONFIG"] = self.previous_config
+        self.tmp.cleanup()
 
     def test_root_locations_and_readiness(self) -> None:
         locations = self.service.root_locations("ig")
