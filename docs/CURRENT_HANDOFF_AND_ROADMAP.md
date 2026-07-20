@@ -30,7 +30,14 @@ Status means implementation plus regression evidence, not a documentation claim:
 
 ### Current validation health
 
-The codebase is not currently green on its declared Python 3.11/Windows CI path. The latest `main` Actions run reached all 383 tests after installing `.[test]`, then failed with four failures and two errors: an open fixture SQLite handle during cleanup, two reparse/symlink classification expectations, and three older relocation fixture-contract expectations. A local Python 3.11.9 run reproduces the fixture SQLite cleanup error (382 tests complete successfully; one teardown error). The workstation's dependency-complete bare/default interpreter is Python 3.10.6 and passes 383/383, but it is below `requires-python >=3.11` and is supporting diagnostic evidence only. Fix the Python 3.11 failures rather than weakening the declared runtime.
+The supported same-environment comparison was run with `py -3.11` (Python 3.11.9), `PYTHONPATH=<repo>\src`, and `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` on both refs. Latest `main` (`d3b6eae`) ran 383 tests and had exactly one error. The PR #36 branch with this documentation amendment ran the same 383 tests and had the same one error:
+
+```text
+test_ingestion_preflight.IngestionPreflightTests.test_no_database_writes_occur
+PermissionError: [WinError 32] ... fixture.sqlite
+```
+
+The failure occurs in `tearDown` while removing the temporary fixture database because a handle remains open. The documentation-only PR introduces no test delta. A recent Actions run showed additional Windows failures under its installed dependency set, but those are not labeled baseline failures here because the same-environment comparison above did not reproduce them. Stabilize or explicitly account for the supported Python 3.11 baseline before relying on a green full-suite claim; do not weaken `requires-python >=3.11`.
 
 ## Audit Reconciliation
 
@@ -41,7 +48,7 @@ The codebase is not currently green on its declared Python 3.11/Windows CI path.
 | H3 | **Resolved.** LLM tool responses could expose physical paths, database/schema details, profiles, or raw errors. | PR #27 / `acd457a`; `llm_tool_projection.py` applies allowlisted provider-neutral projections and fails closed unless `read_only=true` and `database_written=false`. | `test_llm_search_tool_api`: hostile details, safe result rows, metadata allowlist, invariant failure, malformed input, and no-write tests. | Does not block current local use. The detailed main operator API remains intentionally separate and local. |
 | H4 | **Resolved by quarantine.** Legacy tag-audit schema/proposal tools could write configured production SQLite outside the controlled writer. | PR #28 / `6d436de`; tag-audit write guards resolve configured production, inspect live database attachments, and block before mutation. Fixture-only writes remain available. | `test_tag_audit_schema` production target, alias, direct helper, attached database, acknowledgement, and SQL-scope tests; tag-audit API-boundary tests. | Does not block read-only audit reports. There is no replacement production metadata/tag importer yet. |
 | M1 | **Resolved.** Ingestion scopes containing `_`, `%`, or `!` were interpreted as SQL pattern syntax instead of literal paths. | PR #29 / `d3ccb10`; shared `db/sql_scope.py` supplies escaped exact-or-descendant matching to preflight, registration, and hash persistence. | Literal wildcard/separator tests in `test_ingestion_preflight`, `test_ingestion_registration`, and `test_ingestion_hash_persistence`. | Does not block current use. Windows case/Unicode identity remains separate below. |
-| M2 | **Unresolved.** Similarity and label-propagation result windows ignore `offset`; `diversify_by_person` is not truthful when it groups by file ID rather than person evidence. | Current `search_execution.py`: `_embedding_similarity()` and `_label_propagation_queue()` use `_diversify(... )[:opts.limit]`; `_diversify()` uses `("file", file_id)` for the person option. | Existing tests prove similarity execution and label-propagation read-only behavior, but no regression proves nonzero offsets or evidence-backed person grouping for these paths. | Blocks correctness for callers using these options, not ordinary offset-zero bounded searches. **Recommended next PR:** honor the full result window and either use proven person identity/group evidence or reject/rename unsupported diversification semantics. |
+| M2 | **Unresolved.** Similarity and label-propagation result windows ignore `offset`; `diversify_by_person` is not truthful when it groups by file ID rather than person evidence. | Current `search_execution.py`: `_embedding_similarity()` and `_label_propagation_queue()` use `_diversify(... )[:opts.limit]`; `_diversify()` uses `("file", file_id)` for the person option. | Existing tests prove similarity execution and label-propagation read-only behavior, but no regression proves nonzero offsets or evidence-backed person grouping for these paths. | Blocks correctness for callers using these options, not ordinary offset-zero bounded searches. Roadmap item 2 should honor the full result window and either use proven person identity/group evidence or reject/rename unsupported diversification semantics. |
 | M3 | **Resolved.** Search semantic validation differed among POST, legacy GET, direct core, CLI, HTML review, and LLM adapters. | PR #30 / `38b97e9`; `search_request.validate_search_request()` is enforced by core `execute_search` after transport normalization. | Cross-entry-point validation, normalization failure, unsupported option, CLI exit, HTML block, and LLM adapter tests in `test_search_execution` and `test_llm_search_tool_api`. | Does not block current use. Transport schemas intentionally differ, but semantic execution is shared. |
 | M4 | **Resolved.** Legacy face search could load/score an unbounded eligible population. | PR #31 / `82ab626`; face repository counts first, uses a 50,000 threshold, enforces a 10,000 hard candidate cap, and selects deterministically by file ID. | `test_face_search`: count-only estimate, threshold, cap despite acknowledgement, deterministic selection, limit/cap, API and review tests. | Does not block current bounded face search. Results are explicitly non-exhaustive when the pool is truncated. |
 | M5 | **Unresolved.** Repeated capability inspection performs avoidable full schema/count work. | Current `search_capabilities.py`: every `get_search_capability()` rebuilds `search_capability_registry()`, which inspects schema, PRAGMA columns/indexes, and runs `COUNT(*)` for referenced tables. No cache or request-scoped snapshot is present. | Capability tests prove correctness and deterministic shape, not repeated-inspection cost. | Performance/latency risk; does not alter correctness or read-only safety. Add measured request-scoped caching or a safe invalidation strategy in a later performance PR. |
@@ -143,6 +150,103 @@ Preview fields are inside the standard envelope's `data` object: `data.preview_r
 
 The exact main API, writer, Track A CLI, and OpenAPI inspection commands remain in `docs/OPERATOR_RUNBOOK.md` and `docs/LOCAL_LLM_OPERATOR_WORKFLOW.md`.
 
+## Future Image-Anchor Search Architecture
+
+“Search the whole library” defines the candidate pool. It does not remove the need for an anchor whose face or global-image embedding is compatible with the indexed library evidence. Qwen or another LLM may plan and validate the request, but it does not automatically produce the vectors used by the library index. The selected local embedding provider performs the actual detector and embedding work with a compatible model, version, dimension, normalization, and score interpretation.
+
+### A. Existing library image selected in UI or chat
+
+The UI passes the image's durable `file_id`. The search service resolves and reuses existing valid stored face or global embeddings. It must not regenerate evidence merely because the image was selected through a new UI. The LLM must never substitute an unrelated file ID from a previous result set when the selected anchor is missing or invalid.
+
+### B. Exact uploaded copy of a processed library image
+
+The service hashes the bounded temporary upload with SHA-256 and looks up existing valid `asset_hashes` evidence. An exact match resolves the existing `file_id` and reuses that file's valid stored embeddings. It does not register a duplicate file or generate duplicate embeddings. Renaming does not prevent exact-hash resolution, but re-encoding, resizing, cropping, or other byte changes normally produce a different SHA-256.
+
+### C. Possible transformed copy
+
+Future perceptual-hash or embedding evidence may identify existing candidates for a re-encoded, resized, cropped, or edited upload. That evidence is a proposal, not proof that the upload is an existing file, asset version, or person. The service must not resolve an uncertain match automatically; operator review is required before associating it with existing identity or asset evidence.
+
+### D. New or generated external image
+
+A future temporary-anchor workflow should:
+
+1. accept a bounded upload rather than an arbitrary local path;
+2. validate the media type, size, dimensions, decode limits, and actual image content safely;
+3. run only the required anchor-side face detector/embedding or global-image embedding model;
+4. require the same compatible model, version, vector dimension, normalization, and score semantics as the selected indexed evidence;
+5. estimate the requested root/path/tag/folder candidate scope before bounded execution;
+6. compare the temporary vector only with existing stored embeddings in that scope;
+7. optionally create a temporary bounded review using the existing preview system;
+8. keep the upload and derived evidence temporary, request-scoped, and subject to fixed TTL cleanup; and
+9. leave later normal ingestion as a separate explicit operator choice.
+
+This path performs no production SQLite registration, source-file write, metadata write, original-image publication, or unrestricted filesystem access. Temporary evidence is not authoritative library evidence and must not survive its reviewed retention policy.
+
+Similarity thresholds require evidence-specific calibration. A value such as `min_similarity=0.85` is valid only after the stored model's cosine/score distribution, normalization, and intended semantics have been verified against local examples. Finding four different people additionally depends on fixing M2 so diversification uses truthful person/identity evidence rather than file identity. No image-anchor workflow infers race, ethnicity, identity, age, nationality, or another sensitive trait from pixels.
+
+## Future Person, Folder, Group, And File Metadata
+
+A folder manifest is a hierarchical source document, not an instruction to apply every tag to every image. PR #36 records the architecture but does not finalize a production schema or authorize a writer.
+
+### 1. Person or entity metadata
+
+Facts tied to a known person or source entity belong on that entity: canonical identity, aliases, source profile, known country/nationality, user-declared race or ethnicity, and other operator-confirmed identity facts. Searches receive these facts through reviewed identity links; they should not be copied into independent assertions on every image. Race/ethnicity and country are user-provided or source metadata only and are never inferred from pixels.
+
+### 2. Folder defaults
+
+A predictable folder manifest may declare values intentionally universal within its scope, such as source/profile, collection, known identity, a genuinely universal curated theme, or another operator-confirmed classification. Defaults may inherit into deeper folders, but inheritance is explicit policy—not evidence that every characteristic visible in one image applies to all images.
+
+### 3. Group or subset assertions
+
+One manifest must be able to target a selected subset without one JSON file per image. Selectors to design and fixture-test include:
+
+- an explicit root-relative file list;
+- explicit exact SHA-256 values;
+- a deeper subfolder;
+- source album/post identifiers;
+- a named group created in the UI; and
+- carefully bounded filename or glob rules where their matching semantics can be made deterministic and safe.
+
+Group assertions can describe a particular outfit, season, event, hairstyle, orientation, body framing, or curated image set without claiming the property for the entire folder or person.
+
+### 4. File-level exceptions
+
+Per-file records support `tags.add`, `tags.remove`, attribute overrides, notes, expected exact hash when available, and provenance. They handle images for which an inherited folder default or group assertion is wrong or incomplete.
+
+### Resolution precedence and provenance
+
+The proposed deterministic resolution order is:
+
+```text
+root defaults
+    -> parent folder defaults
+    -> deeper folder defaults
+    -> group/subset assertions
+    -> file-specific overrides
+```
+
+A more specific explicit removal must remove an inherited tag. The future resolver must emit deterministic effective metadata plus the source scope, manifest/version, selector, operator/model, timestamp, confidence where applicable, and add/remove/override history for every resolved value.
+
+### Portable storage at library scale
+
+One predictable folder manifest may hold folder defaults, identity links, named groups, and a small file-override map. For very large folders or thousands of assertions, a future companion streaming representation such as versioned JSONL shards should carry group membership and file overrides. Do not create hundreds of thousands of one-file JSON documents or one enormous root-wide JSON object. The future UI should write and validate these structures so the operator does not manually maintain large JSON files.
+
+### Tag semantics
+
+Keep these evidence classes distinct:
+
+- identity/person facts;
+- folder or collection themes;
+- image-observed attributes;
+- model suggestions; and
+- operator-confirmed assertions.
+
+Clothing, season, pose/orientation, feature visibility, and subjective body-description tags must not inherit across a person folder unless the operator explicitly chooses that scope. Weight, complexion, hairstyle, and other changing or image-dependent attributes must support the appropriate person, group, or file scope instead of being forced into one universal category. Model-proposed tags retain model/version/confidence provenance and remain distinguishable from operator-confirmed source-of-truth assertions.
+
+### Search and caption use
+
+SQLite should eventually store resolved effective metadata and provenance for fast local search. Person/folder manifests remain portable, editable source metadata rather than a competing catalog. A future UI or planner may combine effective tags, identity links, root/path/folder criteria, captions, and compatible embeddings. Folder dictionaries may supply caption context, but the caption pipeline must not pretend every contextual term is an image-level fact.
+
 ## Troubleshooting Already Learned
 
 - If a request cannot connect, start the relevant server in a terminal. PowerShell environment variables apply only to the window in which they were set.
@@ -155,14 +259,26 @@ The exact main API, writer, Track A CLI, and OpenAPI inspection commands remain 
 
 ## Prioritized Roadmap
 
-### Immediate Corrective Work
+### Ordered Next-PR Sequence
 
-1. Fix M2 result-window semantics and truthful person diversification.
-2. Correct the current Windows CI failures: fixture database handles survive cleanup, reparse/symlink simulations do not classify as expected, and older relocation fixture-contract tests disagree with the current resolver.
-3. Define and test Windows case/Unicode path identity.
-4. Close the narrow registration filesystem TOCTOU interval or document a transaction-owned evidence token.
-5. Harden relocation destination validation against symlink/reparse escapes before cutover work.
-6. Keep API/OpenAPI documentation and exact route-inventory assertions synchronized.
+1. Stabilize or clearly account for the current Python 3.11/Actions baseline failures.
+2. Fix M2 offset handling and truthful person-diversification behavior.
+3. Expose bounded existing-file face search through the sanitized read-only LLM tool using explicit `file_id` anchors.
+4. Add exact-hash resolution for temporary uploaded copies of existing processed files.
+5. Add temporary external-image anchor processing with compatible models and TTL cleanup.
+6. Design and fixture-test the hierarchical person/folder/group/file manifest resolver.
+7. Add dry-run metadata resolution and ingestion.
+8. Add controlled group tagging and file overrides through the API/UI.
+9. Add compatible text/image semantic search and caption enrichment later.
+
+Keep each item independently reviewed. In particular, do not combine temporary upload/model execution with metadata writes or production registration.
+
+### Other Corrective Work
+
+- Define and test Windows case/Unicode path identity.
+- Close the narrow registration filesystem TOCTOU interval or document a transaction-owned evidence token.
+- Harden relocation destination validation against symlink/reparse escapes before cutover work.
+- Keep API/OpenAPI documentation and exact route-inventory assertions synchronized.
 
 ### Near-Term Product Work
 
@@ -176,8 +292,8 @@ PR #35 already delivered simplified local LLM startup, doctor, smoke, Windows la
 
 ### Library Lifecycle
 
-- Define a folder-level metadata manifest resolver with root defaults, folder overlays, group tagging, and per-file overrides.
-- Add dry-run metadata ingestion before any controlled, audited metadata/tag importer.
+- Implement the person/folder/group/file resolver only after its precedence, selectors, streaming shards, and provenance rules are fixture-tested.
+- Add dry-run metadata resolution and ingestion before any controlled, audited metadata/tag importer.
 - Inventory EXIF/Windows metadata, then add bounded processing and provenance later; keep writeback separate.
 - Add durable lifecycle/history for discovered, moved, replaced, missing, rejected, restored, and intentionally removed files.
 - Design the M9 durable idempotency/audit ledger before broader writer automation.
@@ -214,6 +330,6 @@ KoboldCpp may already act as a replaceable model backend behind a compatible Ope
 
 ## Recommended Next PR
 
-Create exactly one small corrective PR: **Honor Track A result offsets and make person diversification truthful**.
+Create exactly one small corrective PR: **Stabilize the supported Python 3.11 test baseline**.
 
-Scope it to M2: add fixture-backed nonzero-offset tests for global/body similarity and label propagation, preserve deterministic ordering and candidate caps, and either diversify using proven person/identity evidence or reject the option where such evidence is absent. Keep search read-only, retain existing offset-zero behavior, and do not combine the packaging, UI, metadata, relocation, or provider work into that PR.
+First reproduce `test_no_database_writes_occur` on `main` with the documented Python 3.11 command, identify and close the fixture SQLite handle without weakening read-only assertions, then compare the same suite on the correction branch. Separately reconcile any Actions-only failures against that controlled environment. Do not combine M2, image uploads, model execution, metadata schemas, UI work, or relocation changes into this baseline PR. After it is green or explicitly accounted for, proceed to M2 as roadmap item 2.
