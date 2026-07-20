@@ -88,16 +88,39 @@ def create_app(
         payload, errors = _validation_error_payload(exc)
         return JSONResponse(status_code=200, content=_tool_envelope("result", payload, errors))
 
-    @app.get("/tools/library-search/context", operation_id="get_library_search_context")
+    @app.get(
+        "/tools/library-search/context",
+        operation_id="get_library_search_context",
+        summary="Get bounded library-search context",
+        description="Return callable modes, safe criteria, caps, and logical roots without executing a search.",
+    )
     def library_search_context():
         return _tool_envelope("context", _build_context(selected_profile))
 
-    @app.post("/tools/library-search/estimate", operation_id="estimate_library_search")
+    @app.post(
+        "/tools/library-search/estimate",
+        operation_id="estimate_library_search",
+        summary="Estimate a bounded library search without scoring",
+        description=(
+            "Validate and count a proposed search without running scoring. A normal safety response includes "
+            "read_only=true and database_written=false; scanned and returned remain zero for estimate-only behavior."
+        ),
+    )
     def estimate_library_search(body: LibrarySearchEstimateBody):
         result, errors = _estimate_search(selected_profile, body)
         return _tool_envelope("result", result, errors)
 
-    @app.post("/tools/library-search/execute-small", operation_id="execute_small_library_search")
+    @app.post(
+        "/tools/library-search/execute-small",
+        operation_id="execute_small_library_search",
+        summary="Run estimate-first bounded library search",
+        description=(
+            "Estimate first, then execute only within the read-only tool caps. read_only=true and "
+            "database_written=false are normal invariants and do not mean execution was skipped; inspect status, "
+            "scanned, and returned. preview=true requests temporary HTML/JPEG review artifacts, with preview fields "
+            "and the loopback data.review_url inside the response envelope's data object."
+        ),
+    )
     def execute_small_library_search(body: LibrarySearchExecuteSmallBody):
         result, errors = _execute_small_search(
             selected_profile,

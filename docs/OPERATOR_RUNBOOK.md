@@ -126,19 +126,28 @@ The startup checks protect the supported module/CLI path and normal ASGI lifespa
 
 The LLM-facing tool server is separate from the main API and exposes only the approved read-only search tools. It defaults to `127.0.0.1:8001` and does not expose the full application OpenAPI surface.
 
-The provider-neutral architecture decision and its reversibility notes are recorded in `docs/LLM_SEARCH_TOOL_API.md`.
+The provider-neutral architecture decision and its reversibility notes are recorded in `docs/LLM_SEARCH_TOOL_API.md`. The complete durable startup, doctor, smoke, Open WebUI, and troubleshooting workflow is `docs/LOCAL_LLM_OPERATOR_WORKFLOW.md`; future operators should use that committed document rather than chat history.
 
 ```powershell
 cd G:\Programs\library_manager
 $env:PYTHONPATH = "G:\Programs\library_manager\src"
-G:\Programs\stable-diffusion-webui-forge\venv\Scripts\python.exe -m library_manager.llm_tool_app
+python -m library_manager.llm_tool_app --profile production --host 127.0.0.1 --port 8001 --allow-origin http://localhost:8080
 ```
+
+The Python module remains canonical. `tools\start_llm_search_tool.ps1` is an optional loopback-only Windows convenience launcher that honors `LIBRARY_MANAGER_PYTHON`, checks imports, and never installs anything. Verify a running instance without searching:
+
+```powershell
+python tools\operate_llm_search_tool.py doctor --base-url http://127.0.0.1:8001
+python tools\operate_llm_search_tool.py smoke --base-url http://127.0.0.1:8001
+```
+
+Doctor reads only OpenAPI. The default smoke reads context only. Estimate, execute-small, preview generation, browser opening, and diagnostic file output each require explicit flags documented in the local LLM workflow.
 
 Use `http://127.0.0.1:8001/openapi.json` or the `/tools/library-search/*` endpoints when connecting an OpenAPI-capable local client. Open WebUI, Ollama, and custom LLM-capable clients should connect only to this bounded tool server or, when they need broader read-only inspection, the normal read-only API. They must never connect to the writer application. Keep the LLM tool server bound to localhost unless a separate network and authentication review has been completed.
 
 Tool responses are a stable redacted projection rather than the detailed main operator response. They identify results with `file_id`, a logical-root label, and a lexically verified root-relative path when available; they never return physical filesystem paths, database/schema internals, profiles, or hidden search controls. Open WebUI, Ollama, OpenAI-compatible, MCP, and custom adapters remain replaceable clients of this provider-neutral contract.
 
-For a bounded visual review, ask Open WebUI to include `"preview": true` in the `execute-small` request. The response keeps search `status` separate from `preview_status` and may add a loopback-only `review_url`. Open the URL directly if Open WebUI makes it clickable; otherwise copy the complete URL from the tool result into a browser on this machine. Open WebUI does not need to render the images inside chat.
+For a bounded visual review, ask Open WebUI to include `"preview": true` in the `execute-small` request. The response keeps search `status` separate from `preview_status` and may add a loopback-only `data.review_url` inside the API envelope's `data` object. Open the URL directly if Open WebUI makes it clickable; otherwise copy the complete URL from the tool result into a browser on this machine. Open WebUI does not need to render the images inside chat.
 
 The review contains only that execution's projected rows and generated derivative thumbnails. It does not expose originals or accept path parameters. Artifacts are written to:
 

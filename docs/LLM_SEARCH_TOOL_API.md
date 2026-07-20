@@ -50,11 +50,15 @@ The server can also be configured with environment variables or CLI options:
 
 ## Startup
 
+The complete client-neutral workflow is `docs/LOCAL_LLM_OPERATOR_WORKFLOW.md`. The canonical module accepts explicit safe startup options; only the source-layout import path needs an environment assignment when the package is not installed:
+
 ```powershell
 cd G:\Programs\library_manager
 $env:PYTHONPATH = "G:\Programs\library_manager\src"
-G:\Programs\stable-diffusion-webui-forge\venv\Scripts\python.exe -m library_manager.llm_tool_app
+python -m library_manager.llm_tool_app --profile production --host 127.0.0.1 --port 8001 --allow-origin http://localhost:8080
 ```
+
+`tools/operate_llm_search_tool.py doctor` verifies the exact OpenAPI contract without searching. Its default `smoke` reads context only; estimate, execute-small, preview, browser opening, and file output require separate explicit flags. `tools/start_llm_search_tool.ps1` is an optional Windows launcher, not a second server implementation.
 
 ## OpenAPI routes
 
@@ -153,7 +157,11 @@ Cleanup accepts only internally generated direct children of the configured prev
 
 A browser-side Open WebUI user tool can connect directly to a localhost tool server.
 
-Ask the tool-capable model to send `preview: true` with `execute-small`. If Open WebUI renders `review_url` as a link, open it. If it leaves the URL inside tool JSON, copy the complete `http://127.0.0.1:8001/tools/library-search/previews/.../` value into a browser on the same machine. Open WebUI is not expected to render the returned images inside the chat automatically.
+Ask the tool-capable model to send `preview: true` with `execute-small`. If Open WebUI renders `data.review_url` as a link, open it. If it leaves the URL inside tool JSON, copy the complete `http://127.0.0.1:8001/tools/library-search/previews/.../` value into a browser on the same machine. Open WebUI is not expected to render the returned images inside the chat automatically.
+
+The link is specifically `data.review_url` inside the standard API envelope, not an outer-envelope field. Likewise, `read_only=true` and `database_written=false` are expected invariants and do not mean execute-small was skipped; `status`, `scanned`, and `returned` distinguish estimate-only behavior from bounded execution.
+
+For Open WebUI, select connection type `OpenAPI`, use `http://localhost:8001`, and configure no authentication. If it retains a stale schema, restart the server, require a clean doctor result, reconnect the tool, then delete and recreate the connection if necessary. Open WebUI and Ollama remain replaceable; KoboldCpp may be used behind a compatible OpenAPI-tool client. KoboldAI Lite needs an MCP adapter for direct tool integration unless it gains generic OpenAPI-tool support. MCP is not included here.
 
 A server-side or global Open WebUI tool connection must point at an address reachable from the Open WebUI backend.
 
