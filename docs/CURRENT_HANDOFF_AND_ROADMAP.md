@@ -12,7 +12,7 @@ This is the authoritative continuity page for a new Codex or ChatGPT session. Th
 - Leave the unrelated untracked `docs/future.txt` untouched.
 - Do not perform production writes, source-file operations, or model runs unless the active task explicitly authorizes them and supplies the required controlled workflow.
 
-At this audit, `main` is `d3b6eae` (`Simplify local LLM operator workflow (#35)`). The earlier `7955522` observation is the PR #34 merge, not current `main`.
+At this correction, `main` is `9e0d792` (`Document current handoff and audit roadmap (#36)`). The earlier `7955522` observation is the PR #34 merge, not current `main`.
 
 To identify the next task, start with the unresolved and partially resolved rows below, confirm the code still has the cited behavior, and select one bounded correction. The recommended next PR is at the end of this document.
 
@@ -30,14 +30,16 @@ Status means implementation plus regression evidence, not a documentation claim:
 
 ### Current validation health
 
-The supported same-environment comparison was run with `py -3.11` (Python 3.11.9), `PYTHONPATH=<repo>\src`, and `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` on both refs. Latest `main` (`d3b6eae`) ran 383 tests and had exactly one error. The PR #36 branch with this documentation amendment ran the same 383 tests and had the same one error:
+The supported baseline correction was run with `py -3.11` (Python 3.11.9), `PYTHONPATH=<repo>\src`, and `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1`. Latest `main` (`9e0d792`) ran 383 tests and had exactly one error:
 
 ```text
 test_ingestion_preflight.IngestionPreflightTests.test_no_database_writes_occur
 PermissionError: [WinError 32] ... fixture.sqlite
 ```
 
-The failure occurs in `tearDown` while removing the temporary fixture database because a handle remains open. The documentation-only PR introduces no test delta. A recent Actions run showed additional Windows failures under its installed dependency set, but those are not labeled baseline failures here because the same-environment comparison above did not reproduce them. Stabilize or explicitly account for the supported Python 3.11 baseline before relying on a green full-suite claim; do not weaken `requires-python >=3.11`.
+The correction branch runs 384 tests successfully. The exact retained object was the raw `sqlite3.Connection` created by the test-only `_count()` helper: a connection context manager commits or rolls back but does not close, so Windows could not unlink `fixture.sqlite`. The helper now owns the connection with `contextlib.closing`, and a regression proves repeated successful calls plus an exception path permit immediate deletion without garbage collection, retries, sleeps, or suppressed errors.
+
+The other five Actions failures were independent fixture defects, not the SQLite lifetime issue. Two mocked scanner tests compared an unresolved temp path with the scanner's canonicalized path, which can differ through a Windows 8.3 alias; their comparisons now canonicalize both sides. Three legacy relocation tests depended silently on a machine-local `ig` root configuration; this was reproduced locally by hiding the user config, and the tests now declare their synthetic configuration explicitly. These are test-only corrections and do not change ingestion, relocation, root-resolution, API, or production behavior.
 
 ## Audit Reconciliation
 
@@ -261,15 +263,14 @@ SQLite should eventually store resolved effective metadata and provenance for fa
 
 ### Ordered Next-PR Sequence
 
-1. Stabilize or clearly account for the current Python 3.11/Actions baseline failures.
-2. Fix M2 offset handling and truthful person-diversification behavior.
-3. Expose bounded existing-file face search through the sanitized read-only LLM tool using explicit `file_id` anchors.
-4. Add exact-hash resolution for temporary uploaded copies of existing processed files.
-5. Add temporary external-image anchor processing with compatible models and TTL cleanup.
-6. Design and fixture-test the hierarchical person/folder/group/file manifest resolver.
-7. Add dry-run metadata resolution and ingestion.
-8. Add controlled group tagging and file overrides through the API/UI.
-9. Add compatible text/image semantic search and caption enrichment later.
+1. Fix M2 offset handling and truthful person-diversification behavior.
+2. Expose bounded existing-file face search through the sanitized read-only LLM tool using explicit `file_id` anchors.
+3. Add exact-hash resolution for temporary uploaded copies of existing processed files.
+4. Add temporary external-image anchor processing with compatible models and TTL cleanup.
+5. Design and fixture-test the hierarchical person/folder/group/file manifest resolver.
+6. Add dry-run metadata resolution and ingestion.
+7. Add controlled group tagging and file overrides through the API/UI.
+8. Add compatible text/image semantic search and caption enrichment later.
 
 Keep each item independently reviewed. In particular, do not combine temporary upload/model execution with metadata writes or production registration.
 
@@ -330,6 +331,6 @@ KoboldCpp may already act as a replaceable model backend behind a compatible Ope
 
 ## Recommended Next PR
 
-Create exactly one small corrective PR: **Stabilize the supported Python 3.11 test baseline**.
+After the supported Python 3.11 baseline correction merges, create exactly one small corrective PR: **Fix M2 offset handling and truthful person diversification**.
 
-First reproduce `test_no_database_writes_occur` on `main` with the documented Python 3.11 command, identify and close the fixture SQLite handle without weakening read-only assertions, then compare the same suite on the correction branch. Separately reconcile any Actions-only failures against that controlled environment. Do not combine M2, image uploads, model execution, metadata schemas, UI work, or relocation changes into this baseline PR. After it is green or explicitly accounted for, proceed to M2 as roadmap item 2.
+Honor the full similarity and label-propagation result window, and either diversify through proven person/identity evidence or reject/rename semantics that cannot truthfully provide different people. Do not combine M2 with image uploads, model execution, metadata schemas, UI work, or relocation changes.
