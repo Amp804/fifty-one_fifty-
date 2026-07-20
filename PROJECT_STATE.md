@@ -4,6 +4,8 @@
 
 This repository contains the local Image Library Manager application through Phase 2.
 
+The authoritative cross-session summary, audit reconciliation, safety boundaries, and prioritized roadmap are in `docs/CURRENT_HANDOFF_AND_ROADMAP.md`. At the 2026-07-19 reconciliation, current `main` was `d3b6eae` (PR #35), not the earlier PR #34 merge `7955522`. The original H/M/L audit-label source was not preserved in reachable repository/GitHub evidence, so reconstructed mappings are identified and unverifiable L1/L2 labels remain `needs_verification`.
+
 Implemented:
 
 - read-only FastAPI/OpenAPI service over authoritative SQLite;
@@ -60,11 +62,19 @@ Not implemented:
 - universal model inference;
 - ANN index creation;
 - LLM-tool exposure for the separate legacy face-search contract;
+- UI/chat image-anchor search using temporary uploads or exact-hash resolution;
+- temporary external-image detector/embedding execution;
+- a deterministic hierarchical person/folder/group/file metadata resolver or streaming manifest shards;
 - full-resolution LLM preview, original-image download, remote preview access, authentication, and provider-specific inline rendering.
 - hosted workflow artifacts are defined but must be verified in GitHub Actions for each branch/tag build.
 
 ## Future High-Priority Scope
 
+- The next recommended corrective PR is to stabilize or explicitly account for the supported Python 3.11 baseline using the same interpreter and environment on `main` and the correction branch. M2 offset/person-diversification correctness follows immediately after that baseline PR.
+- Future image-anchor search distinguishes selected library `file_id` reuse, exact-upload SHA-256 resolution, reviewed transformed-copy candidates, and bounded temporary processing for genuinely external images. External anchors use compatible local embedding models, estimate-first candidate scopes, TTL cleanup, no arbitrary paths, and no automatic registration or production write.
+- Future portable metadata uses separate person/entity facts, inheritable folder defaults, group/subset assertions, and file overrides with deterministic precedence and provenance. Predictable folder manifests may use companion JSONL shards at large scale; the UI should author them instead of requiring one JSON file per image.
+- M10 is closed as a false positive: `httpx2` is a published package recommended by the installed FastAPI/Starlette for `TestClient`, and current Actions passed dependency installation before failing in tests. Do not replace it speculatively. The current Windows CI failures instead involve a leaked fixture SQLite handle, reparse/symlink classification assertions, and older relocation fixture-contract expectations; these need a separate corrective pass.
+- Repeated capability inspection still rebuilds schema/count evidence (M5), operation IDs are not a durable idempotency/audit ledger (M9), registration retains a narrow filesystem TOCTOU interval (M7), canonical Unicode path identity is undefined, and relocation destination validation needs explicit symlink/reparse containment hardening before cutover work. See the handoff reconciliation for code and test evidence.
 - Folder/global identity annotation belongs on a future folder/feed/identity page rather than normal search result reports. Any browser-side folder/global tags, aliases, NSFW flags, and notes must remain proposals until a reviewed importer and approved write contract exist.
 - Search criteria preflight should grow into a clearer estimate-and-confirm workflow for large searches. The user wants existing metadata/path/tag/root criteria such as `nsfw`, `asian`, `full-body`, root/folder, and exclude-tags filters to narrow candidate pools before expensive scans, with a preflight estimate mode that reports candidate count before the scan runs. Large candidate sets should require explicit confirmation such as `--allow-large-search` or a narrower query. Race/ethnicity filters must use existing user-provided metadata, tags, path, and folder data only, not pixel-based inference.
 - Saved scan profiles, saved search presets, and downloadable-app first-run settings remain deferred. They should stay machine-local, configurable, and separate from production metadata so future UI work can remember root/scope choices without hard-coded paths.
@@ -91,6 +101,8 @@ Not implemented:
 $env:PYTHONPATH = "G:\Programs\library_manager\src"
 python -m unittest discover -s tests
 ```
+
+Current reconciliation validation (2026-07-19): using the same `py -3.11` Python 3.11.9 interpreter, `PYTHONPATH`, and `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1`, latest `main` (`d3b6eae`) and the PR #36 branch with this documentation amendment each ran 383 tests with exactly the same one error: `test_ingestion_preflight.IngestionPreflightTests.test_no_database_writes_occur` fails during temporary `fixture.sqlite` cleanup with `PermissionError: [WinError 32]`. A recent Actions run had additional failures under its installed environment, but those are not called baseline failures without same-environment reproduction. No production probe ran.
 
 Latest local result: 340 tests passed with `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1` after the 2026-07-18 canonical logical-root proof correction. Configuration now declares database mapping intent, while only current SQLite roots/files evidence proves the executable mapping; unproven declarations block with `unproven_database_root`. Read-only production smoke used only the proven `ig` mapping: a count-only estimate reported 273 candidates with zero scanned/returned rows, and bounded ingestion preflight for literal scope `120901_` retained 25 of 32 discovered rows without hashing or writes. Production SQLite and WAL sizes/timestamps remained unchanged. SQLite's read-only handshake advanced the existing SHM modification time while preserving its 32,768-byte size; the timestamp was reported as observed and was not restored or manipulated. No report was written. The earlier read-only controlled hash-persistence smoke succeeded against `erome_new/black\\New black\\Drekacakez -`, the production `asset_hashes` rows remained unchanged during dry-run validation, the read-only model pipeline inventory smoke still classifies pose as historical/quarantined rather than an active workflow stage, and the earlier relocation preflight smoke completed read-only against `decided_people` with an ignored Markdown report under `reports\\relocation\\decided_people_plan.md`. After PR #20 merged, the owner ran the gated production apply for registered file IDs `715250` through `715259`: 10 SHA-256 rows were inserted with zero conflicts, the final idempotency check passed, and exact-hash coverage reached 715,259 of 715,259 registered files. The local apply report is `reports\\hash_persistence\\drekacakez_20260715_220711_apply.md`.
 

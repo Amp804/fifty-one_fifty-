@@ -2,6 +2,8 @@
 
 This runbook contains the currently supported operator workflows for the local image library. It is intended for the owner and for future agents that need to reconstruct the exact safe command sequence without relying on chat history.
 
+Use `docs/CURRENT_HANDOFF_AND_ROADMAP.md` for the current audit reconciliation, safe-use summary, unresolved findings, roadmap, and next recommended PR. This runbook remains the authoritative detailed command sequence.
+
 The repository and live SQLite schema are the sources of truth. Before using a write command, verify the current branch, current documentation, configured roots, live database path, and dry-run output.
 
 ## Safety boundary
@@ -30,8 +32,9 @@ Future agents should begin by reading, in order:
 1. `AGENTS.md`
 2. `PROJECT_STATE.md`
 3. `docs/CONTEXT_INDEX.md`
-4. `docs/OPERATOR_RUNBOOK.md`
-5. the task-specific implementation document
+4. `docs/CURRENT_HANDOFF_AND_ROADMAP.md`
+5. `docs/OPERATOR_RUNBOOK.md`
+6. the task-specific implementation document
 
 They must also inspect `git status`, recent `git log`, the current tool implementation, and the live database/schema before proposing a write.
 
