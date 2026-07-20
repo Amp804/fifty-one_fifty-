@@ -8,7 +8,10 @@ from pydantic import BaseModel, ConfigDict, Field
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.config import load_config
 from library_manager.root_resolution import LibraryRootResolutionError, LibraryRootResolver
-from library_manager.search_capabilities import get_search_capability
+from library_manager.search_capabilities import (
+    BOUNDED_RESULT_WINDOW_MODES,
+    get_search_capability,
+)
 from library_manager.search_execution import (
     BODY_CROP_REGION_TYPES,
     DEFAULT_LIMIT,
@@ -291,15 +294,49 @@ def validate_search_request(
                     ),
                 }
             )
+
+    if options.search_id in BOUNDED_RESULT_WINDOW_MODES:
         effective_cap = options.candidate_limit if options.candidate_limit is not None else MAX_CANDIDATE_LIMIT
         if not options.estimate_only and options.offset + options.limit > effective_cap:
             errors.append(
                 {
                     "code": "invalid_request",
                     "message": (
-                        f"Body-crop requested_window={options.offset + options.limit} exceeds "
+                        f"Requested_window={options.offset + options.limit} exceeds "
                         f"effective_candidate_cap={effective_cap}; offset cannot enlarge the bounded candidate pool."
                     ),
+                }
+            )
+
+    if options.diversify_by_person and options.diversify_by_folder:
+        errors.append(
+            {
+                "code": "invalid_request",
+                "message": "diversify_by_person and diversify_by_folder are mutually exclusive",
+            }
+        )
+
+    if options.diversify_by_person:
+        person_contract = request_contract.get("person_diversification") or {}
+        if person_contract.get("availability") == "unavailable":
+            errors.append(
+                {
+                    "code": "person_diversification_unavailable",
+                    "message": str(person_contract.get("unavailable_reason") or "Canonical person identity evidence is unavailable."),
+                }
+            )
+        elif options.unassigned_only:
+            errors.append(
+                {
+                    "code": "invalid_request",
+                    "message": "diversify_by_person cannot be combined with unassigned_only because distinct people cannot be proven",
+                }
+            )
+        elif not errors and not _confirmed_person_identity_evidence_available(db):
+            errors.append(
+                {
+                    "code": "person_diversification_unavailable",
+                    "message": "No confirmed canonical person identity links are available in this profile.",
                 }
             )
 
@@ -362,6 +399,24 @@ def _option_has_value(options: SearchExecutionOptions, field_name: str) -> bool:
     if isinstance(value, (tuple, list, str)):
         return bool(value)
     return value is not None and value is not False
+
+
+def _confirmed_person_identity_evidence_available(db: ReadOnlySQLite) -> bool:
+    row = db.fetch_one(
+        """
+        SELECT 1 AS present
+        FROM file_identity_links fil
+        JOIN identities i ON i.identity_id = fil.identity_id
+        WHERE LOWER(COALESCE(i.identity_type, '')) = 'person'
+          AND TRIM(COALESCE(i.canonical_label, '')) <> ''
+          AND (
+                LOWER(COALESCE(fil.source, '')) LIKE '%manual%'
+                OR LOWER(COALESCE(fil.link_type, '')) LIKE '%confirmed%'
+              )
+        LIMIT 1
+        """
+    )
+    return row is not None
 
 
 def _invalid_normalization_decision(

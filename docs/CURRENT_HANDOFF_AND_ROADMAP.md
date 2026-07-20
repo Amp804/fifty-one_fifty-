@@ -12,7 +12,7 @@ This is the authoritative continuity page for a new Codex or ChatGPT session. Th
 - Leave the unrelated untracked `docs/future.txt` untouched.
 - Do not perform production writes, source-file operations, or model runs unless the active task explicitly authorizes them and supplies the required controlled workflow.
 
-At this correction, `main` is `9e0d792` (`Document current handoff and audit roadmap (#36)`). The earlier `7955522` observation is the PR #34 merge, not current `main`.
+At this correction, the starting `main` is `bebd750` (`Stabilize Windows Python 3.11 test cleanup (#37)`). The earlier `7955522` observation is the PR #34 merge, not current `main`.
 
 To identify the next task, start with the unresolved and partially resolved rows below, confirm the code still has the cited behavior, and select one bounded correction. The recommended next PR is at the end of this document.
 
@@ -30,14 +30,7 @@ Status means implementation plus regression evidence, not a documentation claim:
 
 ### Current validation health
 
-The supported baseline correction was run with `py -3.11` (Python 3.11.9), `PYTHONPATH=<repo>\src`, and `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1`. Latest `main` (`9e0d792`) ran 383 tests and had exactly one error:
-
-```text
-test_ingestion_preflight.IngestionPreflightTests.test_no_database_writes_occur
-PermissionError: [WinError 32] ... fixture.sqlite
-```
-
-The correction branch runs 384 tests successfully. The exact retained object was the raw `sqlite3.Connection` created by the test-only `_count()` helper: a connection context manager commits or rolls back but does not close, so Windows could not unlink `fixture.sqlite`. The helper now owns the connection with `contextlib.closing`, and a regression proves repeated successful calls plus an exception path permit immediate deletion without garbage collection, retries, sleeps, or suppressed errors.
+The supported baseline correction was run with `py -3.11` (Python 3.11.9), `PYTHONPATH=<repo>\src`, and `LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1`. Starting `main` (`bebd750`) runs 384 tests successfully. PR #37 closed the test-owned raw `sqlite3.Connection` that had prevented immediate fixture deletion on Windows and corrected the independent path-alias and relocation fixture expectations described below. The M2 correction branch runs 397 tests successfully; its bounded read-only production smoke proves nonzero offset behavior and a pre-scoring `person_diversification_unavailable` response where production lacks confirmed canonical person links.
 
 The other five Actions failures were independent fixture defects, not the SQLite lifetime issue. Two mocked scanner tests compared an unresolved temp path with the scanner's canonicalized path, which can differ through a Windows 8.3 alias; their comparisons now canonicalize both sides. Three legacy relocation tests depended silently on a machine-local `ig` root configuration; this was reproduced locally by hiding the user config, and the tests now declare their synthetic configuration explicitly. These are test-only corrections and do not change ingestion, relocation, root-resolution, API, or production behavior.
 
@@ -50,7 +43,7 @@ The other five Actions failures were independent fixture defects, not the SQLite
 | H3 | **Resolved.** LLM tool responses could expose physical paths, database/schema details, profiles, or raw errors. | PR #27 / `acd457a`; `llm_tool_projection.py` applies allowlisted provider-neutral projections and fails closed unless `read_only=true` and `database_written=false`. | `test_llm_search_tool_api`: hostile details, safe result rows, metadata allowlist, invariant failure, malformed input, and no-write tests. | Does not block current local use. The detailed main operator API remains intentionally separate and local. |
 | H4 | **Resolved by quarantine.** Legacy tag-audit schema/proposal tools could write configured production SQLite outside the controlled writer. | PR #28 / `6d436de`; tag-audit write guards resolve configured production, inspect live database attachments, and block before mutation. Fixture-only writes remain available. | `test_tag_audit_schema` production target, alias, direct helper, attached database, acknowledgement, and SQL-scope tests; tag-audit API-boundary tests. | Does not block read-only audit reports. There is no replacement production metadata/tag importer yet. |
 | M1 | **Resolved.** Ingestion scopes containing `_`, `%`, or `!` were interpreted as SQL pattern syntax instead of literal paths. | PR #29 / `d3ccb10`; shared `db/sql_scope.py` supplies escaped exact-or-descendant matching to preflight, registration, and hash persistence. | Literal wildcard/separator tests in `test_ingestion_preflight`, `test_ingestion_registration`, and `test_ingestion_hash_persistence`. | Does not block current use. Windows case/Unicode identity remains separate below. |
-| M2 | **Unresolved.** Similarity and label-propagation result windows ignore `offset`; `diversify_by_person` is not truthful when it groups by file ID rather than person evidence. | Current `search_execution.py`: `_embedding_similarity()` and `_label_propagation_queue()` use `_diversify(... )[:opts.limit]`; `_diversify()` uses `("file", file_id)` for the person option. | Existing tests prove similarity execution and label-propagation read-only behavior, but no regression proves nonzero offsets or evidence-backed person grouping for these paths. | Blocks correctness for callers using these options, not ordinary offset-zero bounded searches. Roadmap item 2 should honor the full result window and either use proven person identity/group evidence or reject/rename unsupported diversification semantics. |
+| M2 | **Resolved.** Similarity and label-propagation windows now honor `offset`; person diversification no longer treats a file ID as a person identity. | The M2 correction in `search_request.py`, `search_execution.py`, and `search_capabilities.py` validates bounded windows before expensive work, ranks deterministically, applies offset then limit once, and groups only through confirmed `file_identity_links` joined to canonical `identities` rows whose `identity_type` is `person`. | `test_search_execution` covers offset zero/nonzero, score ties, label propagation, impossible windows, estimate-only, GET/POST/CLI/review agreement, real same/different-person links, mixed assigned/unassigned behavior, stable ordering, and no writes. Capability and LLM tests prove advertised support, pre-scoring unavailable blocks, sanitized outcomes, and no route expansion. | Does not block bounded Track A use. Confirmed means a manual source or a confirmed link type. A mixed pool may return at most one unassigned file with `status=partially_available`; distinct-person behavior is not guaranteed for that row. Profiles without the required schema or any confirmed canonical person links block before scoring. |
 | M3 | **Resolved.** Search semantic validation differed among POST, legacy GET, direct core, CLI, HTML review, and LLM adapters. | PR #30 / `38b97e9`; `search_request.validate_search_request()` is enforced by core `execute_search` after transport normalization. | Cross-entry-point validation, normalization failure, unsupported option, CLI exit, HTML block, and LLM adapter tests in `test_search_execution` and `test_llm_search_tool_api`. | Does not block current use. Transport schemas intentionally differ, but semantic execution is shared. |
 | M4 | **Resolved.** Legacy face search could load/score an unbounded eligible population. | PR #31 / `82ab626`; face repository counts first, uses a 50,000 threshold, enforces a 10,000 hard candidate cap, and selects deterministically by file ID. | `test_face_search`: count-only estimate, threshold, cap despite acknowledgement, deterministic selection, limit/cap, API and review tests. | Does not block current bounded face search. Results are explicitly non-exhaustive when the pool is truncated. |
 | M5 | **Unresolved.** Repeated capability inspection performs avoidable full schema/count work. | Current `search_capabilities.py`: every `get_search_capability()` rebuilds `search_capability_registry()`, which inspects schema, PRAGMA columns/indexes, and runs `COUNT(*)` for referenced tables. No cache or request-scoped snapshot is present. | Capability tests prove correctness and deterministic shape, not repeated-inspection cost. | Performance/latency risk; does not alter correctness or read-only safety. Add measured request-scoped caching or a safe invalidation strategy in a later performance PR. |
@@ -184,7 +177,7 @@ A future temporary-anchor workflow should:
 
 This path performs no production SQLite registration, source-file write, metadata write, original-image publication, or unrestricted filesystem access. Temporary evidence is not authoritative library evidence and must not survive its reviewed retention policy.
 
-Similarity thresholds require evidence-specific calibration. A value such as `min_similarity=0.85` is valid only after the stored model's cosine/score distribution, normalization, and intended semantics have been verified against local examples. Finding four different people additionally depends on fixing M2 so diversification uses truthful person/identity evidence rather than file identity. No image-anchor workflow infers race, ethnicity, identity, age, nationality, or another sensitive trait from pixels.
+Similarity thresholds require evidence-specific calibration. A value such as `min_similarity=0.85` is valid only after the stored model's cosine/score distribution, normalization, and intended semantics have been verified against local examples. The corrected Track A person diversification uses only confirmed canonical person links; it never substitutes file IDs, folder names, or pixel-inferred traits. An unassigned result remains explicitly uncertain, so a request for four different people is guaranteed only when four returned results have distinct confirmed identities. No image-anchor workflow infers race, ethnicity, identity, age, nationality, or another sensitive trait from pixels.
 
 ## Future Person, Folder, Group, And File Metadata
 
@@ -263,14 +256,13 @@ SQLite should eventually store resolved effective metadata and provenance for fa
 
 ### Ordered Next-PR Sequence
 
-1. Fix M2 offset handling and truthful person-diversification behavior.
-2. Expose bounded existing-file face search through the sanitized read-only LLM tool using explicit `file_id` anchors.
-3. Add exact-hash resolution for temporary uploaded copies of existing processed files.
-4. Add temporary external-image anchor processing with compatible models and TTL cleanup.
-5. Design and fixture-test the hierarchical person/folder/group/file manifest resolver.
-6. Add dry-run metadata resolution and ingestion.
-7. Add controlled group tagging and file overrides through the API/UI.
-8. Add compatible text/image semantic search and caption enrichment later.
+1. Expose bounded existing-file face search through the sanitized read-only LLM tool using explicit `file_id` anchors.
+2. Add exact-hash resolution for temporary uploaded copies of existing processed files.
+3. Add temporary external-image anchor processing with compatible models and TTL cleanup.
+4. Design and fixture-test the hierarchical person/folder/group/file manifest resolver.
+5. Add dry-run metadata resolution and ingestion.
+6. Add controlled group tagging and file overrides through the API/UI.
+7. Add compatible text/image semantic search and caption enrichment later.
 
 Keep each item independently reviewed. In particular, do not combine temporary upload/model execution with metadata writes or production registration.
 
@@ -331,6 +323,6 @@ KoboldCpp may already act as a replaceable model backend behind a compatible Ope
 
 ## Recommended Next PR
 
-After the supported Python 3.11 baseline correction merges, create exactly one small corrective PR: **Fix M2 offset handling and truthful person diversification**.
+Create exactly one small product PR: **Expose bounded existing-file face search through the sanitized read-only LLM tool using explicit `file_id` anchors**.
 
-Honor the full similarity and label-propagation result window, and either diversify through proven person/identity evidence or reject/rename semantics that cannot truthfully provide different people. Do not combine M2 with image uploads, model execution, metadata schemas, UI work, or relocation changes.
+Reuse only valid stored face evidence for the selected library file, preserve estimate-first caps and the three-operation tool surface, and keep the response path-redacted. Do not combine it with uploads, external-image model execution, metadata schemas, UI work, or relocation changes.

@@ -48,12 +48,14 @@ SEARCH_HARD_CAPS = {
     "large_search_threshold_default": 50_000,
 }
 
-BODY_CROP_RESULT_WINDOW_CONTRACT = {
+BOUNDED_RESULT_WINDOW_CONTRACT = {
     "requested_window": "offset + limit",
     "effective_candidate_cap": "candidate_limit when supplied, otherwise hard_caps.candidate_limit",
-    "impossible_window_behavior": "blocked before body-crop result rows are fetched",
+    "impossible_window_behavior": "blocked before candidate scoring or result-row fetching",
     "estimate_only_behavior": "candidate sizing only; impossible windows report would_run=false",
 }
+
+BODY_CROP_RESULT_WINDOW_CONTRACT = dict(BOUNDED_RESULT_WINDOW_CONTRACT)
 
 EXECUTION_MODES = (
     "global_image_similarity_search",
@@ -88,6 +90,22 @@ SIMILARITY_EXECUTION_MODES = frozenset(
         "global_image_similarity_search",
         "outfit_similarity_search",
         "setting_similarity_search",
+    }
+)
+
+BOUNDED_RESULT_WINDOW_MODES = frozenset(
+    {
+        *SIMILARITY_EXECUTION_MODES,
+        "body_crop_candidate_search",
+        "label_propagation_queue",
+    }
+)
+
+PERSON_DIVERSIFICATION_MODES = frozenset(
+    {
+        *SIMILARITY_EXECUTION_MODES,
+        "body_crop_candidate_search",
+        "label_propagation_queue",
     }
 )
 
@@ -275,7 +293,7 @@ def evaluate_capability(spec: CapabilitySpec, inventory: SchemaInventory) -> dic
         "safety_notes": list(spec.safety_notes),
         "example_api_usage": spec.example_api_usage,
         "example_query": spec.example_query,
-        "request_contract": capability_request_contract(spec),
+        "request_contract": capability_request_contract(spec, inventory),
         "recommended_next_data_run": spec.recommended_next_data_run if missing_requirements or status == STATUS_PARTIAL else None,
     }
 
@@ -388,6 +406,7 @@ def search_request_contract() -> dict[str, Any]:
             "candidate_limit_is_separate": True,
         },
         "body_crop_result_window": dict(BODY_CROP_RESULT_WINDOW_CONTRACT),
+        "bounded_result_window": dict(BOUNDED_RESULT_WINDOW_CONTRACT),
         "read_only": True,
         "database_written": False,
         "criteria_notes": [
@@ -397,7 +416,10 @@ def search_request_contract() -> dict[str, Any]:
     }
 
 
-def capability_request_contract(spec: CapabilitySpec) -> dict[str, Any]:
+def capability_request_contract(
+    spec: CapabilitySpec,
+    inventory: SchemaInventory | None = None,
+) -> dict[str, Any]:
     mode_options = tuple(dict.fromkeys((*COMMON_REQUEST_OPTIONS, *MODE_REQUEST_OPTIONS.get(spec.id, ()))))
     anchor_required = spec.id in SIMILARITY_EXECUTION_MODES
     execution_supported = spec.id in EXECUTION_MODE_SET
@@ -413,14 +435,47 @@ def capability_request_contract(spec: CapabilitySpec) -> dict[str, Any]:
         },
         "execution_supported": execution_supported,
         "can_estimate_without_scoring": spec.id in ESTIMATABLE_EXECUTION_MODES,
+        "supports_offset": spec.id in EXECUTION_MODE_SET,
         "supports_large_search_preflight": spec.id in EXECUTION_MODE_SET,
         "requires_candidate_limit": spec.id in SIMILARITY_EXECUTION_MODES or spec.id == "label_propagation_queue",
         "hard_caps": dict(SEARCH_HARD_CAPS),
         "read_only": True,
     }
+    if spec.id in BOUNDED_RESULT_WINDOW_MODES:
+        contract["bounded_result_window"] = dict(BOUNDED_RESULT_WINDOW_CONTRACT)
     if spec.id == "body_crop_candidate_search":
         contract["body_crop_result_window"] = dict(BODY_CROP_RESULT_WINDOW_CONTRACT)
+    if spec.id in PERSON_DIVERSIFICATION_MODES:
+        contract["person_diversification"] = _person_diversification_contract(inventory)
     return contract
+
+
+def _person_diversification_contract(inventory: SchemaInventory | None) -> dict[str, Any]:
+    required = {
+        "identities": {"identity_id", "identity_type", "canonical_label"},
+        "file_identity_links": {"file_id", "identity_id", "link_type", "source"},
+    }
+    missing: list[str] = []
+    if inventory is not None:
+        for name, columns in required.items():
+            obj = inventory.get(name)
+            if obj is None:
+                missing.append(f"missing object: {name}")
+                continue
+            missing.extend(f"missing column: {name}.{column}" for column in sorted(columns - set(obj.columns)))
+    availability = "profile_evidence_dependent" if inventory is None or not missing else "unavailable"
+    return {
+        "supported": True,
+        "availability": availability,
+        "required_evidence": "Confirmed file-to-canonical-person identity links already stored by the library.",
+        "confirmed_link_policy": "A link is confirmed when its source is manual or its link type is confirmed.",
+        "unknown_policy": "At most one unassigned result may be returned, with partial status and a warning.",
+        "unavailable_reason": (
+            None
+            if not missing
+            else "Canonical person identity tables or required identity-link fields are unavailable in this profile."
+        ),
+    }
 
 
 def _execution_state(search_id: str, status: str) -> str:
