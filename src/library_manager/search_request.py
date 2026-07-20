@@ -34,20 +34,20 @@ TRANSPORT_REQUEST_FIELDS = frozenset(
 class SearchRequestCommon(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    search_id: str | None = None
-    search_mode: str | None = None
+    search_id: str | None = Field(default=None, description="Callable search identifier. Use the same value as search_mode when both are supplied.")
+    search_mode: str | None = Field(default=None, description="Callable search identifier alias. Use the same value as search_id when both are supplied.")
     anchor_file_id: int | None = None
-    root_id: str | None = None
-    root_ids: list[str] = Field(default_factory=list)
-    path_filter: str | None = None
-    folder_filter: str | None = None
+    root_id: str | None = Field(default=None, description="Durable logical root ID; never a physical filesystem path.")
+    root_ids: list[str] = Field(default_factory=list, description="Durable logical root IDs; never physical filesystem paths.")
+    path_filter: str | None = Field(default=None, description="Root-relative path criterion. Absolute paths, file URIs, and traversal are not accepted by the tool boundary.")
+    folder_filter: str | None = Field(default=None, description="Folder-name or root-relative folder criterion for narrowing the candidate pool.")
     include_tags: list[str] = Field(default_factory=list)
     include_all_tags: list[str] = Field(default_factory=list)
     include_any_tags: list[str] = Field(default_factory=list)
     exclude_tags: list[str] = Field(default_factory=list)
-    limit: int = Field(default=DEFAULT_LIMIT, ge=1, le=MAX_LIMIT)
+    limit: int = Field(default=DEFAULT_LIMIT, ge=1, le=MAX_LIMIT, description="Maximum result rows to return after bounded execution.")
     offset: int = Field(default=0, ge=0)
-    candidate_limit: int | None = Field(default=None, ge=1, le=MAX_CANDIDATE_LIMIT)
+    candidate_limit: int | None = Field(default=None, ge=1, le=MAX_CANDIDATE_LIMIT, description="Maximum candidate rows eligible for bounded scoring; this is not an allow-large-search override.")
     min_similarity: float | None = Field(default=None, ge=-1.0, le=1.0)
     max_similarity: float | None = Field(default=None, ge=-1.0, le=1.0)
     min_score: float | None = None
@@ -134,14 +134,35 @@ class SearchExecuteBody(SearchRequestBase):
 
 
 class LibrarySearchEstimateBody(SearchRequestCommon):
-    large_search_threshold: int | None = Field(default=None, ge=0, le=DEFAULT_LARGE_SEARCH_THRESHOLD)
+    large_search_threshold: int | None = Field(
+        default=None,
+        ge=0,
+        le=DEFAULT_LARGE_SEARCH_THRESHOLD,
+        description="Optional stricter preflight threshold. Estimate counts candidates and does not execute scoring.",
+    )
 
 
 class LibrarySearchExecuteSmallBody(SearchRequestCommon):
-    large_search_threshold: int | None = Field(default=None, ge=0, le=DEFAULT_LARGE_SEARCH_THRESHOLD)
-    limit: int = Field(default=DEFAULT_LIMIT, ge=1, le=25)
-    candidate_limit: int | None = Field(default=None, ge=1, le=1000)
-    preview: bool = False
+    large_search_threshold: int | None = Field(
+        default=None,
+        ge=0,
+        le=DEFAULT_LARGE_SEARCH_THRESHOLD,
+        description="Optional stricter estimate-first threshold. The tool never enables allow_large_search.",
+    )
+    limit: int = Field(default=DEFAULT_LIMIT, ge=1, le=25, description="Maximum returned rows for this bounded execution; hard-capped at 25.")
+    candidate_limit: int | None = Field(
+        default=None,
+        ge=1,
+        le=1000,
+        description="Maximum candidate rows for bounded execution; hard-capped at 1000 and never bypasses estimate-first safety.",
+    )
+    preview: bool = Field(
+        default=False,
+        description=(
+            "Request a temporary loopback-only HTML review with derivative JPEG thumbnails. "
+            "Preview status and data.review_url are returned inside the response envelope's data object."
+        ),
+    )
 
 
 @dataclass(frozen=True)
