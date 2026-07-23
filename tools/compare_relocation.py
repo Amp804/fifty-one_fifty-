@@ -150,20 +150,30 @@ def main(argv: list[str] | None = None) -> int:
         overwrite_checkpoint=args.overwrite_checkpoint,
     )
     artifact_paths: list[Path] = []
+    artifact_file_paths: list[Path] = []
+    artifact_directory_paths: list[Path] = []
     if output_directory is not None:
+        manifest_path = output_directory / "relocation_comparison.json"
+        markdown_path = output_directory / "relocation_comparison.md"
         artifact_paths.extend(
             (
                 output_directory,
-                output_directory / "relocation_comparison.json",
-                output_directory / "relocation_comparison.md",
+                manifest_path,
+                markdown_path,
             )
         )
+        artifact_file_paths.extend((manifest_path, markdown_path))
+        artifact_directory_paths.append(output_directory)
+    if hash_options.checkpoint_path is not None:
+        artifact_file_paths.append(hash_options.checkpoint_path)
     request = RelocationComparisonRequest(
         source_root=Path(args.source),
         destination_root=Path(args.destination),
         inventory_limit=None if args.complete_inventory else args.inventory_limit,
         hash_options=hash_options,
         artifact_paths=tuple(artifact_paths),
+        artifact_file_paths=tuple(artifact_file_paths),
+        artifact_directory_paths=tuple(artifact_directory_paths),
     )
     try:
         normalized_request = request.normalized()
@@ -174,6 +184,8 @@ def main(argv: list[str] | None = None) -> int:
             normalized_request.source_root,
             normalized_request.destination_root,
             artifact_paths=preflight_artifacts,
+            artifact_file_paths=normalized_request.artifact_file_paths,
+            artifact_directory_paths=normalized_request.artifact_directory_paths,
         )
         if not path_validation["safe"]:
             result = compare_relocation_trees(normalized_request, repository_root=REPO_ROOT)
@@ -204,6 +216,8 @@ def main(argv: list[str] | None = None) -> int:
             logical_root_mappings=mappings,
             hash_options=normalized_request.hash_options,
             artifact_paths=normalized_request.artifact_paths,
+            artifact_file_paths=normalized_request.artifact_file_paths,
+            artifact_directory_paths=normalized_request.artifact_directory_paths,
         )
         result = compare_relocation_trees(
             request,

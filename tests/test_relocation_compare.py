@@ -298,6 +298,152 @@ class RelocationComparisonTests(unittest.TestCase):
         self.assertFalse(result["source_files_written"])
         self.assertFalse(result["destination_files_written"])
 
+    def test_artifact_file_collisions_block_before_scan_hash_or_writes(self) -> None:
+        output = self.workspace / "not-created" / "reports"
+        manifest = output / "relocation_comparison.json"
+        checkpoint = output / "unused" / ".." / "relocation_comparison.json"
+        with mock.patch("library_manager.relocation_compare.os.scandir") as scanned, mock.patch(
+            "library_manager.relocation_compare._sha256_stable_file"
+        ) as hashed:
+            result = compare_relocation_trees(
+                RelocationComparisonRequest(
+                    self.source,
+                    self.destination,
+                    inventory_limit=None,
+                    hash_options=HashVerificationOptions(
+                        mode="source-destination",
+                        limit=1,
+                        checkpoint_path=checkpoint,
+                    ),
+                    artifact_paths=(output, manifest),
+                    artifact_file_paths=(manifest, checkpoint),
+                    artifact_directory_paths=(output,),
+                )
+            )
+
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["completion_status"], "blocked")
+        self.assertFalse(result["files_written"])
+        self.assertFalse(result["artifacts"]["checkpoint_written"])
+        self.assertEqual(result["artifacts"]["artifact_files_written"], 0)
+        self.assertFalse(output.parent.exists())
+        scanned.assert_not_called()
+        hashed.assert_not_called()
+
+    def test_artifact_file_target_cannot_equal_output_directory(self) -> None:
+        output = self.workspace / "not-created" / "reports"
+        result = compare_relocation_trees(
+            RelocationComparisonRequest(
+                self.source,
+                self.destination,
+                inventory_limit=None,
+                artifact_paths=(output,),
+                artifact_file_paths=(output,),
+                artifact_directory_paths=(output,),
+            )
+        )
+        self.assertEqual(result["status"], "blocked")
+        self.assertFalse(output.parent.exists())
+
+    def test_artifact_file_ancestor_of_output_directory_blocks_before_scan_hash_or_writes(self) -> None:
+        checkpoint = self.workspace / "not-created" / "artifact"
+        output = checkpoint / "reports"
+        manifest = output / "relocation_comparison.json"
+        with mock.patch("library_manager.relocation_compare.os.scandir") as scanned, mock.patch(
+            "library_manager.relocation_compare._sha256_stable_file"
+        ) as hashed:
+            result = compare_relocation_trees(
+                RelocationComparisonRequest(
+                    self.source,
+                    self.destination,
+                    inventory_limit=None,
+                    hash_options=HashVerificationOptions(
+                        mode="source-destination",
+                        limit=1,
+                        checkpoint_path=checkpoint,
+                    ),
+                    artifact_paths=(output, manifest),
+                    artifact_file_paths=(manifest, checkpoint),
+                    artifact_directory_paths=(output,),
+                )
+            )
+
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["completion_status"], "blocked")
+        self.assertFalse(result["files_written"])
+        self.assertFalse(result["artifacts"]["checkpoint_written"])
+        self.assertEqual(result["artifacts"]["artifact_files_written"], 0)
+        self.assertFalse(checkpoint.exists())
+        self.assertFalse(output.exists())
+        scanned.assert_not_called()
+        hashed.assert_not_called()
+
+    def test_normalized_artifact_file_ancestor_of_output_directory_is_blocked(self) -> None:
+        checkpoint = self.workspace / "not-created" / "artifact"
+        output = checkpoint / "nested" / ".." / "reports"
+        result = compare_relocation_trees(
+            RelocationComparisonRequest(
+                self.source,
+                self.destination,
+                inventory_limit=None,
+                artifact_paths=(output,),
+                artifact_file_paths=(checkpoint,),
+                artifact_directory_paths=(output,),
+            )
+        )
+        self.assertEqual(result["status"], "blocked")
+        self.assertFalse(checkpoint.exists())
+
+    def test_output_directory_ancestor_of_distinct_artifact_files_is_allowed(self) -> None:
+        output = self.workspace / "external" / "reports"
+        checkpoint = output / "checkpoint.json"
+        manifest = output / "relocation_comparison.json"
+        markdown = output / "relocation_comparison.md"
+        relocation_compare.validate_distinct_artifact_targets(
+            (checkpoint, manifest, markdown),
+            directory_paths=(output,),
+        )
+        self.assertFalse(output.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows case-alias coverage")
+    def test_case_alias_artifact_file_ancestor_of_output_directory_is_blocked(self) -> None:
+        output = self.workspace / "not-created" / "Reports"
+        checkpoint = Path(str(output.parent).swapcase())
+        result = compare_relocation_trees(
+            RelocationComparisonRequest(
+                self.source,
+                self.destination,
+                inventory_limit=None,
+                artifact_paths=(output,),
+                artifact_file_paths=(checkpoint,),
+                artifact_directory_paths=(output,),
+            )
+        )
+        self.assertEqual(result["status"], "blocked")
+        self.assertFalse(output.parent.exists())
+
+    def test_existing_hardlink_artifact_aliases_are_blocked(self) -> None:
+        artifact_root = self.workspace / "artifacts"
+        artifact_root.mkdir()
+        first = artifact_root / "first.json"
+        second = artifact_root / "second.json"
+        first.write_text("sentinel", encoding="utf-8")
+        try:
+            os.link(first, second)
+        except OSError:
+            self.skipTest("Hard-link creation is unavailable")
+        result = compare_relocation_trees(
+            RelocationComparisonRequest(
+                self.source,
+                self.destination,
+                inventory_limit=None,
+                artifact_paths=(first, second),
+                artifact_file_paths=(first, second),
+            )
+        )
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(first.read_text(encoding="utf-8"), "sentinel")
+
     def test_permission_error_is_partial_and_reported(self) -> None:
         self._write_pair("one.jpg", b"one")
         original = os.scandir
@@ -1071,6 +1217,118 @@ class RelocationComparisonTests(unittest.TestCase):
         self.assertTrue(
             any("FULL ELIGIBLE CONTENT COVERAGE" in warning for warning in payload["warnings"])
         )
+
+    def test_cli_blocks_checkpoint_report_collisions_without_artifacts_or_config_access(self) -> None:
+        self._write_pair("a.jpg", b"a")
+        tool = Path(__file__).resolve().parents[1] / "tools" / "compare_relocation.py"
+        invalid_config = self.workspace / "must-not-be-read.json"
+        invalid_config.write_text("{not valid json", encoding="utf-8")
+        environment = {**os.environ, "LIBRARY_MANAGER_CONFIG": str(invalid_config)}
+        cases = (
+            "relocation_comparison.json",
+            "relocation_comparison.md",
+            str(Path("nested") / ".." / "relocation_comparison.json"),
+            str(Path("nested") / ".." / "relocation_comparison.md"),
+        )
+        if os.name == "nt":
+            cases += ("RELOCATION_COMPARISON.JSON", "RELOCATION_COMPARISON.MD")
+        for index, relative_checkpoint in enumerate(cases):
+            output = self.workspace / f"collision-{index}" / "reports"
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    str(tool),
+                    "--source",
+                    str(self.source),
+                    "--destination",
+                    str(self.destination),
+                    "--complete-inventory",
+                    "--profile",
+                    "none",
+                    "--hash-mode",
+                    "source-destination",
+                    "--hash-limit",
+                    "1",
+                    "--checkpoint",
+                    str(output / relative_checkpoint),
+                    "--output-dir",
+                    str(output),
+                    "--overwrite-output",
+                    "--summary",
+                ],
+                capture_output=True,
+                text=True,
+                env=environment,
+            )
+            with self.subTest(checkpoint=relative_checkpoint):
+                self.assertEqual(completed.returncode, 5, completed.stderr)
+                payload = json.loads(completed.stdout)
+                self.assertEqual(payload["status"], "blocked")
+                self.assertFalse(payload["files_written"])
+                self.assertFalse(payload["artifacts"]["checkpoint_written"])
+                self.assertEqual(payload["artifacts"]["artifact_files_written"], 0)
+                self.assertFalse(output.parent.exists())
+
+    def test_cli_blocks_checkpoint_ancestor_of_output_directory_without_config_access(self) -> None:
+        self._write_pair("a.jpg", b"a")
+        tool = Path(__file__).resolve().parents[1] / "tools" / "compare_relocation.py"
+        invalid_config = self.workspace / "must-not-be-read.json"
+        invalid_config.write_text("{not valid json", encoding="utf-8")
+        output = self.workspace / "not-created" / "artifact" / "reports"
+        checkpoint = output.parent
+        completed = subprocess.run(
+            [
+                sys.executable,
+                str(tool),
+                "--source",
+                str(self.source),
+                "--destination",
+                str(self.destination),
+                "--complete-inventory",
+                "--profile",
+                "none",
+                "--hash-mode",
+                "source-destination",
+                "--hash-limit",
+                "1",
+                "--checkpoint",
+                str(checkpoint),
+                "--output-dir",
+                str(output),
+                "--summary",
+            ],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "LIBRARY_MANAGER_CONFIG": str(invalid_config)},
+        )
+        payload = json.loads(completed.stdout)
+
+        self.assertEqual(completed.returncode, 5, completed.stderr)
+        self.assertEqual(payload["status"], "blocked")
+        self.assertFalse(payload["comparison_complete"])
+        self.assertFalse(payload["files_written"])
+        self.assertFalse(payload["artifacts"]["checkpoint_written"])
+        self.assertEqual(payload["artifacts"]["artifact_files_written"], 0)
+        self.assertFalse(checkpoint.exists())
+        self.assertFalse(output.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows case-alias coverage")
+    def test_case_alias_artifact_files_block_before_parent_creation(self) -> None:
+        output = self.workspace / "not-created" / "reports"
+        manifest = output / "relocation_comparison.json"
+        alias = Path(str(manifest).swapcase())
+        result = compare_relocation_trees(
+            RelocationComparisonRequest(
+                self.source,
+                self.destination,
+                inventory_limit=None,
+                artifact_paths=(output, manifest, alias),
+                artifact_file_paths=(manifest, alias),
+                artifact_directory_paths=(output,),
+            )
+        )
+        self.assertEqual(result["status"], "blocked")
+        self.assertFalse(output.parent.exists())
 
     def _compare(
         self,

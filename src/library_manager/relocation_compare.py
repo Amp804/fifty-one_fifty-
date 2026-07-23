@@ -110,6 +110,8 @@ class RelocationComparisonRequest:
     logical_root_mappings: tuple[LogicalRootMapping, ...] = ()
     hash_options: HashVerificationOptions = field(default_factory=HashVerificationOptions)
     artifact_paths: tuple[Path, ...] = ()
+    artifact_file_paths: tuple[Path, ...] = ()
+    artifact_directory_paths: tuple[Path, ...] = ()
 
     def normalized(self) -> RelocationComparisonRequest:
         limit = None if self.inventory_limit is None else int(self.inventory_limit)
@@ -134,6 +136,12 @@ class RelocationComparisonRequest:
             logical_root_mappings=mappings,
             hash_options=hash_options,
             artifact_paths=tuple(_absolute_artifact_path(path) for path in self.artifact_paths),
+            artifact_file_paths=tuple(
+                _absolute_artifact_path(path) for path in self.artifact_file_paths
+            ),
+            artifact_directory_paths=tuple(
+                _absolute_artifact_path(path) for path in self.artifact_directory_paths
+            ),
         )
 
 
@@ -279,6 +287,8 @@ def validate_comparison_paths(
     destination_root: Path,
     *,
     artifact_paths: Sequence[Path] = (),
+    artifact_file_paths: Sequence[Path] = (),
+    artifact_directory_paths: Sequence[Path] = (),
 ) -> dict[str, Any]:
     """Validate roots and artifact locations without enumerating either tree."""
     source_safety = inspect_comparison_root(source_root)
@@ -310,6 +320,14 @@ def validate_comparison_paths(
                 )
             except RelocationComparisonError as exc:
                 blocked_reasons.append(str(exc))
+    if not blocked_reasons:
+        try:
+            validate_distinct_artifact_targets(
+                artifact_file_paths,
+                directory_paths=artifact_directory_paths,
+            )
+        except RelocationComparisonError as exc:
+            blocked_reasons.append(str(exc))
     return {
         "safe": not blocked_reasons,
         "blocked_reasons": blocked_reasons,
@@ -337,6 +355,8 @@ def compare_relocation_trees(
         normalized.source_root,
         normalized.destination_root,
         artifact_paths=artifact_paths,
+        artifact_file_paths=normalized.artifact_file_paths,
+        artifact_directory_paths=normalized.artifact_directory_paths,
     )
     source_safety = path_validation["source"]
     destination_safety = path_validation["destination"]
@@ -620,13 +640,22 @@ def write_comparison_reports(
     validate_external_artifact_path(directory, source_root, destination_root)
     validate_external_artifact_path(manifest_path, source_root, destination_root)
     validate_external_artifact_path(markdown_path, source_root, destination_root)
+    checkpoint_path = (result.get("hash_verification") or {}).get("checkpoint_path")
+    validate_distinct_artifact_targets(
+        [
+            manifest_path,
+            markdown_path,
+            *([Path(str(checkpoint_path))] if checkpoint_path else []),
+        ],
+        directory_paths=(directory,),
+    )
     if not overwrite and (manifest_path.exists() or markdown_path.exists()):
         raise FileExistsError("Relocation comparison report already exists; choose a new directory or explicitly overwrite.")
     prior_artifact_count = int((result.get("artifacts") or {}).get("artifact_files_written") or 0)
     result["artifacts"] = {
         "manifest_path": str(manifest_path),
         "markdown_path": str(markdown_path),
-        "checkpoint_path": (result.get("hash_verification") or {}).get("checkpoint_path"),
+        "checkpoint_path": checkpoint_path,
         "checkpoint_written": bool((result.get("hash_verification") or {}).get("checkpoint_written")),
         "artifact_files_written": prior_artifact_count + 2,
         "ordinary_files_written": False,
@@ -1537,6 +1566,81 @@ def validate_external_artifact_path(
         if _path_is_equal_or_beneath(projected, root):
             raise RelocationComparisonError("Artifact target resolves into a comparison tree.")
     return candidate
+
+
+def validate_distinct_artifact_targets(
+    file_paths: Sequence[Path | str],
+    *,
+    directory_paths: Sequence[Path | str] = (),
+) -> None:
+    """Reject colliding files and files that would obstruct an artifact directory."""
+    files = [_absolute_artifact_path(path) for path in file_paths]
+    directories = [_absolute_artifact_path(path) for path in directory_paths]
+    for index, first in enumerate(files):
+        for second in files[index + 1 :]:
+            if _artifact_targets_alias(first, second):
+                raise RelocationComparisonError(
+                    "Artifact file targets must be distinct and must not alias each other."
+                )
+        for directory in directories:
+            if _artifact_file_obstructs_directory(first, directory):
+                raise RelocationComparisonError(
+                    "Artifact file targets must not equal or contain an output-directory target."
+                )
+
+
+def _artifact_targets_alias(first: Path, second: Path) -> bool:
+    if _path_is_equal_or_beneath(first, second) and _path_is_equal_or_beneath(second, first):
+        return True
+    first_projected = _projected_artifact_path(first)
+    second_projected = _projected_artifact_path(second)
+    if _path_is_equal_or_beneath(first_projected, second_projected) and _path_is_equal_or_beneath(
+        second_projected, first_projected
+    ):
+        return True
+    try:
+        first_stat = os.lstat(first)
+        second_stat = os.lstat(second)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except (PermissionError, OSError) as exc:
+        raise RelocationComparisonError(
+            f"Artifact target identity could not be proven: {type(exc).__name__}."
+        ) from exc
+    return _same_filesystem_identity(first_stat, second_stat)
+
+
+def _artifact_file_obstructs_directory(file_path: Path, directory_path: Path) -> bool:
+    """Return whether a file target equals or is an ancestor of a directory target."""
+    if _artifact_targets_alias(file_path, directory_path):
+        return True
+    if _path_is_equal_or_beneath(directory_path, file_path):
+        return True
+    return _path_is_equal_or_beneath(
+        _projected_artifact_path(directory_path),
+        _projected_artifact_path(file_path),
+    )
+
+
+def _projected_artifact_path(path: Path) -> Path:
+    candidate = _absolute_artifact_path(path)
+    deepest_existing: Path | None = None
+    for component in _path_components(candidate):
+        try:
+            os.lstat(component)
+        except (FileNotFoundError, NotADirectoryError):
+            break
+        except (PermissionError, OSError) as exc:
+            raise RelocationComparisonError(
+                f"Artifact path identity could not be proven: {type(exc).__name__}."
+            ) from exc
+        deepest_existing = component
+    if deepest_existing is None:
+        return candidate
+    try:
+        return deepest_existing.resolve(strict=True).joinpath(candidate.relative_to(deepest_existing))
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise RelocationComparisonError("Artifact path identity could not be proven.") from exc
 
 
 def _path_is_equal_or_beneath(path: Path, parent: Path) -> bool:
