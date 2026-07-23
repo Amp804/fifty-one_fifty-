@@ -49,6 +49,8 @@ Validation is clearly marked as sampled, capped, incomplete, or blocked when a l
 
 Single-root destination validation is the supported contract in this PR. Multi-root plan inventories are still allowed, but destination validation for a copied tree must target one logical root at a time.
 
+For complete physical source/destination inventory, unexpected/unregistered file accounting, reparse-safe traversal, and resumable hash batches, use the separate read-only comparator documented in `docs/RELOCATION_COMPARATOR.md`. The comparator does not change this preflight API or add apply/cutover behavior.
+
 ## CLI
 
 ```powershell
