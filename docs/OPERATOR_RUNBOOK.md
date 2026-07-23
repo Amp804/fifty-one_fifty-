@@ -277,6 +277,26 @@ Use validation only when a copied destination already exists:
 
 Do not infer destination paths implicitly. Saved scan profiles, saved search presets, and UI settings are deferred to a later PR and should remain machine-local.
 
+### Read-only physical relocation comparison
+
+Use the separate comparator when an already-copied destination must be checked for physical source-only/destination-only files, type/size differences, registered/unregistered coverage, or unsafe reparse traversal. Start bounded:
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path .\src).Path
+py -3.11 tools\compare_relocation.py `
+  --source "G:\photo_data\working_sets" `
+  --destination "K:\photo_data\working_sets" `
+  --inventory-limit 250 `
+  --profile production `
+  --summary
+```
+
+Complete inventory and all hashing require separate explicit flags. Source and destination must be distinct non-overlapping trees. Reports/checkpoints are accepted only at explicit reparse-free paths outside both trees, and existing artifacts are not overwritten implicitly. Checkpoint resume rehashes prior completed candidates before trusting them. See `docs/RELOCATION_COMPARATOR.md` before using `--complete-inventory`, any hash mode, or `--hash-all`.
+
+Comparator output remains analysis-only: `apply_enabled=false`, `read_only=true`, and `database_written=false`. It does not make root cutover, rollback, or deletion of the source safe.
+
+CLI exit codes are `0` clean requested scope, `2` usage, `3` differences, `4` partial/incomplete, `5` blocked safety validation, and `6` operational failure. A successful bounded hash sample may exit `0`, but `selection_complete=false` and the prominent coverage warning still mean the full eligible population was not hashed.
+
 ## Add new images
 
 The supported sequence is:

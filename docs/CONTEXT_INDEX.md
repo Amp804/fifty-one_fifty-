@@ -29,6 +29,7 @@ For continuity, audit status, current safety boundaries, and the prioritized roa
 - `docs/PROVIDER_ARCHITECTURE.md`: provider-neutral local/cloud model adapter rules.
 - `docs/RELOCATION_ARCHITECTURE.md`: relocation-safe contracts and fixture behavior.
 - `docs/RELOCATION_PREFLIGHT.md`: read-only relocation inventory, proposed destination mapping, and destination validation commands.
+- `docs/RELOCATION_COMPARATOR.md`: complete-or-explicitly-bounded physical tree comparison, disjoint-root/external-artifact validation, detected-reparse and identity-change rejection, query-only registration coverage, and resumable SHA-256 verification.
 - `docs/FIFTYONE_PHASE_2.md`: read-only FiftyOne plugin scaffold status.
 - `docs/BUILD_AND_DISTRIBUTION.md`: GitHub Actions CI, portable Windows artifact, and packaging safety.
 - `docs/ROOT_CONFIGURATION.md`: external local config and stable logical root operations.
