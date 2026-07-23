@@ -181,10 +181,10 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True, default=str))
             return EXIT_BLOCKED
 
-        config = load_config()
         db = None
         mappings = ()
         if args.db_path or args.profile != "none":
+            config = load_config()
             db_path = Path(args.db_path) if args.db_path else (
                 config.database.production_path
                 if args.profile == "production"

@@ -936,6 +936,12 @@ class RelocationComparisonTests(unittest.TestCase):
     def test_cli_requires_explicit_inventory_scope_and_runs_read_only_summary(self) -> None:
         self._write_pair("one.jpg", b"one")
         tool = Path(__file__).resolve().parents[1] / "tools" / "compare_relocation.py"
+        invalid_config = self.workspace / "must-not-be-read.json"
+        invalid_config.write_text("{not valid json", encoding="utf-8")
+        profile_free_environment = {
+            **os.environ,
+            "LIBRARY_MANAGER_CONFIG": str(invalid_config),
+        }
         missing_scope = subprocess.run(
             [
                 sys.executable,
@@ -947,6 +953,7 @@ class RelocationComparisonTests(unittest.TestCase):
             ],
             capture_output=True,
             text=True,
+            env=profile_free_environment,
         )
         completed = subprocess.run(
             [
@@ -962,6 +969,7 @@ class RelocationComparisonTests(unittest.TestCase):
             capture_output=True,
             text=True,
             check=True,
+            env=profile_free_environment,
         )
         payload = json.loads(completed.stdout)
 
