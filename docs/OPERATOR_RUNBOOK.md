@@ -291,9 +291,11 @@ py -3.11 tools\compare_relocation.py `
   --summary
 ```
 
-Complete inventory and all hashing require separate explicit flags. Reports/checkpoints are written only to supplied paths, and existing artifacts are not overwritten implicitly. See `docs/RELOCATION_COMPARATOR.md` before using `--complete-inventory`, any hash mode, or `--hash-all`.
+Complete inventory and all hashing require separate explicit flags. Source and destination must be distinct non-overlapping trees. Reports/checkpoints are accepted only at explicit reparse-free paths outside both trees, and existing artifacts are not overwritten implicitly. Checkpoint resume rehashes prior completed candidates before trusting them. See `docs/RELOCATION_COMPARATOR.md` before using `--complete-inventory`, any hash mode, or `--hash-all`.
 
 Comparator output remains analysis-only: `apply_enabled=false`, `read_only=true`, and `database_written=false`. It does not make root cutover, rollback, or deletion of the source safe.
+
+CLI exit codes are `0` clean requested scope, `2` usage, `3` differences, `4` partial/incomplete, `5` blocked safety validation, and `6` operational failure. A successful bounded hash sample may exit `0`, but `selection_complete=false` and the prominent coverage warning still mean the full eligible population was not hashed.
 
 ## Add new images
 

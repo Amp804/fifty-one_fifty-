@@ -16,12 +16,19 @@ from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.relocation_compare import (
     DEFAULT_HASH_BATCH_SIZE,
     HashVerificationOptions,
-    RelocationComparisonError,
     RelocationComparisonRequest,
     compare_relocation_trees,
     derive_logical_root_mappings,
+    validate_comparison_paths,
     write_comparison_reports,
 )
+
+EXIT_CLEAN = 0
+EXIT_USAGE = 2
+EXIT_DIFFERENCES = 3
+EXIT_PARTIAL = 4
+EXIT_BLOCKED = 5
+EXIT_OPERATIONAL_FAILURE = 6
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -101,6 +108,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.db_path and args.profile != "none":
         parser.error("--db-path and --profile are mutually exclusive")
+    if args.inventory_limit is not None and args.inventory_limit <= 0:
+        parser.error("--inventory-limit must be greater than zero")
+    if args.hash_limit is not None and args.hash_limit <= 0:
+        parser.error("--hash-limit must be greater than zero")
+    if args.hash_batch_size <= 0:
+        parser.error("--hash-batch-size must be greater than zero")
     if args.root_id and not args.db_path and args.profile == "none":
         parser.error("--root-id requires --profile or --db-path")
     if args.hash_mode == "none" and (
@@ -124,58 +137,121 @@ def main(argv: list[str] | None = None) -> int:
     if args.overwrite_output and not args.output_dir:
         parser.error("--overwrite-output requires --output-dir")
 
-    config = load_config()
-    db = None
-    mappings = ()
-    if args.db_path or args.profile != "none":
-        db_path = Path(args.db_path) if args.db_path else (
-            config.database.production_path
-            if args.profile == "production"
-            else config.database.fixture_path
+    output_directory = Path(args.output_dir) if args.output_dir else None
+    hash_options = HashVerificationOptions(
+        mode=args.hash_mode,
+        limit=args.hash_limit,
+        hash_all=args.hash_all,
+        sampling=args.hash_sampling,
+        random_seed=args.hash_seed,
+        batch_size=args.hash_batch_size,
+        checkpoint_path=Path(args.checkpoint) if args.checkpoint else None,
+        resume=args.resume,
+        overwrite_checkpoint=args.overwrite_checkpoint,
+    )
+    artifact_paths: list[Path] = []
+    if output_directory is not None:
+        artifact_paths.extend(
+            (
+                output_directory,
+                output_directory / "relocation_comparison.json",
+                output_directory / "relocation_comparison.md",
+            )
         )
-        db = ReadOnlySQLite(db_path, query_timeout_ms=120_000)
-        mappings = derive_logical_root_mappings(
-            config,
-            db,
-            Path(args.source),
-            root_ids=args.root_id or None,
-        )
-
     request = RelocationComparisonRequest(
         source_root=Path(args.source),
         destination_root=Path(args.destination),
         inventory_limit=None if args.complete_inventory else args.inventory_limit,
-        logical_root_mappings=mappings,
-        hash_options=HashVerificationOptions(
-            mode=args.hash_mode,
-            limit=args.hash_limit,
-            hash_all=args.hash_all,
-            sampling=args.hash_sampling,
-            random_seed=args.hash_seed,
-            batch_size=args.hash_batch_size,
-            checkpoint_path=Path(args.checkpoint) if args.checkpoint else None,
-            resume=args.resume,
-            overwrite_checkpoint=args.overwrite_checkpoint,
-        ),
+        hash_options=hash_options,
+        artifact_paths=tuple(artifact_paths),
     )
     try:
+        normalized_request = request.normalized()
+        preflight_artifacts = list(normalized_request.artifact_paths)
+        if normalized_request.hash_options.checkpoint_path is not None:
+            preflight_artifacts.append(normalized_request.hash_options.checkpoint_path)
+        path_validation = validate_comparison_paths(
+            normalized_request.source_root,
+            normalized_request.destination_root,
+            artifact_paths=preflight_artifacts,
+        )
+        if not path_validation["safe"]:
+            result = compare_relocation_trees(normalized_request, repository_root=REPO_ROOT)
+            payload = _summary(result) if args.summary else result
+            print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True, default=str))
+            return EXIT_BLOCKED
+
+        config = load_config()
+        db = None
+        mappings = ()
+        if args.db_path or args.profile != "none":
+            db_path = Path(args.db_path) if args.db_path else (
+                config.database.production_path
+                if args.profile == "production"
+                else config.database.fixture_path
+            )
+            db = ReadOnlySQLite(db_path, query_timeout_ms=120_000)
+            mappings = derive_logical_root_mappings(
+                config,
+                db,
+                Path(args.source),
+                root_ids=args.root_id or None,
+            )
+        request = RelocationComparisonRequest(
+            source_root=normalized_request.source_root,
+            destination_root=normalized_request.destination_root,
+            inventory_limit=normalized_request.inventory_limit,
+            logical_root_mappings=mappings,
+            hash_options=normalized_request.hash_options,
+            artifact_paths=normalized_request.artifact_paths,
+        )
         result = compare_relocation_trees(
             request,
             db=db,
             repository_root=REPO_ROOT,
         )
-        if args.output_dir:
+        if output_directory is not None and result.get("status") != "blocked":
             write_comparison_reports(
                 result,
-                Path(args.output_dir),
+                output_directory,
                 overwrite=args.overwrite_output,
             )
-    except (RelocationComparisonError, FileExistsError) as exc:
-        parser.error(str(exc))
+    except Exception as exc:
+        print(
+            json.dumps(
+                {
+                    "status": "operational_failure",
+                    "error_type": type(exc).__name__,
+                    "message": str(exc),
+                    "read_only": True,
+                    "apply_enabled": False,
+                    "database_written": False,
+                },
+                indent=2,
+                sort_keys=True,
+                ensure_ascii=True,
+            ),
+            file=sys.stderr,
+        )
+        return EXIT_OPERATIONAL_FAILURE
 
     payload = _summary(result) if args.summary else result
     print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True, default=str))
-    return 0 if result.get("status") != "blocked" else 2
+    return _exit_code(result)
+
+
+def _exit_code(result: dict[str, object]) -> int:
+    status_value = str(result.get("status") or "")
+    completion = str(result.get("completion_status") or "")
+    if status_value == "blocked":
+        return EXIT_BLOCKED
+    if completion != "complete" or status_value == "partial":
+        return EXIT_PARTIAL
+    if status_value == "differences_found":
+        return EXIT_DIFFERENCES
+    if status_value == "ok":
+        return EXIT_CLEAN
+    return EXIT_OPERATIONAL_FAILURE
 
 
 def _summary(result: dict[str, object]) -> dict[str, object]:
@@ -193,6 +269,8 @@ def _summary(result: dict[str, object]) -> dict[str, object]:
         "apply_enabled": result.get("apply_enabled"),
         "database_written": result.get("database_written"),
         "files_written": result.get("files_written"),
+        "source_files_written": result.get("source_files_written"),
+        "destination_files_written": result.get("destination_files_written"),
         "source_file_count": source.get("file_count"),
         "destination_file_count": destination.get("file_count"),
         "source_directory_count": source.get("directory_count"),
@@ -212,7 +290,13 @@ def _summary(result: dict[str, object]) -> dict[str, object]:
             key: hashes.get(key)
             for key in (
                 "mode",
+                "hash_all_requested",
+                "candidate_scope_complete",
+                "eligible_total",
+                "selection_complete",
                 "complete",
+                "processing_complete",
+                "verification_successful",
                 "processed",
                 "matched",
                 "mismatched",
@@ -232,6 +316,7 @@ def _summary(result: dict[str, object]) -> dict[str, object]:
             )
         },
         "artifacts": result.get("artifacts"),
+        "blocked_reasons": result.get("blocked_reasons", []),
         "warnings": result.get("warnings", []),
     }
 

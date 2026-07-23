@@ -96,7 +96,7 @@ class HashVerificationOptions:
             sampling=sampling,
             random_seed=int(self.random_seed),
             batch_size=batch_size,
-            checkpoint_path=Path(self.checkpoint_path) if self.checkpoint_path else None,
+            checkpoint_path=_absolute_artifact_path(self.checkpoint_path) if self.checkpoint_path else None,
             resume=bool(self.resume),
             overwrite_checkpoint=bool(self.overwrite_checkpoint),
         )
@@ -109,6 +109,7 @@ class RelocationComparisonRequest:
     inventory_limit: int | None = DEFAULT_INVENTORY_LIMIT
     logical_root_mappings: tuple[LogicalRootMapping, ...] = ()
     hash_options: HashVerificationOptions = field(default_factory=HashVerificationOptions)
+    artifact_paths: tuple[Path, ...] = ()
 
     def normalized(self) -> RelocationComparisonRequest:
         limit = None if self.inventory_limit is None else int(self.inventory_limit)
@@ -132,6 +133,7 @@ class RelocationComparisonRequest:
             inventory_limit=limit,
             logical_root_mappings=mappings,
             hash_options=hash_options,
+            artifact_paths=tuple(_absolute_artifact_path(path) for path in self.artifact_paths),
         )
 
 
@@ -142,6 +144,10 @@ class _InventoryEntry:
     entry_type: str
     size_bytes: int | None
     mtime_ns: int | None
+    device: int = 0
+    inode: int = 0
+    ctime_ns: int = 0
+    file_attributes: int = 0
 
 
 @dataclass
@@ -223,6 +229,8 @@ class _HashCandidate:
     source_mtime_ns: int
     destination_mtime_ns: int
     expected_sha256: str | None
+    source_entry: _InventoryEntry
+    destination_entry: _InventoryEntry
 
 
 def derive_logical_root_mappings(
@@ -266,18 +274,72 @@ def derive_logical_root_mappings(
     return tuple(sorted(mappings, key=lambda item: item.logical_root_id.casefold()))
 
 
+def validate_comparison_paths(
+    source_root: Path,
+    destination_root: Path,
+    *,
+    artifact_paths: Sequence[Path] = (),
+) -> dict[str, Any]:
+    """Validate roots and artifact locations without enumerating either tree."""
+    source_safety = inspect_comparison_root(source_root)
+    destination_safety = inspect_comparison_root(destination_root)
+    blocked_reasons = [
+        message
+        for message in (
+            source_safety.get("blocked_reason"),
+            destination_safety.get("blocked_reason"),
+        )
+        if message
+    ]
+    if not blocked_reasons:
+        blocked_reasons.extend(
+            _comparison_root_relationship_errors(
+                Path(source_safety["lexical_path"]),
+                Path(destination_safety["lexical_path"]),
+                source_safety,
+                destination_safety,
+            )
+        )
+    if not blocked_reasons:
+        for artifact_path in artifact_paths:
+            try:
+                validate_external_artifact_path(
+                    artifact_path,
+                    Path(source_safety["lexical_path"]),
+                    Path(destination_safety["lexical_path"]),
+                )
+            except RelocationComparisonError as exc:
+                blocked_reasons.append(str(exc))
+    return {
+        "safe": not blocked_reasons,
+        "blocked_reasons": blocked_reasons,
+        "source": source_safety,
+        "destination": destination_safety,
+    }
+
+
 def compare_relocation_trees(
     request: RelocationComparisonRequest,
     *,
     db: ReadOnlySQLite | None = None,
     scan_cancel_check: Callable[[], bool] | None = None,
     hash_cancel_check: Callable[[], bool] | None = None,
+    scan_before_directory_open: Callable[[Path], None] | None = None,
+    hash_before_file_open: Callable[[Path], None] | None = None,
     repository_root: Path | None = None,
 ) -> dict[str, Any]:
     normalized = request.normalized()
     started_at = _utc_now()
-    source_safety = inspect_comparison_root(normalized.source_root)
-    destination_safety = inspect_comparison_root(normalized.destination_root)
+    artifact_paths = list(normalized.artifact_paths)
+    if normalized.hash_options.checkpoint_path is not None:
+        artifact_paths.append(normalized.hash_options.checkpoint_path)
+    path_validation = validate_comparison_paths(
+        normalized.source_root,
+        normalized.destination_root,
+        artifact_paths=artifact_paths,
+    )
+    source_safety = path_validation["source"]
+    destination_safety = path_validation["destination"]
     base_result = _base_result(normalized, started_at, repository_root)
     base_result["containment"] = {
         "source": source_safety,
@@ -292,20 +354,14 @@ def compare_relocation_trees(
             source_safety["reparse_free"] and destination_safety["reparse_free"]
         ),
     }
-    if not source_safety["containment_safe"] or not destination_safety["containment_safe"]:
+    blocked_reasons = list(path_validation["blocked_reasons"])
+    if blocked_reasons:
         base_result.update(
             {
                 "status": "blocked",
                 "completion_status": "blocked",
                 "comparison_complete": False,
-                "blocked_reasons": [
-                    message
-                    for message in (
-                        source_safety.get("blocked_reason"),
-                        destination_safety.get("blocked_reason"),
-                    )
-                    if message
-                ],
+                "blocked_reasons": blocked_reasons,
                 "completed_at": _utc_now(),
             }
         )
@@ -316,12 +372,16 @@ def compare_relocation_trees(
         Path(source_safety["resolved_path"]),
         normalized.inventory_limit,
         scan_cancel_check,
+        expected_root_identity=source_safety["identity"],
+        before_directory_open=scan_before_directory_open,
     )
     destination_inventory = _scan_tree(
         Path(destination_safety["lexical_path"]),
         Path(destination_safety["resolved_path"]),
         normalized.inventory_limit,
         scan_cancel_check,
+        expected_root_identity=destination_safety["identity"],
+        before_directory_open=scan_before_directory_open,
     )
     comparison = _compare_inventories(source_inventory, destination_inventory)
     registered_entries: dict[str, _RegisteredEntry] = {}
@@ -345,7 +405,13 @@ def compare_relocation_trees(
         registered_entries,
         inventory_complete=bool(source_inventory.complete and destination_inventory.complete),
         cancel_check=hash_cancel_check,
+        before_file_open=hash_before_file_open,
     )
+    checkpoint_written = bool(hash_result.get("checkpoint_written"))
+    if checkpoint_written:
+        base_result["files_written"] = True
+        base_result["artifacts"]["artifact_files_written"] = 1
+        base_result["artifacts"]["checkpoint_written"] = True
     comparison_complete = bool(
         source_inventory.complete
         and destination_inventory.complete
@@ -403,6 +469,7 @@ def inspect_comparison_root(path: Path) -> dict[str, Any]:
         "blocked_reason": None,
         "reparse_component": None,
         "reparse_type": None,
+        "identity": None,
     }
     try:
         lexical = _validated_lexical_absolute(supplied)
@@ -423,11 +490,15 @@ def inspect_comparison_root(path: Path) -> dict[str, Any]:
                     }
                 )
                 return result
-        details = os.lstat(lexical)
-        if not stat.S_ISDIR(details.st_mode):
+        before = os.lstat(lexical)
+        if not stat.S_ISDIR(before.st_mode):
             result["blocked_reason"] = "Comparison root is not a directory."
             return result
         resolved = lexical.resolve(strict=True)
+        after = os.lstat(lexical)
+        if _is_reparse_stat(after) or not _same_filesystem_identity(before, after):
+            result["blocked_reason"] = "Comparison root changed while its safety was being inspected."
+            return result
     except (FileNotFoundError, PermissionError, OSError, RuntimeError) as exc:
         result["blocked_reason"] = f"Comparison root safety could not be proven: {type(exc).__name__}."
         return result
@@ -437,6 +508,7 @@ def inspect_comparison_root(path: Path) -> dict[str, Any]:
             "resolved_path_safe": True,
             "reparse_free": True,
             "containment_safe": True,
+            "identity": _stat_identity(after),
         }
     )
     return result
@@ -500,6 +572,11 @@ def render_comparison_markdown(result: Mapping[str, Any]) -> str:
             "## Hash Verification",
             "",
             f"- Mode: `{hashes.get('mode')}`",
+            f"- Hash all requested: `{hashes.get('hash_all_requested')}`",
+            f"- Candidate scope complete: `{hashes.get('candidate_scope_complete')}`",
+            f"- Eligible total: `{hashes.get('eligible_total')}`",
+            f"- Selected total: `{hashes.get('total')}`",
+            f"- Selection complete: `{hashes.get('selection_complete')}`",
             f"- Complete: `{hashes.get('complete')}`",
             f"- Processing complete: `{hashes.get('processing_complete')}`",
             f"- Verification successful: `{hashes.get('verification_successful')}`",
@@ -509,7 +586,7 @@ def render_comparison_markdown(result: Mapping[str, Any]) -> str:
             f"- Failed: `{hashes.get('failed')}`",
             f"- Skipped: `{hashes.get('skipped')}`",
             f"- Remaining: `{hashes.get('remaining')}`",
-            f"- Total: `{hashes.get('total')}`",
+            f"- Resume revalidated: `{hashes.get('resume_revalidated_count')}`",
             "",
             "## Containment",
             "",
@@ -535,23 +612,32 @@ def write_comparison_reports(
     *,
     overwrite: bool = False,
 ) -> tuple[Path, Path]:
-    directory = Path(output_directory)
+    source_root = _validated_lexical_absolute(Path(str(result.get("source_root") or "")))
+    destination_root = _validated_lexical_absolute(Path(str(result.get("destination_root") or "")))
+    directory = _absolute_artifact_path(output_directory)
     manifest_path = directory / "relocation_comparison.json"
     markdown_path = directory / "relocation_comparison.md"
+    validate_external_artifact_path(directory, source_root, destination_root)
+    validate_external_artifact_path(manifest_path, source_root, destination_root)
+    validate_external_artifact_path(markdown_path, source_root, destination_root)
     if not overwrite and (manifest_path.exists() or markdown_path.exists()):
         raise FileExistsError("Relocation comparison report already exists; choose a new directory or explicitly overwrite.")
+    prior_artifact_count = int((result.get("artifacts") or {}).get("artifact_files_written") or 0)
     result["artifacts"] = {
         "manifest_path": str(manifest_path),
         "markdown_path": str(markdown_path),
         "checkpoint_path": (result.get("hash_verification") or {}).get("checkpoint_path"),
-        "artifact_files_written": 2,
+        "checkpoint_written": bool((result.get("hash_verification") or {}).get("checkpoint_written")),
+        "artifact_files_written": prior_artifact_count + 2,
         "ordinary_files_written": False,
     }
+    result["files_written"] = True
     manifest = json.dumps(result, indent=2, sort_keys=True, ensure_ascii=True, default=str) + "\n"
     markdown = render_comparison_markdown(result)
-    _atomic_write_text(manifest_path, manifest, overwrite=overwrite)
+    forbidden_roots = (source_root, destination_root)
+    _atomic_write_text(manifest_path, manifest, overwrite=overwrite, forbidden_roots=forbidden_roots)
     try:
-        _atomic_write_text(markdown_path, markdown, overwrite=overwrite)
+        _atomic_write_text(markdown_path, markdown, overwrite=overwrite, forbidden_roots=forbidden_roots)
     except Exception:
         if not overwrite:
             try:
@@ -567,6 +653,9 @@ def _scan_tree(
     resolved_root: Path,
     entry_limit: int | None,
     cancel_check: Callable[[], bool] | None,
+    *,
+    expected_root_identity: Mapping[str, Any],
+    before_directory_open: Callable[[Path], None] | None,
 ) -> _TreeInventory:
     inventory = _TreeInventory(
         root=lexical_root,
@@ -578,14 +667,36 @@ def _scan_tree(
             "containment_safe": True,
         },
     )
-    pending = [lexical_root]
+    pending: list[tuple[Path, Mapping[str, Any]]] = [(lexical_root, expected_root_identity)]
     seen_entries: dict[str, _InventoryEntry] = {}
     while pending:
         if cancel_check and cancel_check():
             inventory.complete = False
             inventory.interrupted = True
             break
-        current = pending.pop()
+        current, expected_identity = pending.pop()
+        try:
+            before = os.lstat(current)
+        except (FileNotFoundError, PermissionError, OSError) as exc:
+            inventory.errors.append(_error_row(current, lexical_root, exc))
+            inventory.complete = False
+            continue
+        if _is_reparse_stat(before):
+            inventory.reparse_entries.append(_reparse_row(current, lexical_root, before))
+            inventory.complete = False
+            continue
+        if not stat.S_ISDIR(before.st_mode) or not _identity_matches_stat(expected_identity, before):
+            inventory.errors.append(_identity_changed_row(current, lexical_root))
+            inventory.complete = False
+            continue
+        if before_directory_open is not None:
+            try:
+                before_directory_open(current)
+            except (FileNotFoundError, PermissionError, OSError) as exc:
+                inventory.errors.append(_error_row(current, lexical_root, exc))
+                inventory.complete = False
+                continue
+        staged: list[tuple[Path, str, str, os.stat_result]] = []
         try:
             with os.scandir(current) as iterator:
                 entries = sorted(iterator, key=lambda item: (item.name.casefold(), item.name))
@@ -593,7 +704,6 @@ def _scan_tree(
             inventory.errors.append(_error_row(current, lexical_root, exc))
             inventory.complete = False
             continue
-        child_directories: list[Path] = []
         for entry in entries:
             if cancel_check and cancel_check():
                 inventory.complete = False
@@ -608,39 +718,56 @@ def _scan_tree(
             relative = _relative_display(lexical_root, path)
             normalized_key = _normalized_relative_key(relative)
             try:
-                details = entry.stat(follow_symlinks=False)
+                entry_details = entry.stat(follow_symlinks=False)
+                details = os.lstat(path)
             except (PermissionError, OSError) as exc:
                 inventory.errors.append(_error_row(path, lexical_root, exc))
                 inventory.complete = False
                 continue
-            if entry.is_symlink() or _is_reparse_stat(details):
+            if stat.S_IFMT(entry_details.st_mode) != stat.S_IFMT(details.st_mode):
+                inventory.errors.append(_identity_changed_row(path, lexical_root))
+                inventory.complete = False
+                continue
+            staged.append((path, relative, normalized_key, details))
+        try:
+            after = os.lstat(current)
+        except (FileNotFoundError, PermissionError, OSError) as exc:
+            inventory.errors.append(_error_row(current, lexical_root, exc))
+            inventory.complete = False
+            if inventory.interrupted or inventory.capped:
+                break
+            continue
+        if _is_reparse_stat(after):
+            inventory.reparse_entries.append(_reparse_row(current, lexical_root, after))
+            inventory.complete = False
+            if inventory.interrupted or inventory.capped:
+                break
+            continue
+        if not _same_filesystem_identity(before, after) or not _identity_matches_stat(expected_identity, after):
+            inventory.errors.append(_identity_changed_row(current, lexical_root))
+            inventory.complete = False
+            if inventory.interrupted or inventory.capped:
+                break
+            continue
+        child_directories: list[tuple[Path, Mapping[str, Any]]] = []
+        for path, relative, normalized_key, details in staged:
+            if _is_reparse_stat(details):
                 inventory.reparse_entries.append(
-                    {
-                        "relative_path": relative,
-                        "reparse_type": _reparse_type(details),
-                        "traversal_skipped": True,
-                        "containment_safe": False,
-                    }
+                    _reparse_row(path, lexical_root, details)
                 )
                 inventory.complete = False
                 continue
             if stat.S_ISDIR(details.st_mode):
-                item = _InventoryEntry(relative, normalized_key, "directory", None, int(details.st_mtime_ns))
+                item = _inventory_entry(relative, normalized_key, "directory", details)
                 if not _add_tree_entry(inventory, inventory.directories, item, seen_entries):
                     continue
-                child_directories.append(path)
+                child_directories.append((path, _stat_identity(details)))
             elif stat.S_ISREG(details.st_mode):
-                item = _InventoryEntry(
-                    relative,
-                    normalized_key,
-                    "file",
-                    int(details.st_size),
-                    int(details.st_mtime_ns),
-                )
+                item = _inventory_entry(relative, normalized_key, "file", details)
                 if _add_tree_entry(inventory, inventory.files, item, seen_entries):
                     inventory.file_bytes += int(details.st_size)
             else:
-                item = _InventoryEntry(relative, normalized_key, "special", None, int(details.st_mtime_ns))
+                item = _inventory_entry(relative, normalized_key, "special", details)
                 _add_tree_entry(inventory, inventory.special_entries, item, seen_entries)
                 inventory.complete = False
         if inventory.interrupted or inventory.capped:
@@ -819,6 +946,7 @@ def _run_hash_verification(
     *,
     inventory_complete: bool,
     cancel_check: Callable[[], bool] | None,
+    before_file_open: Callable[[Path], None] | None,
 ) -> dict[str, Any]:
     if options.mode == "none":
         return _hash_disabled()
@@ -837,32 +965,69 @@ def _run_hash_verification(
             selected = candidates[:limit]
         selection_complete = bool(inventory_complete and limit == len(candidates))
     fingerprint = _checkpoint_fingerprint(options, selected, source.root, destination.root)
-    checkpoint = _prepare_checkpoint(options, fingerprint, len(selected), eligible_total)
+    forbidden_roots = (source.root, destination.root)
+    checkpoint = _prepare_checkpoint(
+        options,
+        fingerprint,
+        len(selected),
+        eligible_total,
+        forbidden_roots=forbidden_roots,
+    )
+    checkpoint_written = bool(options.checkpoint_path is not None and not options.resume)
+    prior_next_index = int(checkpoint["next_index"])
+    if prior_next_index < 0 or prior_next_index > len(selected):
+        raise RelocationCheckpointError("Checkpoint progress is incompatible with the current candidate set.")
+    resume_revalidated_count = 0
+    interrupted = False
+    if options.resume and prior_next_index:
+        revalidated = _new_checkpoint(options, fingerprint, len(selected), eligible_total)
+        for index in range(prior_next_index):
+            if cancel_check and cancel_check():
+                interrupted = True
+                break
+            outcome = _hash_one(
+                options.mode,
+                selected[index],
+                source_root=source.root,
+                destination_root=destination.root,
+                before_file_open=before_file_open,
+            )
+            _record_hash_outcome(revalidated, outcome, index)
+            resume_revalidated_count += 1
+        checkpoint = revalidated
+        if not interrupted and options.checkpoint_path is not None:
+            _atomic_write_text(
+                options.checkpoint_path,
+                json.dumps(checkpoint, indent=2, sort_keys=True, ensure_ascii=True) + "\n",
+                overwrite=True,
+                forbidden_roots=forbidden_roots,
+            )
+            checkpoint_written = True
     start_index = int(checkpoint["next_index"])
     stop_index = min(len(selected), start_index + options.batch_size)
-    interrupted = False
     for index in range(start_index, stop_index):
+        if interrupted:
+            break
         if cancel_check and cancel_check():
             interrupted = True
             break
         candidate = selected[index]
-        outcome = _hash_one(options.mode, candidate)
-        checkpoint["counts"]["processed"] += 1
-        checkpoint["counts"][outcome["status"]] += 1
-        if outcome["status"] == "mismatched":
-            _append_bounded(checkpoint["mismatch_samples"], outcome)
-        elif outcome["status"] == "failed":
-            _append_bounded(checkpoint["failure_samples"], outcome)
-        elif outcome["status"] == "skipped":
-            _append_bounded(checkpoint["skipped_samples"], outcome)
-        checkpoint["next_index"] = index + 1
-        checkpoint["updated_at"] = _utc_now()
+        outcome = _hash_one(
+            options.mode,
+            candidate,
+            source_root=source.root,
+            destination_root=destination.root,
+            before_file_open=before_file_open,
+        )
+        _record_hash_outcome(checkpoint, outcome, index)
         if options.checkpoint_path is not None:
             _atomic_write_text(
                 options.checkpoint_path,
                 json.dumps(checkpoint, indent=2, sort_keys=True, ensure_ascii=True) + "\n",
                 overwrite=True,
+                forbidden_roots=forbidden_roots,
             )
+            checkpoint_written = True
     counts = checkpoint["counts"]
     remaining = len(selected) - int(checkpoint["next_index"])
     processing_complete = remaining == 0 and not interrupted
@@ -896,6 +1061,8 @@ def _run_hash_verification(
         "checkpoint_path": str(options.checkpoint_path) if options.checkpoint_path else None,
         "checkpoint_fingerprint": fingerprint,
         "resumed": options.resume,
+        "resume_revalidated_count": resume_revalidated_count,
+        "checkpoint_written": checkpoint_written,
         "mismatch_samples": checkpoint["mismatch_samples"],
         "failure_samples": checkpoint["failure_samples"],
         "skipped_samples": checkpoint["skipped_samples"],
@@ -940,8 +1107,14 @@ def _hash_candidates(
                 str(registered_entry.file_id if registered_entry else ""),
                 str(source_entry.size_bytes or 0),
                 str(source_entry.mtime_ns or 0),
+                str(source_entry.device),
+                str(source_entry.inode),
+                str(source_entry.ctime_ns),
                 str(destination_entry.size_bytes or 0),
                 str(destination_entry.mtime_ns or 0),
+                str(destination_entry.device),
+                str(destination_entry.inode),
+                str(destination_entry.ctime_ns),
                 str(registered_entry.expected_sha256 if registered_entry else ""),
             ]
         )
@@ -958,12 +1131,21 @@ def _hash_candidates(
                 source_mtime_ns=int(source_entry.mtime_ns or 0),
                 destination_mtime_ns=int(destination_entry.mtime_ns or 0),
                 expected_sha256=registered_entry.expected_sha256 if registered_entry else None,
+                source_entry=source_entry,
+                destination_entry=destination_entry,
             )
         )
     return candidates
 
 
-def _hash_one(mode: str, candidate: _HashCandidate) -> dict[str, Any]:
+def _hash_one(
+    mode: str,
+    candidate: _HashCandidate,
+    *,
+    source_root: Path,
+    destination_root: Path,
+    before_file_open: Callable[[Path], None] | None,
+) -> dict[str, Any]:
     base = {
         "candidate_id": candidate.candidate_id,
         "file_id": candidate.file_id,
@@ -973,14 +1155,29 @@ def _hash_one(mode: str, candidate: _HashCandidate) -> dict[str, Any]:
         if mode == "stored-destination":
             if not candidate.expected_sha256:
                 return {**base, "status": "skipped", "reason": "stored_sha256_unavailable"}
-            actual = _sha256_file(candidate.destination_path)
+            actual = _sha256_stable_file(
+                candidate.destination_path,
+                candidate.destination_entry,
+                destination_root,
+                before_file_open,
+            )
             return {
                 **base,
                 "status": "matched" if actual == candidate.expected_sha256 else "mismatched",
                 "comparison": "destination_vs_stored_sha256",
             }
-        source_hash = _sha256_file(candidate.source_path)
-        destination_hash = _sha256_file(candidate.destination_path)
+        source_hash = _sha256_stable_file(
+            candidate.source_path,
+            candidate.source_entry,
+            source_root,
+            before_file_open,
+        )
+        destination_hash = _sha256_stable_file(
+            candidate.destination_path,
+            candidate.destination_entry,
+            destination_root,
+            before_file_open,
+        )
         return {
             **base,
             "status": "matched" if source_hash == destination_hash else "mismatched",
@@ -992,6 +1189,8 @@ def _hash_one(mode: str, candidate: _HashCandidate) -> dict[str, Any]:
                 destination_hash == candidate.expected_sha256 if candidate.expected_sha256 else None
             ),
         }
+    except RelocationComparisonError:
+        return {**base, "status": "failed", "reason": "filesystem_stability_unproven"}
     except (FileNotFoundError, PermissionError, OSError) as exc:
         return {**base, "status": "failed", "reason": type(exc).__name__}
 
@@ -1001,10 +1200,13 @@ def _prepare_checkpoint(
     fingerprint: str,
     total: int,
     eligible_total: int | None,
+    *,
+    forbidden_roots: Sequence[Path],
 ) -> dict[str, Any]:
     path = options.checkpoint_path
     if path is None:
         return _new_checkpoint(options, fingerprint, total, eligible_total)
+    validate_external_artifact_path(path, forbidden_roots[0], forbidden_roots[1])
     if options.resume:
         if not path.exists():
             raise RelocationCheckpointError("Requested checkpoint resume but the checkpoint does not exist.")
@@ -1018,6 +1220,7 @@ def _prepare_checkpoint(
             raise RelocationCheckpointError("Checkpoint is stale or incompatible with the current roots, files, or hash request.")
         if int(checkpoint.get("total") or -1) != total:
             raise RelocationCheckpointError("Checkpoint candidate count is incompatible.")
+        _validate_checkpoint_progress(checkpoint, total)
         return checkpoint
     if path.exists() and not options.overwrite_checkpoint:
         raise RelocationCheckpointError("Checkpoint already exists; resume it or explicitly overwrite it.")
@@ -1026,8 +1229,26 @@ def _prepare_checkpoint(
         path,
         json.dumps(checkpoint, indent=2, sort_keys=True, ensure_ascii=True) + "\n",
         overwrite=options.overwrite_checkpoint,
+        forbidden_roots=forbidden_roots,
     )
     return checkpoint
+
+
+def _validate_checkpoint_progress(checkpoint: Mapping[str, Any], total: int) -> None:
+    try:
+        next_index = int(checkpoint["next_index"])
+        counts = checkpoint["counts"]
+        processed = int(counts["processed"])
+        outcomes = sum(int(counts[key]) for key in ("matched", "mismatched", "failed", "skipped"))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RelocationCheckpointError("Checkpoint progress is malformed.") from exc
+    if next_index < 0 or next_index > total or processed != next_index or outcomes != processed:
+        raise RelocationCheckpointError("Checkpoint progress counts do not reconcile.")
+    if any(int(counts[key]) < 0 for key in ("processed", "matched", "mismatched", "failed", "skipped")):
+        raise RelocationCheckpointError("Checkpoint progress counts cannot be negative.")
+    for key in ("mismatch_samples", "failure_samples", "skipped_samples"):
+        if not isinstance(checkpoint.get(key), list):
+            raise RelocationCheckpointError("Checkpoint samples are malformed.")
 
 
 def _new_checkpoint(
@@ -1080,9 +1301,19 @@ def _checkpoint_fingerprint(
     return digest.hexdigest()
 
 
-def _atomic_write_text(path: Path, text: str, *, overwrite: bool) -> None:
-    target = Path(path)
+def _atomic_write_text(
+    path: Path,
+    text: str,
+    *,
+    overwrite: bool,
+    forbidden_roots: Sequence[Path] = (),
+) -> None:
+    target = _absolute_artifact_path(path)
+    if forbidden_roots:
+        validate_external_artifact_path(target, forbidden_roots[0], forbidden_roots[1])
     target.parent.mkdir(parents=True, exist_ok=True)
+    if forbidden_roots:
+        validate_external_artifact_path(target, forbidden_roots[0], forbidden_roots[1])
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{target.name}.",
         suffix=".tmp",
@@ -1094,6 +1325,8 @@ def _atomic_write_text(path: Path, text: str, *, overwrite: bool) -> None:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
+        if forbidden_roots:
+            validate_external_artifact_path(target, forbidden_roots[0], forbidden_roots[1])
         if overwrite:
             os.replace(temporary, target)
         else:
@@ -1130,6 +1363,7 @@ def _base_result(
         "apply_enabled": False,
         "database_written": False,
         "files_written": False,
+        "comparison_tree_files_written": False,
         "source_files_written": False,
         "destination_files_written": False,
         "artifacts": {
@@ -1140,6 +1374,7 @@ def _base_result(
                 if request.hash_options.checkpoint_path
                 else None
             ),
+            "checkpoint_written": False,
             "artifact_files_written": 0,
             "ordinary_files_written": False,
         },
@@ -1187,6 +1422,8 @@ def _hash_disabled() -> dict[str, Any]:
         "checkpoint_enabled": False,
         "checkpoint_path": None,
         "resumed": False,
+        "resume_revalidated_count": 0,
+        "checkpoint_written": False,
         "mismatch_samples": [],
         "failure_samples": [],
         "skipped_samples": [],
@@ -1210,6 +1447,10 @@ def _warnings(
         warnings.append("Registration coverage is partial because physical inventory or path evidence is incomplete.")
     if hashes.get("mode") != "none" and not hashes.get("complete"):
         warnings.append("Hash verification is partial; remaining candidates were not treated as verified.")
+    if hashes.get("mode") != "none" and hashes.get("selection_complete") is False:
+        warnings.append(
+            "FULL ELIGIBLE CONTENT COVERAGE WAS NOT VERIFIED: hash results cover only the selected bounded sample."
+        )
     warnings.append("Relocation apply, configuration cutover, rollback, and source deletion remain unavailable.")
     return warnings
 
@@ -1223,6 +1464,168 @@ def _normalize_mapping(mapping: LogicalRootMapping) -> LogicalRootMapping:
     if relative_prefix and not _is_safe_relative_path(relative_prefix):
         raise RelocationComparisonError(f"Unsafe logical-root relative prefix: {relative_prefix!r}")
     return LogicalRootMapping(logical_root_id, database_root_name, _relative_display_text(relative_prefix))
+
+
+def _absolute_artifact_path(path: Path | str) -> Path:
+    supplied = Path(path)
+    return Path(os.path.abspath(supplied))
+
+
+def _comparison_root_relationship_errors(
+    source: Path,
+    destination: Path,
+    source_safety: Mapping[str, Any],
+    destination_safety: Mapping[str, Any],
+) -> list[str]:
+    source_identity = source_safety.get("identity") or {}
+    destination_identity = destination_safety.get("identity") or {}
+    if _identity_mappings_equal(source_identity, destination_identity):
+        return ["Source and destination resolve to the same filesystem directory."]
+    if _path_is_equal_or_beneath(destination, source) or _ancestor_chain_contains_identity(
+        destination, source_identity
+    ):
+        return ["Destination must not be equal to or contained beneath the source tree."]
+    if _path_is_equal_or_beneath(source, destination) or _ancestor_chain_contains_identity(
+        source, destination_identity
+    ):
+        return ["Source must not be equal to or contained beneath the destination tree."]
+    return []
+
+
+def validate_external_artifact_path(
+    path: Path | str,
+    source_root: Path,
+    destination_root: Path,
+) -> Path:
+    """Prove an artifact target is external and has no existing reparse ancestor."""
+    candidate = _absolute_artifact_path(path)
+    roots = (
+        _validated_lexical_absolute(source_root),
+        _validated_lexical_absolute(destination_root),
+    )
+    root_identities = tuple(_stat_identity(os.lstat(root)) for root in roots)
+    for root in roots:
+        if _path_is_equal_or_beneath(candidate, root):
+            raise RelocationComparisonError("Artifact targets must remain outside both comparison trees.")
+
+    deepest_existing: Path | None = None
+    for component in _path_components(candidate):
+        try:
+            details = os.lstat(component)
+        except FileNotFoundError:
+            break
+        except (PermissionError, OSError) as exc:
+            raise RelocationComparisonError(
+                f"Artifact path safety could not be proven: {type(exc).__name__}."
+            ) from exc
+        if _is_reparse_stat(details):
+            raise RelocationComparisonError(
+                "Artifact path traversal includes a symlink, junction, mount point, or reparse point."
+            )
+        if any(_identity_mappings_equal(_stat_identity(details), root_identity) for root_identity in root_identities):
+            raise RelocationComparisonError("Artifact target aliases or descends from a comparison tree.")
+        deepest_existing = component
+    if deepest_existing is None:
+        raise RelocationComparisonError("Artifact path safety could not identify an existing ancestor.")
+    try:
+        resolved_ancestor = deepest_existing.resolve(strict=True)
+        suffix = candidate.relative_to(deepest_existing)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise RelocationComparisonError("Artifact path containment could not be proven.") from exc
+    projected = resolved_ancestor.joinpath(suffix)
+    for root in roots:
+        if _path_is_equal_or_beneath(projected, root):
+            raise RelocationComparisonError("Artifact target resolves into a comparison tree.")
+    return candidate
+
+
+def _path_is_equal_or_beneath(path: Path, parent: Path) -> bool:
+    path_text = os.path.normcase(os.path.abspath(path)).casefold()
+    parent_text = os.path.normcase(os.path.abspath(parent)).casefold()
+    try:
+        common = os.path.commonpath((path_text, parent_text))
+    except ValueError:
+        return False
+    return common.casefold() == parent_text
+
+
+def _ancestor_chain_contains_identity(path: Path, identity: Mapping[str, Any]) -> bool:
+    for component in _path_components(path):
+        try:
+            details = os.lstat(component)
+        except (FileNotFoundError, PermissionError, OSError):
+            return False
+        if _identity_matches_stat(identity, details):
+            return True
+    return False
+
+
+def _stat_identity(details: os.stat_result) -> dict[str, int]:
+    return {
+        "device": int(details.st_dev),
+        "inode": int(details.st_ino),
+        "file_type": int(stat.S_IFMT(details.st_mode)),
+    }
+
+
+def _identity_mappings_equal(first: Mapping[str, Any], second: Mapping[str, Any]) -> bool:
+    if not first or not second:
+        return False
+    first_device = int(first.get("device") or 0)
+    first_inode = int(first.get("inode") or 0)
+    second_device = int(second.get("device") or 0)
+    second_inode = int(second.get("inode") or 0)
+    return bool(
+        first_inode
+        and second_inode
+        and first_device == second_device
+        and first_inode == second_inode
+        and int(first.get("file_type") or 0) == int(second.get("file_type") or 0)
+    )
+
+
+def _identity_matches_stat(identity: Mapping[str, Any], details: os.stat_result) -> bool:
+    return _identity_mappings_equal(identity, _stat_identity(details))
+
+
+def _same_filesystem_identity(first: os.stat_result, second: os.stat_result) -> bool:
+    return _identity_mappings_equal(_stat_identity(first), _stat_identity(second))
+
+
+def _inventory_entry(
+    relative: str,
+    normalized_key: str,
+    entry_type: str,
+    details: os.stat_result,
+) -> _InventoryEntry:
+    return _InventoryEntry(
+        relative_path=relative,
+        normalized_key=normalized_key,
+        entry_type=entry_type,
+        size_bytes=int(details.st_size) if entry_type == "file" else None,
+        mtime_ns=int(details.st_mtime_ns),
+        device=int(details.st_dev),
+        inode=int(details.st_ino),
+        ctime_ns=int(details.st_ctime_ns),
+        file_attributes=int(getattr(details, "st_file_attributes", 0) or 0),
+    )
+
+
+def _reparse_row(path: Path, root: Path, details: os.stat_result) -> dict[str, Any]:
+    return {
+        "relative_path": _relative_display(root, path),
+        "reparse_type": _reparse_type(details),
+        "traversal_skipped": True,
+        "containment_safe": False,
+    }
+
+
+def _identity_changed_row(path: Path, root: Path) -> dict[str, Any]:
+    return {
+        "relative_path": _relative_display(root, path),
+        "error_type": "FilesystemIdentityChanged",
+        "message": "Filesystem identity changed between validation and use.",
+    }
 
 
 def _validated_lexical_absolute(path: Path) -> Path:
@@ -1382,15 +1785,91 @@ def _append_bounded(rows: list[dict[str, Any]], row: dict[str, Any]) -> None:
         rows.append(row)
 
 
-def _sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
+def _record_hash_outcome(checkpoint: dict[str, Any], outcome: Mapping[str, Any], index: int) -> None:
+    status_value = str(outcome.get("status") or "")
+    if status_value not in {"matched", "mismatched", "failed", "skipped"}:
+        raise RelocationCheckpointError("Hash outcome status is invalid.")
+    checkpoint["counts"]["processed"] += 1
+    checkpoint["counts"][status_value] += 1
+    if status_value == "mismatched":
+        _append_bounded(checkpoint["mismatch_samples"], dict(outcome))
+    elif status_value == "failed":
+        _append_bounded(checkpoint["failure_samples"], dict(outcome))
+    elif status_value == "skipped":
+        _append_bounded(checkpoint["skipped_samples"], dict(outcome))
+    checkpoint["next_index"] = index + 1
+    checkpoint["updated_at"] = _utc_now()
+
+
+def _sha256_stable_file(
+    path: Path,
+    expected: _InventoryEntry,
+    root: Path,
+    before_file_open: Callable[[Path], None] | None,
+) -> str:
+    candidate = _validated_lexical_absolute(path)
+    root_path = _validated_lexical_absolute(root)
+    if not _path_is_equal_or_beneath(candidate, root_path):
+        raise RelocationComparisonError("Hash candidate is outside its approved comparison root.")
+    _assert_existing_path_reparse_free(candidate)
+    before = os.lstat(candidate)
+    if _is_reparse_stat(before) or not stat.S_ISREG(before.st_mode):
+        raise RelocationComparisonError("Hash candidate is not a stable regular file.")
+    if not _inventory_entry_matches_stat(expected, before):
+        raise RelocationComparisonError("Hash candidate changed after inventory.")
+    if before_file_open is not None:
+        before_file_open(candidate)
+
+    descriptor = os.open(candidate, os.O_RDONLY | int(getattr(os, "O_BINARY", 0) or 0))
+    try:
+        opened = os.fstat(descriptor)
+        if not _same_filesystem_identity(before, opened) or not _inventory_entry_matches_stat(expected, opened):
+            raise RelocationComparisonError("Hash candidate changed before it was opened.")
+        digest = hashlib.sha256()
         while True:
-            chunk = handle.read(chunk_size)
+            chunk = os.read(descriptor, 1024 * 1024)
             if not chunk:
                 break
             digest.update(chunk)
+        after_handle = os.fstat(descriptor)
+        if not _same_filesystem_identity(opened, after_handle) or not _inventory_entry_matches_stat(
+            expected, after_handle
+        ):
+            raise RelocationComparisonError("Hash candidate changed while it was read.")
+    finally:
+        os.close(descriptor)
+
+    _assert_existing_path_reparse_free(candidate)
+    after_path = os.lstat(candidate)
+    if not _same_filesystem_identity(opened, after_path) or not _inventory_entry_matches_stat(
+        expected, after_path
+    ):
+        raise RelocationComparisonError("Hash candidate path changed after it was read.")
     return digest.hexdigest()
+
+
+def _assert_existing_path_reparse_free(path: Path) -> None:
+    for component in _path_components(path):
+        details = os.lstat(component)
+        if _is_reparse_stat(details):
+            raise RelocationComparisonError(
+                "Filesystem traversal includes a symlink, junction, mount point, or reparse point."
+            )
+
+
+def _inventory_entry_matches_stat(expected: _InventoryEntry, details: os.stat_result) -> bool:
+    return bool(
+        _identity_matches_stat(
+            {
+                "device": expected.device,
+                "inode": expected.inode,
+                "file_type": stat.S_IFREG,
+            },
+            details,
+        )
+        and int(details.st_size) == int(expected.size_bytes or 0)
+        and int(details.st_mtime_ns) == int(expected.mtime_ns or 0)
+    )
 
 
 def _repository_commit(repository_root: Path | None) -> str | None:

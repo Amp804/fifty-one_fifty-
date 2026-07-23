@@ -42,7 +42,7 @@ The service is still proposal-only. It does not copy, move, rename, or rewrite f
 
 The separate `tools/compare_relocation.py` CLI inventories both physical trees by normalized relative path. Unlike relocation preflight, it can report source-only/destination-only files, directories, type and size mismatches, permission failures, registered-file presence, and physical files absent from SQLite. Complete size/existence comparison does not require hashing.
 
-Comparator containment inspects the comparison-root ancestor chain and every visited entry with non-following metadata calls. Symlinks, junctions, mount points, and other reparse entries are rejected and never traversed. Lexical safety, resolved-root safety, and reparse-free traversal are reported separately.
+Comparator containment inspects the comparison-root ancestor chain and every visited entry with non-following metadata calls. Equal/aliased/overlapping roots block before enumeration. Detected symlinks, junctions, mount points, other reparse entries, and stable-identity changes are rejected; staged evidence from a changed directory is discarded. Hash files are revalidated against their open descriptors. Lexical safety, resolved-root safety, and reparse-free accepted evidence are reported separately. Python path enumeration is not claimed to be a fully handle-relative atomic snapshot.
 
 Optional SHA-256 verification is explicitly bounded or separately authorized as full, supports deterministic or reproducible random selection, and can resume from an atomically written compatible checkpoint. See `docs/RELOCATION_COMPARATOR.md`.
 

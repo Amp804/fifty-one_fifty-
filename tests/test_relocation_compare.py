@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from library_manager import relocation_compare
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.relocation_compare import (
     HashVerificationOptions,
@@ -171,6 +172,132 @@ class RelocationComparisonTests(unittest.TestCase):
         self.assertFalse(result["comparison_complete"])
         self.assertTrue(any("traversal" in reason.lower() for reason in result["blocked_reasons"]))
 
+    def test_equal_and_overlapping_roots_block_before_enumeration(self) -> None:
+        nested = self.source / "nested-destination"
+        nested.mkdir()
+        cases = (
+            (self.source, self.source),
+            (self.source, nested),
+            (nested, self.source),
+        )
+        for source, destination in cases:
+            with self.subTest(source=source, destination=destination), mock.patch(
+                "library_manager.relocation_compare.os.scandir"
+            ) as scanned:
+                result = compare_relocation_trees(
+                    RelocationComparisonRequest(source, destination, inventory_limit=None)
+                )
+            self.assertEqual(result["status"], "blocked")
+            self.assertFalse(result["comparison_complete"])
+            scanned.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Windows case-alias coverage")
+    def test_case_alias_of_same_root_blocks_before_enumeration(self) -> None:
+        alias = Path(str(self.source).swapcase())
+        with mock.patch("library_manager.relocation_compare.os.scandir") as scanned:
+            result = compare_relocation_trees(
+                RelocationComparisonRequest(self.source, alias, inventory_limit=None)
+            )
+        self.assertEqual(result["status"], "blocked")
+        scanned.assert_not_called()
+
+    def test_normalization_alias_root_blocks_before_enumeration(self) -> None:
+        alias = self.source / "unused" / ".."
+        with mock.patch("library_manager.relocation_compare.os.scandir") as scanned:
+            result = compare_relocation_trees(
+                RelocationComparisonRequest(alias, self.destination, inventory_limit=None)
+            )
+        self.assertEqual(result["status"], "blocked")
+        scanned.assert_not_called()
+
+    def test_artifact_targets_inside_comparison_trees_block_without_writes(self) -> None:
+        targets = (
+            self.source,
+            self.destination,
+            self.source / "new" / "report.json",
+            self.destination / "new" / "checkpoint.json",
+            self.workspace / "outside" / ".." / self.source.name / "traversal.json",
+        )
+        for target in targets:
+            with self.subTest(target=target), mock.patch(
+                "library_manager.relocation_compare.os.scandir"
+            ) as scanned:
+                result = compare_relocation_trees(
+                    RelocationComparisonRequest(
+                        self.source,
+                        self.destination,
+                        inventory_limit=None,
+                        artifact_paths=(target,),
+                    )
+                )
+            self.assertEqual(result["status"], "blocked")
+            scanned.assert_not_called()
+        self.assertFalse((self.source / "new").exists())
+        self.assertFalse((self.destination / "new").exists())
+
+    def test_checkpoint_inside_comparison_tree_blocks_before_enumeration_or_creation(self) -> None:
+        checkpoint = self.destination / "new" / "checkpoint.json"
+        with mock.patch("library_manager.relocation_compare.os.scandir") as scanned:
+            result = compare_relocation_trees(
+                RelocationComparisonRequest(
+                    self.source,
+                    self.destination,
+                    inventory_limit=None,
+                    hash_options=HashVerificationOptions(
+                        mode="source-destination",
+                        limit=1,
+                        checkpoint_path=checkpoint,
+                    ),
+                )
+            )
+        self.assertEqual(result["status"], "blocked")
+        self.assertFalse(checkpoint.parent.exists())
+        scanned.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Windows case-alias coverage")
+    def test_case_alias_artifact_target_inside_tree_is_blocked(self) -> None:
+        target = Path(str(self.source).swapcase()) / "new" / "report.json"
+        result = compare_relocation_trees(
+            RelocationComparisonRequest(
+                self.source,
+                self.destination,
+                inventory_limit=None,
+                artifact_paths=(target,),
+            )
+        )
+        self.assertEqual(result["status"], "blocked")
+        self.assertFalse((self.source / "new").exists())
+
+    def test_report_inside_comparison_tree_is_rejected_without_parent_creation(self) -> None:
+        self._write_pair("one.jpg", b"one")
+        result = self._compare()
+        output = self.destination / "new" / "reports"
+        with self.assertRaisesRegex(ValueError, "outside"):
+            write_comparison_reports(result, output)
+        self.assertFalse(output.parent.exists())
+
+    def test_external_reports_and_checkpoint_are_counted_without_tree_writes(self) -> None:
+        self._write_pair("one.jpg", b"one")
+        checkpoint = self.workspace / "external" / "checkpoint.json"
+        result = self._compare(
+            hash_options=HashVerificationOptions(
+                mode="source-destination",
+                limit=1,
+                batch_size=1,
+                checkpoint_path=checkpoint,
+            )
+        )
+        self.assertTrue(result["files_written"])
+        self.assertEqual(result["artifacts"]["artifact_files_written"], 1)
+        self.assertFalse(result["source_files_written"])
+        self.assertFalse(result["destination_files_written"])
+        output = self.workspace / "external" / "reports"
+        write_comparison_reports(result, output)
+        self.assertEqual(result["artifacts"]["artifact_files_written"], 3)
+        self.assertTrue(result["files_written"])
+        self.assertFalse(result["source_files_written"])
+        self.assertFalse(result["destination_files_written"])
+
     def test_permission_error_is_partial_and_reported(self) -> None:
         self._write_pair("one.jpg", b"one")
         original = os.scandir
@@ -275,7 +402,108 @@ class RelocationComparisonTests(unittest.TestCase):
         self.assertFalse(child_result["containment_safe"])
         self.assertEqual(Path(child_result["reparse_component"]), junction)
 
-    def test_stored_hash_checkpoint_resumes_without_rehashing_completed_entry(self) -> None:
+    @unittest.skipUnless(os.name == "nt", "Windows junction coverage")
+    def test_artifact_path_through_junction_into_tree_is_rejected_without_creation(self) -> None:
+        artifact_parent = self.workspace / "artifact-parent"
+        artifact_parent.mkdir()
+        junction = artifact_parent / "linked-source"
+        completed = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junction), str(self.source)],
+            capture_output=True,
+            text=True,
+        )
+        if completed.returncode != 0:
+            self.skipTest("Junction creation is unavailable")
+        target = junction / "not-created" / "report.json"
+
+        result = compare_relocation_trees(
+            RelocationComparisonRequest(
+                self.source,
+                self.destination,
+                inventory_limit=None,
+                artifact_paths=(target,),
+            )
+        )
+
+        self.assertEqual(result["status"], "blocked")
+        self.assertFalse((self.source / "not-created").exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows junction coverage")
+    def test_root_replaced_after_validation_discards_escaped_inventory(self) -> None:
+        outside = self.workspace / "outside-root-race"
+        outside.mkdir()
+        self._write(outside / "escaped.jpg", b"escaped")
+        saved = self.workspace / "saved-source"
+        replaced = {"done": False}
+
+        def replace_root(path: Path) -> None:
+            if path != self.source or replaced["done"]:
+                return
+            self.source.rename(saved)
+            completed = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(self.source), str(outside)],
+                capture_output=True,
+                text=True,
+            )
+            if completed.returncode != 0:
+                saved.rename(self.source)
+                self.skipTest("Junction creation is unavailable")
+            replaced["done"] = True
+
+        try:
+            result = compare_relocation_trees(
+                RelocationComparisonRequest(self.source, self.destination, inventory_limit=None),
+                scan_before_directory_open=replace_root,
+            )
+        finally:
+            if replaced["done"]:
+                os.rmdir(self.source)
+                saved.rename(self.source)
+
+        self.assertEqual(result["completion_status"], "partial")
+        self.assertEqual(result["source_inventory"]["file_count"], 0)
+        self.assertGreaterEqual(result["source_inventory"]["reparse_point_count"], 1)
+
+    @unittest.skipUnless(os.name == "nt", "Windows junction coverage")
+    def test_queued_directory_replaced_before_descent_discards_escaped_inventory(self) -> None:
+        queued = self.source / "queued"
+        queued.mkdir()
+        self._write(queued / "local.jpg", b"local")
+        outside = self.workspace / "outside-queued-race"
+        outside.mkdir()
+        self._write(outside / "escaped.jpg", b"escaped")
+        saved = self.workspace / "saved-queued"
+        replaced = {"done": False}
+
+        def replace_queued(path: Path) -> None:
+            if path != queued or replaced["done"]:
+                return
+            queued.rename(saved)
+            completed = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(queued), str(outside)],
+                capture_output=True,
+                text=True,
+            )
+            if completed.returncode != 0:
+                saved.rename(queued)
+                self.skipTest("Junction creation is unavailable")
+            replaced["done"] = True
+
+        try:
+            result = compare_relocation_trees(
+                RelocationComparisonRequest(self.source, self.destination, inventory_limit=None),
+                scan_before_directory_open=replace_queued,
+            )
+        finally:
+            if replaced["done"]:
+                os.rmdir(queued)
+                saved.rename(queued)
+
+        self.assertEqual(result["completion_status"], "partial")
+        self.assertEqual(result["source_inventory"]["file_count"], 0)
+        self.assertGreaterEqual(result["source_inventory"]["reparse_point_count"], 1)
+
+    def test_stored_hash_checkpoint_resume_revalidates_completed_entry(self) -> None:
         self._write_pair("a.jpg", b"a")
         self._write_pair("b.jpg", b"b")
         self._seed_db([("a.jpg", b"a"), ("b.jpg", b"b")])
@@ -295,8 +523,8 @@ class RelocationComparisonTests(unittest.TestCase):
         )
 
         with mock.patch(
-            "library_manager.relocation_compare._sha256_file",
-            wraps=self._sha256_file,
+            "library_manager.relocation_compare._sha256_stable_file",
+            wraps=relocation_compare._sha256_stable_file,
         ) as hashed:
             first = self._compare(
                 db=ReadOnlySQLite(self.db_path),
@@ -315,7 +543,8 @@ class RelocationComparisonTests(unittest.TestCase):
         self.assertTrue(resumed["hash_verification"]["complete"])
         self.assertEqual(resumed["hash_verification"]["processed"], 2)
         self.assertEqual(resumed["hash_verification"]["matched"], 2)
-        self.assertEqual(hashed.call_count, 2)
+        self.assertEqual(resumed["hash_verification"]["resume_revalidated_count"], 1)
+        self.assertEqual(hashed.call_count, 3)
         self.assertFalse(any(path.suffix == ".tmp" for path in self.workspace.iterdir()))
 
     def test_hash_interrupt_preserves_checkpointed_progress(self) -> None:
@@ -380,6 +609,91 @@ class RelocationComparisonTests(unittest.TestCase):
                 hash_options=resume,
             )
 
+    def test_stored_hash_resume_cannot_reuse_same_size_same_mtime_destination_match(self) -> None:
+        self._write_pair("a.jpg", b"a")
+        self._write_pair("b.jpg", b"b")
+        self._seed_db([("a.jpg", b"a"), ("b.jpg", b"b")])
+        checkpoint = self.workspace / "stored-stale.json"
+        self._compare(
+            db=ReadOnlySQLite(self.db_path),
+            mappings=self._mappings(),
+            hash_options=HashVerificationOptions(
+                mode="stored-destination",
+                limit=2,
+                batch_size=1,
+                checkpoint_path=checkpoint,
+            ),
+        )
+        target = self.destination / "a.jpg"
+        original = target.stat()
+        target.write_bytes(b"x")
+        os.utime(target, ns=(original.st_atime_ns, original.st_mtime_ns))
+
+        resumed = self._compare(
+            db=ReadOnlySQLite(self.db_path),
+            mappings=self._mappings(),
+            hash_options=HashVerificationOptions(
+                mode="stored-destination",
+                limit=2,
+                batch_size=1,
+                checkpoint_path=checkpoint,
+                resume=True,
+            ),
+        )
+
+        self.assertFalse(resumed["hash_verification"]["verification_successful"])
+        self.assertGreaterEqual(resumed["hash_verification"]["mismatched"], 1)
+        self.assertGreaterEqual(resumed["hash_verification"]["resume_revalidated_count"], 1)
+
+    def test_source_destination_resume_revalidates_same_metadata_changes_on_both_sides(self) -> None:
+        for changed_side in ("source", "destination"):
+            with self.subTest(changed_side=changed_side):
+                case = self.workspace / changed_side
+                source = case / "source"
+                destination = case / "destination"
+                source.mkdir(parents=True)
+                destination.mkdir()
+                for name, payload in (("a.jpg", b"a"), ("b.jpg", b"b")):
+                    self._write(source / name, payload)
+                    self._write(destination / name, payload)
+                checkpoint = case / "checkpoint.json"
+                compare_relocation_trees(
+                    RelocationComparisonRequest(
+                        source,
+                        destination,
+                        inventory_limit=None,
+                        hash_options=HashVerificationOptions(
+                            mode="source-destination",
+                            limit=2,
+                            batch_size=1,
+                            checkpoint_path=checkpoint,
+                        ),
+                    )
+                )
+                target = (source if changed_side == "source" else destination) / "a.jpg"
+                original = target.stat()
+                target.write_bytes(b"x")
+                os.utime(target, ns=(original.st_atime_ns, original.st_mtime_ns))
+
+                resumed = compare_relocation_trees(
+                    RelocationComparisonRequest(
+                        source,
+                        destination,
+                        inventory_limit=None,
+                        hash_options=HashVerificationOptions(
+                            mode="source-destination",
+                            limit=2,
+                            batch_size=1,
+                            checkpoint_path=checkpoint,
+                            resume=True,
+                        ),
+                    )
+                )
+
+                self.assertFalse(resumed["hash_verification"]["verification_successful"])
+                self.assertGreaterEqual(resumed["hash_verification"]["mismatched"], 1)
+                self.assertGreaterEqual(resumed["hash_verification"]["resume_revalidated_count"], 1)
+
     def test_incompatible_checkpoint_version_is_rejected(self) -> None:
         self._write_pair("a.jpg", b"a")
         self._seed_db([("a.jpg", b"a")])
@@ -420,14 +734,19 @@ class RelocationComparisonTests(unittest.TestCase):
             batch_size=2,
             checkpoint_path=checkpoint,
         )
-        real_hash = self._sha256_file
+        real_hash = relocation_compare._sha256_stable_file
 
-        def fail_second(path: Path) -> str:
+        def fail_second(
+            path: Path,
+            expected: object,
+            root: Path,
+            before_file_open: object,
+        ) -> str:
             if path.name == "b.jpg":
                 raise PermissionError("test")
-            return real_hash(path)
+            return real_hash(path, expected, root, before_file_open)
 
-        with mock.patch("library_manager.relocation_compare._sha256_file", side_effect=fail_second):
+        with mock.patch("library_manager.relocation_compare._sha256_stable_file", side_effect=fail_second):
             result = self._compare(
                 db=ReadOnlySQLite(self.db_path),
                 mappings=self._mappings(),
@@ -458,6 +777,92 @@ class RelocationComparisonTests(unittest.TestCase):
         self.assertEqual(result["hash_verification"]["mismatched"], 1)
         self.assertEqual(result["comparison"]["size_mismatch_count"], 0)
 
+    def test_hash_candidate_replaced_before_open_is_failed_not_accepted(self) -> None:
+        self._write_pair("a.jpg", b"a")
+        target = self.destination / "a.jpg"
+        saved = self.workspace / "saved-a.jpg"
+        replaced = {"done": False}
+
+        def replace_candidate(path: Path) -> None:
+            if path != target or replaced["done"]:
+                return
+            original = path.stat()
+            path.rename(saved)
+            path.write_bytes(b"a")
+            os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+            replaced["done"] = True
+
+        try:
+            result = compare_relocation_trees(
+                RelocationComparisonRequest(
+                    self.source,
+                    self.destination,
+                    inventory_limit=None,
+                    hash_options=HashVerificationOptions(
+                        mode="source-destination",
+                        limit=1,
+                        batch_size=1,
+                    ),
+                ),
+                hash_before_file_open=replace_candidate,
+            )
+        finally:
+            if replaced["done"]:
+                target.unlink()
+                saved.rename(target)
+
+        self.assertEqual(result["completion_status"], "partial")
+        self.assertEqual(result["hash_verification"]["failed"], 1)
+        self.assertFalse(result["hash_verification"]["verification_successful"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows junction coverage")
+    def test_hash_parent_replaced_by_junction_is_failed_not_accepted(self) -> None:
+        self._write_pair("folder/a.jpg", b"a")
+        destination_parent = self.destination / "folder"
+        target = destination_parent / "a.jpg"
+        saved = self.workspace / "saved-destination-folder"
+        outside = self.workspace / "outside-hash-parent"
+        outside.mkdir()
+        self._write(outside / "a.jpg", b"a")
+        replaced = {"done": False}
+
+        def replace_parent(path: Path) -> None:
+            if path != target or replaced["done"]:
+                return
+            destination_parent.rename(saved)
+            completed = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(destination_parent), str(outside)],
+                capture_output=True,
+                text=True,
+            )
+            if completed.returncode != 0:
+                saved.rename(destination_parent)
+                self.skipTest("Junction creation is unavailable")
+            replaced["done"] = True
+
+        try:
+            result = compare_relocation_trees(
+                RelocationComparisonRequest(
+                    self.source,
+                    self.destination,
+                    inventory_limit=None,
+                    hash_options=HashVerificationOptions(
+                        mode="source-destination",
+                        limit=1,
+                        batch_size=1,
+                    ),
+                ),
+                hash_before_file_open=replace_parent,
+            )
+        finally:
+            if replaced["done"]:
+                os.rmdir(destination_parent)
+                saved.rename(destination_parent)
+
+        self.assertEqual(result["completion_status"], "partial")
+        self.assertEqual(result["hash_verification"]["failed"], 1)
+        self.assertFalse(result["hash_verification"]["verification_successful"])
+
     def test_random_hash_sampling_is_repeatable_and_requires_complete_inventory(self) -> None:
         for name in ("a.jpg", "b.jpg", "c.jpg"):
             self._write_pair(name, name.encode("ascii"))
@@ -479,6 +884,27 @@ class RelocationComparisonTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Random hash sampling requires complete"):
             self._compare(inventory_limit=2, hash_options=options)
 
+    def test_markdown_makes_bounded_hash_population_coverage_explicit(self) -> None:
+        self._write_pair("a.jpg", b"a")
+        self._write_pair("b.jpg", b"b")
+        result = self._compare(
+            hash_options=HashVerificationOptions(
+                mode="source-destination",
+                limit=1,
+                batch_size=1,
+            )
+        )
+
+        markdown = relocation_compare.render_comparison_markdown(result)
+
+        self.assertEqual(result["status"], "ok")
+        self.assertFalse(result["hash_verification"]["selection_complete"])
+        self.assertEqual(result["hash_verification"]["eligible_total"], 2)
+        self.assertIn("Eligible total: `2`", markdown)
+        self.assertIn("Selected total: `1`", markdown)
+        self.assertIn("Selection complete: `False`", markdown)
+        self.assertIn("FULL ELIGIBLE CONTENT COVERAGE WAS NOT VERIFIED", markdown)
+
     def test_atomic_json_and_markdown_reports_refuse_implicit_overwrite(self) -> None:
         self._write_pair("one.jpg", b"one")
         result = self._compare()
@@ -490,7 +916,9 @@ class RelocationComparisonTests(unittest.TestCase):
         self.assertTrue(markdown.exists())
         payload = json.loads(manifest.read_text(encoding="utf-8"))
         self.assertEqual(payload["manifest_version"], 1)
-        self.assertFalse(payload["files_written"])
+        self.assertTrue(payload["files_written"])
+        self.assertFalse(payload["source_files_written"])
+        self.assertFalse(payload["destination_files_written"])
         self.assertEqual(payload["artifacts"]["artifact_files_written"], 2)
         self.assertIn("Apply enabled: `False`", markdown.read_text(encoding="utf-8"))
         self.assertFalse(list(output.glob("*.tmp")))
@@ -543,6 +971,98 @@ class RelocationComparisonTests(unittest.TestCase):
         self.assertTrue(payload["read_only"])
         self.assertFalse(payload["apply_enabled"])
         self.assertFalse(payload["database_written"])
+
+    def test_cli_exit_codes_distinguish_clean_differences_partial_blocked_and_operational(self) -> None:
+        tool = Path(__file__).resolve().parents[1] / "tools" / "compare_relocation.py"
+        self._write_pair("a.jpg", b"a")
+
+        def run(*extra: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [
+                    sys.executable,
+                    str(tool),
+                    "--source",
+                    str(self.source),
+                    "--destination",
+                    str(self.destination),
+                    *extra,
+                    "--summary",
+                ],
+                capture_output=True,
+                text=True,
+            )
+
+        clean = run("--complete-inventory")
+        self._write(self.source / "source-only.jpg", b"source")
+        differences = run("--complete-inventory")
+        partial = run("--inventory-limit", "1")
+        blocked = subprocess.run(
+            [
+                sys.executable,
+                str(tool),
+                "--source",
+                str(self.source),
+                "--destination",
+                str(self.source),
+                "--complete-inventory",
+                "--summary",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        missing_checkpoint = self.workspace / "missing-checkpoint.json"
+        operational = run(
+            "--complete-inventory",
+            "--hash-mode",
+            "source-destination",
+            "--hash-limit",
+            "1",
+            "--checkpoint",
+            str(missing_checkpoint),
+            "--resume",
+        )
+
+        self.assertEqual(clean.returncode, 0)
+        self.assertEqual(differences.returncode, 3)
+        self.assertEqual(partial.returncode, 4)
+        self.assertEqual(blocked.returncode, 5)
+        self.assertEqual(operational.returncode, 6)
+        self.assertEqual(json.loads(differences.stdout)["status"], "differences_found")
+        self.assertEqual(json.loads(partial.stdout)["completion_status"], "partial")
+        self.assertEqual(json.loads(blocked.stdout)["status"], "blocked")
+        self.assertEqual(json.loads(operational.stderr)["status"], "operational_failure")
+
+    def test_cli_complete_bounded_hash_sample_is_clean_but_reports_population_warning(self) -> None:
+        self._write_pair("a.jpg", b"a")
+        self._write_pair("b.jpg", b"b")
+        tool = Path(__file__).resolve().parents[1] / "tools" / "compare_relocation.py"
+        completed = subprocess.run(
+            [
+                sys.executable,
+                str(tool),
+                "--source",
+                str(self.source),
+                "--destination",
+                str(self.destination),
+                "--complete-inventory",
+                "--hash-mode",
+                "source-destination",
+                "--hash-limit",
+                "1",
+                "--hash-batch-size",
+                "1",
+                "--summary",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        payload = json.loads(completed.stdout)
+
+        self.assertEqual(completed.returncode, 0)
+        self.assertFalse(payload["hash_verification"]["selection_complete"])
+        self.assertTrue(
+            any("FULL ELIGIBLE CONTENT COVERAGE" in warning for warning in payload["warnings"])
+        )
 
     def _compare(
         self,
@@ -608,9 +1128,6 @@ class RelocationComparisonTests(unittest.TestCase):
     def _write(self, path: Path, payload: bytes) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(payload)
-
-    def _sha256_file(self, path: Path) -> str:
-        return hashlib.sha256(path.read_bytes()).hexdigest()
 
     def _assert_read_only_invariants(self, result: dict[str, object]) -> None:
         self.assertTrue(result["read_only"])
