@@ -61,6 +61,26 @@ Observed file states can include:
 
 When `compute_hashes=false`, the service does not hash files and returns `requires_hash_for_classification` where exact duplicate or replacement evidence needs a hash.
 
+## Filesystem Stability and Reparse Safety
+
+Preflight rejects a configured root or requested scope when any existing path component is a symbolic link, junction, mount point, or other reparse point. Root and scope identity are checked before and after resolution, before filesystem discovery begins.
+
+Recursive discovery uses non-following metadata and retains stable filesystem identity for queued directories and files. A queued directory is revalidated immediately before descent. File identity and its reparse-free path are revalidated before the row is retained. When hashing is requested, the retained identity is checked before opening, against the opened descriptor, after reading, and against the final path; the hash is discarded if any check fails.
+
+Detected reparse points, inaccessible entries, and identity changes are never accepted as supported or new files. They produce a conservative result:
+
+- `status=partially_available`;
+- `discovery_complete=false`;
+- `filesystem_stability_proven=false`;
+- `filesystem_issue_count` greater than zero;
+- `discovered_count_is_lower_bound=true`;
+- `missing_assessment_complete=false`;
+- `missing_count=null` and no missing rows.
+
+A root or requested-scope safety failure blocks with zero discovered rows. A later entry-level or concurrent-change failure rejects the affected content and marks the overall result incomplete. Controlled registration already requires a complete, non-lower-bound preflight and therefore cannot apply such a result.
+
+This is path-based stable-identity revalidation, not a fully handle-relative atomic filesystem snapshot. It detects and rejects the ordinary symlink, junction, reparse, directory-replacement, file-replacement, and in-place metadata-change cases covered by the tests. Operators must still keep the reviewed ingestion scope quiescent through preflight and registration.
+
 ## Large Scan Safety
 
 Large scans are gated before expensive hashing. If the discovered candidate count exceeds `large_scan_threshold` and `allow_large_scan` is false, the result is blocked with a clear warning and suggestion to narrow by root, path, or folder scope.
@@ -114,6 +134,11 @@ The response includes:
 - `database_written=false`
 - `source_files_written=false`
 - `discovered_count`
+- `discovery_complete`
+- `filesystem_stability_proven`
+- `filesystem_issue_count`
+- `discovered_count_is_lower_bound`
+- `missing_assessment_complete`
 - `supported_count`
 - classification counts
 - bounded sample rows

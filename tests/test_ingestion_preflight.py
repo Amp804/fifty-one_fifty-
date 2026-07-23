@@ -8,6 +8,7 @@ import os
 import stat
 import shutil
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -117,6 +118,9 @@ class IngestionPreflightTests(unittest.TestCase):
         self.assertTrue(summary["read_only"])
         self.assertFalse(summary["database_written"])
         self.assertEqual(summary["root_id"], "ingest_root")
+        self.assertTrue(summary["discovery_complete"])
+        self.assertTrue(summary["filesystem_stability_proven"])
+        self.assertEqual(summary["filesystem_issue_count"], 0)
 
     def test_classifications_cover_unchanged_changed_new_and_requires_hash(self) -> None:
         result = self._service().preflight(
@@ -181,7 +185,11 @@ class IngestionPreflightTests(unittest.TestCase):
 
         with mock.patch.object(service, "_iter_discovered_files", side_effect=iterator), mock.patch.object(
             service, "_missing_rows", side_effect=AssertionError("missing rows should not be assessed")
-        ), mock.patch("library_manager.ingestion_preflight._hash_file", side_effect=AssertionError("hashing should not run")):
+        ), mock.patch.object(
+            service,
+            "_hash_candidate_rows",
+            side_effect=AssertionError("hashing should not run"),
+        ):
             result = service.preflight(
                 IngestionPreflightRequest(
                     profile="fixture",
@@ -254,8 +262,10 @@ class IngestionPreflightTests(unittest.TestCase):
                     "content_hash": None,
                 }
 
-        with mock.patch.object(service, "_iter_discovered_files", side_effect=iterator), mock.patch(
-            "library_manager.ingestion_preflight._hash_file", side_effect=AssertionError("hashing should not run")
+        with mock.patch.object(service, "_iter_discovered_files", side_effect=iterator), mock.patch.object(
+            service,
+            "_hash_candidate_rows",
+            side_effect=AssertionError("hashing should not run"),
         ):
             result = service.preflight(
                 IngestionPreflightRequest(
@@ -570,9 +580,244 @@ class IngestionPreflightTests(unittest.TestCase):
             result = self._service().preflight(
                 IngestionPreflightRequest(profile="fixture", root_id="ingest_root", compute_hashes=False)
             )
-        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["status"], "partially_available")
         self.assertEqual(result["conflict_count"], 1)
+        self.assertFalse(result["discovery_complete"])
+        self.assertFalse(result["filesystem_stability_proven"])
+        self.assertFalse(result["missing_assessment_complete"])
+        self.assertTrue(result["discovered_count_is_lower_bound"])
         self.assertTrue(any("reparse point" in row["reason"].lower() for row in result["sample_rows"]))
+
+    def test_configured_root_reparse_is_blocked_before_discovery_or_hashing(self) -> None:
+        target = self.repo_root / "configured_root_target"
+        self.root.rename(target)
+        try:
+            self._create_directory_link(self.root, target)
+            service = self._service()
+            with mock.patch.object(
+                service,
+                "_iter_discovered_files",
+                side_effect=AssertionError("unsafe configured root reached discovery"),
+            ), mock.patch.object(
+                service,
+                "_hash_candidate_rows",
+                side_effect=AssertionError("unsafe configured root reached hashing"),
+            ):
+                result = service.preflight(
+                    IngestionPreflightRequest(
+                        profile="fixture",
+                        root_id="ingest_root",
+                        compute_hashes=True,
+                    )
+                )
+        finally:
+            if self.root.exists() or self.root.is_symlink():
+                self._remove_directory_link(self.root)
+            target.rename(self.root)
+
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["discovered_count"], 0)
+        self.assertFalse(result["discovery_complete"])
+        self.assertFalse(result["filesystem_stability_proven"])
+        self.assertTrue(any("reparse point" in reason.lower() for reason in result["blocked_reasons"]))
+
+    def test_real_directory_reparse_escape_is_partial_and_never_scanned(self) -> None:
+        outside = self.repo_root / "outside"
+        outside.mkdir()
+        (outside / "escaped.jpg").write_bytes(b"must-not-be-ingested")
+        escape = self.root / "escape"
+        try:
+            self._create_directory_link(escape, outside)
+            result = self._service().preflight(
+                IngestionPreflightRequest(
+                    profile="fixture",
+                    root_id="ingest_root",
+                    compute_hashes=True,
+                    sample_limit=50,
+                )
+            )
+        finally:
+            if escape.exists() or escape.is_symlink():
+                self._remove_directory_link(escape)
+
+        self.assertEqual(result["status"], "partially_available")
+        self.assertFalse(result["discovery_complete"])
+        self.assertFalse(result["filesystem_stability_proven"])
+        self.assertFalse(result["missing_assessment_complete"])
+        self.assertTrue(result["discovered_count_is_lower_bound"])
+        self.assertFalse(any(row["filename"] == "escaped.jpg" for row in result["sample_rows"]))
+        escape_row = self._sample_by_name(result, "escape")
+        self.assertEqual(escape_row["classification"], "path_conflict")
+
+    def test_queued_directory_replacement_is_rejected_before_descent(self) -> None:
+        service = self._service()
+        nested = self.root / "nested"
+        moved = self.root / "nested_original"
+        replaced = False
+
+        def replace_before_descent(path: Path) -> None:
+            nonlocal replaced
+            if path == nested and not replaced:
+                replaced = True
+                nested.rename(moved)
+                nested.mkdir()
+                (nested / "intruder.jpg").write_bytes(b"replacement-directory-content")
+
+        with mock.patch.object(service, "_before_directory_open", side_effect=replace_before_descent):
+            result = service.preflight(
+                IngestionPreflightRequest(
+                    profile="fixture",
+                    root_id="ingest_root",
+                    compute_hashes=False,
+                    sample_limit=50,
+                )
+            )
+
+        self.assertTrue(replaced)
+        self.assertEqual(result["status"], "partially_available")
+        self.assertFalse(result["discovery_complete"])
+        self.assertFalse(result["filesystem_stability_proven"])
+        self.assertFalse(result["missing_assessment_complete"])
+        self.assertFalse(any(row["filename"] == "intruder.jpg" for row in result["sample_rows"]))
+        issue = self._sample_by_name(result, "nested")
+        self.assertEqual(issue["classification"], "path_conflict")
+        self.assertIn("identity changed", issue["reason"].lower())
+
+    def test_file_replacement_before_retention_is_rejected(self) -> None:
+        service = self._service()
+        candidate = self.root / "new_only.jpg"
+        moved = self.root / "new_only.original"
+        replaced = False
+
+        def replace_before_retention(path: Path) -> None:
+            nonlocal replaced
+            if path == candidate and not replaced:
+                replaced = True
+                candidate.rename(moved)
+                candidate.write_bytes(b"replacement-file-content")
+
+        with mock.patch.object(service, "_before_file_retention", side_effect=replace_before_retention):
+            result = service.preflight(
+                IngestionPreflightRequest(
+                    profile="fixture",
+                    root_id="ingest_root",
+                    compute_hashes=False,
+                    sample_limit=50,
+                )
+            )
+
+        self.assertTrue(replaced)
+        self.assertEqual(result["status"], "partially_available")
+        self.assertFalse(result["filesystem_stability_proven"])
+        row = self._sample_by_name(result, "new_only.jpg")
+        self.assertEqual(row["classification"], "path_conflict")
+        self.assertFalse(row["supported"])
+        self.assertIsNone(row["content_hash"])
+
+    def test_parent_replacement_before_retention_is_rejected(self) -> None:
+        service = self._service()
+        nested = self.root / "nested"
+        candidate = nested / "nested_keep.jpg"
+        moved = self.root / "nested_original"
+        replaced = False
+
+        def replace_parent_before_retention(path: Path) -> None:
+            nonlocal replaced
+            if path == candidate and not replaced:
+                replaced = True
+                nested.rename(moved)
+                nested.mkdir()
+                candidate.write_bytes(b"replacement-parent-content")
+
+        with mock.patch.object(
+            service,
+            "_before_file_retention",
+            side_effect=replace_parent_before_retention,
+        ):
+            result = service.preflight(
+                IngestionPreflightRequest(
+                    profile="fixture",
+                    root_id="ingest_root",
+                    compute_hashes=False,
+                    sample_limit=50,
+                )
+            )
+
+        self.assertTrue(replaced)
+        self.assertEqual(result["status"], "partially_available")
+        self.assertFalse(result["discovery_complete"])
+        row = self._sample_by_name(result, "nested_keep.jpg")
+        self.assertEqual(row["classification"], "path_conflict")
+        self.assertIsNone(row["content_hash"])
+
+    def test_file_replacement_before_hashing_is_rejected_without_accepting_hash(self) -> None:
+        service = self._service()
+        candidate = self.root / "duplicate.jpg"
+        moved = self.root / "duplicate.original"
+        replaced = False
+
+        def replace_before_hash(path: Path) -> None:
+            nonlocal replaced
+            if path == candidate and not replaced:
+                replaced = True
+                candidate.rename(moved)
+                candidate.write_bytes(b"replacement-hash-content")
+
+        with mock.patch.object(service, "_before_file_hash", side_effect=replace_before_hash):
+            result = service.preflight(
+                IngestionPreflightRequest(
+                    profile="fixture",
+                    root_id="ingest_root",
+                    compute_hashes=True,
+                    sample_limit=50,
+                )
+            )
+
+        self.assertTrue(replaced)
+        self.assertEqual(result["status"], "partially_available")
+        self.assertFalse(result["discovery_complete"])
+        self.assertFalse(result["filesystem_stability_proven"])
+        row = self._sample_by_name(result, "duplicate.jpg")
+        self.assertEqual(row["classification"], "path_conflict")
+        self.assertIsNone(row["content_hash"])
+
+    def test_parent_replacement_before_hashing_is_rejected_without_accepting_hash(self) -> None:
+        service = self._service()
+        nested = self.root / "nested"
+        candidate = nested / "nested_keep.jpg"
+        moved = self.root / "nested_original"
+        outside = self.repo_root / "outside_hash_target"
+        outside.mkdir()
+        (outside / "nested_keep.jpg").write_bytes(b"escaped-parent-hash-content")
+        replaced = False
+
+        def replace_parent_before_hash(path: Path) -> None:
+            nonlocal replaced
+            if path == candidate and not replaced:
+                replaced = True
+                nested.rename(moved)
+                self._create_directory_link(nested, outside)
+
+        try:
+            with mock.patch.object(service, "_before_file_hash", side_effect=replace_parent_before_hash):
+                result = service.preflight(
+                    IngestionPreflightRequest(
+                        profile="fixture",
+                        root_id="ingest_root",
+                        compute_hashes=True,
+                        sample_limit=50,
+                    )
+                )
+        finally:
+            if nested.exists() or nested.is_symlink():
+                self._remove_directory_link(nested)
+
+        self.assertTrue(replaced)
+        self.assertEqual(result["status"], "partially_available")
+        self.assertFalse(result["discovery_complete"])
+        row = self._sample_by_name(result, "nested_keep.jpg")
+        self.assertEqual(row["classification"], "path_conflict")
+        self.assertIsNone(row["content_hash"])
 
     def test_max_files_and_threshold_have_distinct_behavior(self) -> None:
         service = self._service()
@@ -1017,8 +1262,12 @@ class IngestionPreflightTests(unittest.TestCase):
             result = self._service().preflight(
                 IngestionPreflightRequest(profile="fixture", root_id="ingest_root", compute_hashes=False)
             )
-        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["status"], "partially_available")
         self.assertEqual(result["conflict_count"], 1)
+        self.assertFalse(result["discovery_complete"])
+        self.assertFalse(result["filesystem_stability_proven"])
+        self.assertFalse(result["missing_assessment_complete"])
+        self.assertTrue(result["discovered_count_is_lower_bound"])
         self.assertTrue(any("reparse point" in row["reason"].lower() for row in result["sample_rows"]))
 
     def test_reports_are_writable_to_json_and_markdown(self) -> None:
@@ -1056,6 +1305,30 @@ class IngestionPreflightTests(unittest.TestCase):
 
         disposable_db.unlink()
         self.assertFalse(disposable_db.exists())
+
+    def _create_directory_link(self, link: Path, target: Path) -> None:
+        if os.name == "nt":
+            completed = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if completed.returncode != 0:
+                self.skipTest(
+                    f"Directory junction creation is unavailable: {completed.stderr.strip()}"
+                )
+            return
+        try:
+            link.symlink_to(target, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"Directory symlink creation is unavailable: {exc}")
+
+    def _remove_directory_link(self, link: Path) -> None:
+        if link.is_symlink():
+            link.unlink()
+        else:
+            link.rmdir()
 
     def _service(self) -> IngestionPreflightService:
         return IngestionPreflightService(ReadOnlySQLite(self.db_path), config=self._config())

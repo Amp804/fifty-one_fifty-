@@ -30,6 +30,7 @@ NAME_SIZE_LOOKUP_BATCH_SIZE = 300
 HASH_LOOKUP_BATCH_SIZE = 400
 HASH_CHUNK_SIZE = 1024 * 1024
 SUPPORTED_STATUSES = frozenset({"ok", "ready", "verified"})
+WINDOWS_REPARSE_ATTRIBUTE = 0x400
 
 PROPOSED_PROCESSING_STATES = (
     "metadata_pending",
@@ -81,6 +82,10 @@ class IngestionPreflightRequest:
             allow_large_scan=bool(self.allow_large_scan),
             sample_limit=_clamp_int(self.sample_limit, default=DEFAULT_SAMPLE_LIMIT, minimum=1, maximum=MAX_SAMPLE_LIMIT),
         )
+
+
+class _FilesystemSafetyError(RuntimeError):
+    pass
 
 
 class IngestionPreflightService:
@@ -147,28 +152,12 @@ class IngestionPreflightService:
         warnings.extend(resolved_root.warnings)
 
         root_path = Path(root.path)
-        if not root_path.exists():
-            return package(
-                self._blocked(
-                    normalized,
-                    warnings,
-                    blocked_reasons,
-                    started,
-                    root=root,
-                    database_root_name=resolved_root_name,
-                    reason=f"Configured root path does not exist: {root_path}",
-                    query_log_started=query_log_started,
-                ),
-                retained_rows=[],
-                root=root,
-                resolved_root_name=resolved_root_name,
-                resolved_root=resolved_root,
-            )
-
         try:
-            root_real = root_path.resolve(strict=True)
-            scoped_root = self._resolve_scoped_root(root_real, normalized.relative_path)
-        except ValueError as exc:
+            root_real, scoped_root, scoped_root_evidence = self._validate_scoped_root(
+                root_path,
+                normalized.relative_path,
+            )
+        except (ValueError, _FilesystemSafetyError) as exc:
             return package(
                 self._blocked(
                     normalized,
@@ -185,7 +174,7 @@ class IngestionPreflightService:
                 resolved_root_name=resolved_root_name,
                 resolved_root=resolved_root,
             )
-        except OSError as exc:
+        except (FileNotFoundError, PermissionError, OSError, RuntimeError) as exc:
             return package(
                 self._blocked(
                     normalized,
@@ -194,7 +183,7 @@ class IngestionPreflightService:
                     started,
                     root=root,
                     database_root_name=resolved_root_name,
-                    reason=f"Unable to resolve scoped root: {exc}",
+                    reason=f"Unable to prove scoped-root filesystem safety: {type(exc).__name__}.",
                     query_log_started=query_log_started,
                 ),
                 retained_rows=[],
@@ -203,31 +192,22 @@ class IngestionPreflightService:
                 resolved_root=resolved_root,
             )
 
-        if not scoped_root.exists():
-            return package(
-                self._blocked(
-                    normalized,
-                    warnings,
-                    blocked_reasons,
-                    started,
-                    root=root,
-                    database_root_name=resolved_root_name,
-                    reason=f"Requested scope does not exist: {scoped_root}",
-                    query_log_started=query_log_started,
-                ),
-                retained_rows=[],
-                root=root,
-                resolved_root_name=resolved_root_name,
-                resolved_root=resolved_root,
-            )
         threshold = normalized.large_scan_threshold
         retained_rows: list[dict[str, Any]] = []
         discovered_count = 0
         scan_started = perf_counter()
         processing_capped = False
         discovery_capped = False
-        for discovered in self._iter_discovered_files(scoped_root, normalized.recursive):
+        filesystem_issue_count = 0
+        for discovered in self._iter_discovered_files(
+            scoped_root,
+            normalized.recursive,
+            expected_root_evidence=scoped_root_evidence,
+        ):
             discovered_count += 1
+            discovered_was_incomplete = bool(discovered.get("discovery_incomplete"))
+            if discovered_was_incomplete:
+                filesystem_issue_count += 1
             if discovered_count > MAX_DISCOVERY_COUNT:
                 discovery_capped = True
                 warnings.append(
@@ -264,6 +244,9 @@ class IngestionPreflightService:
                         would_run=False,
                         threshold_assessment_complete=True,
                         discovered_count_is_lower_bound=True,
+                        discovery_complete=False,
+                        filesystem_stability_proven=filesystem_issue_count == 0,
+                        filesystem_issue_count=filesystem_issue_count,
                         hash_index_available=False,
                         preferred_hash_algorithm="sha256",
                         started=started,
@@ -297,12 +280,14 @@ class IngestionPreflightService:
                 normalized,
                 root_real,
             )
+            if info.get("discovery_incomplete") and not discovered_was_incomplete:
+                filesystem_issue_count += 1
             info["scan_index"] = len(retained_rows)
             retained_rows.append(info)
         scan_ms = round((perf_counter() - scan_started) * 1000.0, 3)
 
         retained_count = len(retained_rows)
-        discovery_complete = not discovery_capped
+        discovery_complete = not discovery_capped and filesystem_issue_count == 0
         threshold_assessment_complete = bool(discovery_complete or discovered_count > threshold)
         would_exceed_threshold: bool | None
         if threshold_assessment_complete:
@@ -367,7 +352,17 @@ class IngestionPreflightService:
         hash_lookup_ms = 0.0
         hash_lookup_queries = 0
         if normalized.compute_hashes and hash_candidates:
+            pre_hash_filesystem_issue_count = sum(
+                1 for row in retained_rows if row.get("discovery_incomplete")
+            )
             self._hash_candidate_rows(hash_candidates, preferred_hash_algorithm)
+            post_hash_filesystem_issue_count = sum(
+                1 for row in retained_rows if row.get("discovery_incomplete")
+            )
+            filesystem_issue_count += max(
+                0,
+                post_hash_filesystem_issue_count - pre_hash_filesystem_issue_count,
+            )
             hash_lookup_started = perf_counter()
             hash_matches, hash_lookup_queries = self._lookup_hash_matches_batch(
                 resolved_root_name,
@@ -376,9 +371,14 @@ class IngestionPreflightService:
             )
             hash_lookup_ms = round((perf_counter() - hash_lookup_started) * 1000.0, 3)
             for row in hash_candidates:
-                self._finalize_hash_row(row, hash_matches.get(str(row.get("content_hash") or "").lower(), []))
+                if row.get("content_hash"):
+                    self._finalize_hash_row(
+                        row,
+                        hash_matches.get(str(row.get("content_hash") or "").lower(), []),
+                    )
         file_hashing_ms = round((perf_counter() - file_hashing_started) * 1000.0, 3) if normalized.compute_hashes else 0.0
 
+        discovery_complete = not discovery_capped and filesystem_issue_count == 0
         classification_counts = self._classification_counts(retained_rows)
         supported_count = sum(1 for row in retained_rows if row["supported"])
         missing_assessment_complete = discovery_complete and not processing_capped and files_table_available
@@ -398,7 +398,12 @@ class IngestionPreflightService:
             missing_count = len(missing_rows)
             missing_file_queries = 1
         status = "ok"
-        if processing_capped or discovery_capped or (normalized.compute_hashes and not hash_index_available):
+        if (
+            processing_capped
+            or discovery_capped
+            or filesystem_issue_count
+            or (normalized.compute_hashes and not hash_index_available)
+        ):
             status = "partially_available"
         if processing_capped:
             warnings.append(
@@ -412,6 +417,15 @@ class IngestionPreflightService:
                 f"Discovery hard cap reached at {MAX_DISCOVERY_COUNT}; counts may be incomplete for the full scope."
             )
             warnings.append("Missing files were not assessed because filesystem discovery ended before the scope was complete.")
+        if filesystem_issue_count:
+            issue_label = "entry or path" if filesystem_issue_count == 1 else "entries or paths"
+            warnings.append(
+                f"Filesystem safety could not be proven for {filesystem_issue_count} encountered "
+                f"{issue_label}; affected content was rejected."
+            )
+            warnings.append(
+                "Missing files were not assessed because the filesystem scope was not proven stable and reparse-free."
+            )
         if not hash_index_available and normalized.compute_hashes:
             warnings.append("Exact duplicate detection is partially available because asset_hashes is missing.")
         if would_exceed_threshold is True and not normalized.allow_large_scan:
@@ -447,6 +461,9 @@ class IngestionPreflightService:
             would_run=not would_exceed_threshold or normalized.allow_large_scan,
             threshold_assessment_complete=threshold_assessment_complete,
             discovered_count_is_lower_bound=not discovery_complete,
+            discovery_complete=discovery_complete,
+            filesystem_stability_proven=filesystem_issue_count == 0,
+            filesystem_issue_count=filesystem_issue_count,
             hash_index_available=hash_index_available,
             preferred_hash_algorithm=preferred_hash_algorithm,
             started=started,
@@ -475,17 +492,54 @@ class IngestionPreflightService:
             resolved_root_name=resolved_root_name,
         )
 
-    def _resolve_scoped_root(self, root_path: Path, relative_path: str | None) -> Path:
+    def _validate_scoped_root(
+        self,
+        root_path: Path,
+        relative_path: str | None,
+    ) -> tuple[Path, Path, dict[str, int]]:
+        supplied_root = Path(root_path)
+        if not supplied_root.is_absolute():
+            raise ValueError("Configured root path must be absolute")
+        if any(part in {".", ".."} for part in supplied_root.parts):
+            raise ValueError("Configured root path may not contain dot or traversal segments")
+        lexical_root = Path(os.path.abspath(supplied_root))
+        self._assert_reparse_free_path(lexical_root)
+        root_before = os.lstat(lexical_root)
+        if not stat.S_ISDIR(root_before.st_mode):
+            raise ValueError("Configured root path is not a directory")
+
         scope = relative_path or ""
-        if not scope:
-            return root_path
-        scoped = root_path / Path(scope)
-        scoped_real = scoped.resolve(strict=False)
-        try:
-            scoped_real.relative_to(root_path)
-        except ValueError as exc:
-            raise ValueError("Requested scope escapes the configured root") from exc
-        return scoped_real
+        lexical_scope = lexical_root / Path(scope) if scope else lexical_root
+        self._assert_reparse_free_path(lexical_scope)
+        scope_before = os.lstat(lexical_scope)
+        if not stat.S_ISDIR(scope_before.st_mode):
+            raise ValueError("Requested scope is not a directory")
+
+        resolved_root = lexical_root.resolve(strict=True)
+        resolved_scope = lexical_scope.resolve(strict=True)
+        if not _path_is_equal_or_beneath(resolved_scope, resolved_root):
+            raise ValueError("Requested scope escapes the configured root")
+
+        root_after = os.lstat(lexical_root)
+        scope_after = os.lstat(lexical_scope)
+        if (
+            _is_reparse_stat(root_after)
+            or not _same_filesystem_identity(root_before, root_after)
+            or not _stable_metadata_matches(root_before, root_after, include_size=False)
+        ):
+            raise _FilesystemSafetyError(
+                "Configured root changed while its filesystem safety was being inspected."
+            )
+        if (
+            _is_reparse_stat(scope_after)
+            or not _same_filesystem_identity(scope_before, scope_after)
+            or not _stable_metadata_matches(scope_before, scope_after, include_size=False)
+        ):
+            raise _FilesystemSafetyError(
+                "Requested scope changed while its filesystem safety was being inspected."
+            )
+        self._assert_reparse_free_path(lexical_scope)
+        return resolved_root, lexical_scope, _stat_evidence(scope_after)
 
     def _default_root_file_state(self, root: LibraryRootConfig | None, root_name: str | None) -> dict[str, Any]:
         if root_name is None or not self.db.table_exists("files"):
@@ -578,104 +632,165 @@ class IngestionPreflightService:
             ],
         }
 
-    def _iter_discovered_files(self, scoped_root: Path, recursive: bool):
-        stack = [scoped_root]
+    def _iter_discovered_files(
+        self,
+        scoped_root: Path,
+        recursive: bool,
+        *,
+        expected_root_evidence: dict[str, int] | None = None,
+    ):
+        if expected_root_evidence is None:
+            try:
+                root_details = os.lstat(scoped_root)
+                expected_root_evidence = _stat_evidence(root_details)
+            except (FileNotFoundError, PermissionError, OSError) as exc:
+                yield self._filesystem_issue_row(
+                    scoped_root,
+                    f"Unable to inspect requested scope before traversal: {type(exc).__name__}.",
+                    classification="unreadable",
+                )
+                return
+        stack: list[tuple[Path, dict[str, int]]] = [(scoped_root, expected_root_evidence)]
         visited: set[str] = set()
         while stack:
-            current = stack.pop()
-            current_key = str(current.resolve(strict=False)).lower()
+            current, expected_evidence = stack.pop()
+            current_key = os.path.normcase(os.path.abspath(current))
             if current_key in visited:
                 continue
             visited.add(current_key)
             try:
-                with os.scandir(current) as entries:
-                    for entry in entries:
-                        try:
-                            entry_path = Path(entry.path)
-                            if entry.is_dir(follow_symlinks=False):
-                                if self._is_directory_escape(entry):
-                                    yield {
-                                        "path": str(entry_path),
-                                        "relative_path": None,
-                                        "filename": entry.name,
-                                        "extension": "",
-                                        "size_bytes": None,
-                                        "mtime_ns": None,
-                                        "supported": False,
-                                        "readable": False,
-                                        "classification": "path_conflict",
-                                        "reason": "Directory symlink or reparse point was skipped to preserve root containment.",
-                                        "hash_needed": False,
-                                        "hash_algorithm": None,
-                                        "content_hash": None,
-                                    }
-                                    continue
-                                if recursive:
-                                    stack.append(entry_path)
-                                continue
-                            if not entry.is_file(follow_symlinks=False):
-                                continue
-                            stat_result = entry.stat(follow_symlinks=False)
-                            yield {
-                                "path": str(entry_path),
-                                "relative_path": None,
-                                "filename": entry.name,
-                                "extension": entry_path.suffix.lower(),
-                                "size_bytes": int(stat_result.st_size),
-                                "mtime_ns": int(stat_result.st_mtime_ns),
-                                "supported": entry_path.suffix.lower() in IMAGE_EXTENSIONS,
-                                "readable": True,
-                                "classification": None,
-                                "reason": "",
-                                "hash_needed": False,
-                                "hash_algorithm": None,
-                                "content_hash": None,
-                            }
-                        except OSError as exc:
-                            yield {
-                                "path": str(entry.path),
-                                "relative_path": None,
-                                "filename": entry.name,
-                                "extension": Path(entry.name).suffix.lower(),
-                                "size_bytes": None,
-                                "mtime_ns": None,
-                                "supported": Path(entry.name).suffix.lower() in IMAGE_EXTENSIONS,
-                                "readable": False,
-                                "classification": "unreadable",
-                                "reason": f"Unable to inspect file: {exc}",
-                                "hash_needed": False,
-                                "hash_algorithm": None,
-                                "content_hash": None,
-                            }
-            except OSError as exc:
+                self._before_directory_open(current)
+                before = os.lstat(current)
+                if (
+                    _is_reparse_stat(before)
+                    or not stat.S_ISDIR(before.st_mode)
+                    or not _evidence_matches_stat(expected_evidence, before, include_size=False)
+                ):
+                    raise _FilesystemSafetyError(
+                        "Directory identity changed before traversal."
+                    )
+                with os.scandir(current) as iterator:
+                    entries = sorted(iterator, key=lambda item: (item.name.casefold(), item.name))
+                staged: list[tuple[Path, os.stat_result]] = []
+                for entry in entries:
+                    entry_path = Path(entry.path)
+                    try:
+                        if entry.is_symlink():
+                            yield self._filesystem_issue_row(
+                                entry_path,
+                                "Symlink or reparse point was skipped to preserve root containment.",
+                            )
+                            continue
+                        entry_details = entry.stat(follow_symlinks=False)
+                        if _is_reparse_stat(entry_details):
+                            yield self._filesystem_issue_row(
+                                entry_path,
+                                "Symlink or reparse point was skipped to preserve root containment.",
+                            )
+                            continue
+                        details = os.lstat(entry_path)
+                        if _is_reparse_stat(details):
+                            yield self._filesystem_issue_row(
+                                entry_path,
+                                "Symlink or reparse point was skipped to preserve root containment.",
+                            )
+                            continue
+                        if stat.S_IFMT(entry_details.st_mode) != stat.S_IFMT(details.st_mode):
+                            raise _FilesystemSafetyError(
+                                "Filesystem entry changed while it was being inspected."
+                            )
+                        staged.append((entry_path, details))
+                    except (FileNotFoundError, PermissionError, OSError) as exc:
+                        yield self._filesystem_issue_row(
+                            entry_path,
+                            f"Unable to inspect filesystem entry: {type(exc).__name__}.",
+                            classification="unreadable",
+                        )
+                after = os.lstat(current)
+                if (
+                    _is_reparse_stat(after)
+                    or not _same_filesystem_identity(before, after)
+                    or not _evidence_matches_stat(expected_evidence, after, include_size=False)
+                    or not _stable_metadata_matches(before, after, include_size=False)
+                ):
+                    raise _FilesystemSafetyError(
+                        "Directory identity changed while it was being traversed."
+                    )
+            except _FilesystemSafetyError as exc:
+                yield self._filesystem_issue_row(current, str(exc))
+                continue
+            except (FileNotFoundError, PermissionError, OSError) as exc:
+                yield self._filesystem_issue_row(
+                    current,
+                    f"Unable to read directory safely: {type(exc).__name__}.",
+                    classification="unreadable",
+                )
+                continue
+
+            for entry_path, details in staged:
+                if stat.S_ISDIR(details.st_mode):
+                    if recursive:
+                        stack.append((entry_path, _stat_evidence(details)))
+                    continue
+                if not stat.S_ISREG(details.st_mode):
+                    continue
                 yield {
-                    "path": str(current),
+                    "path": str(entry_path),
                     "relative_path": None,
-                    "filename": current.name,
-                    "extension": current.suffix.lower(),
-                    "size_bytes": None,
-                    "mtime_ns": None,
-                    "supported": False,
-                    "readable": False,
-                    "classification": "unreadable",
-                    "reason": f"Unable to read directory: {exc}",
+                    "filename": entry_path.name,
+                    "extension": entry_path.suffix.lower(),
+                    "size_bytes": int(details.st_size),
+                    "mtime_ns": int(details.st_mtime_ns),
+                    "supported": entry_path.suffix.lower() in IMAGE_EXTENSIONS,
+                    "readable": True,
+                    "classification": None,
+                    "reason": "",
                     "hash_needed": False,
                     "hash_algorithm": None,
                     "content_hash": None,
+                    "_filesystem_evidence": _stat_evidence(details),
                 }
 
-    def _is_directory_escape(self, entry: Any) -> bool:
-        if entry.is_symlink():
-            return True
-        if os.name != "nt":
-            return False
-        try:
-            stat_result = entry.stat(follow_symlinks=False)
-        except OSError:
-            return True
-        attributes = getattr(stat_result, "st_file_attributes", 0)
-        reparse_bit = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-        return bool(attributes & reparse_bit)
+    def _before_directory_open(self, path: Path) -> None:
+        return None
+
+    def _before_file_retention(self, path: Path) -> None:
+        return None
+
+    def _before_file_hash(self, path: Path) -> None:
+        return None
+
+    def _filesystem_issue_row(
+        self,
+        path: Path,
+        reason: str,
+        *,
+        classification: str = "path_conflict",
+    ) -> dict[str, Any]:
+        return {
+            "path": str(path),
+            "relative_path": None,
+            "filename": path.name,
+            "extension": path.suffix.lower(),
+            "size_bytes": None,
+            "mtime_ns": None,
+            "supported": False,
+            "readable": False,
+            "classification": classification,
+            "reason": reason,
+            "hash_needed": False,
+            "hash_algorithm": None,
+            "content_hash": None,
+            "discovery_incomplete": True,
+        }
+
+    def _assert_reparse_free_path(self, path: Path) -> None:
+        for component in _path_components(Path(os.path.abspath(path))):
+            details = os.lstat(component)
+            if _is_reparse_stat(details):
+                raise _FilesystemSafetyError(
+                    "Filesystem traversal includes a symlink, junction, mount point, or reparse point."
+                )
 
     def _build_discovered_row(
         self,
@@ -684,20 +799,55 @@ class IngestionPreflightService:
         root_path: Path,
     ) -> dict[str, Any]:
         path = Path(row["path"])
+        if row.get("discovery_incomplete"):
+            row["display_path"] = display_path(request.root_id, None, row["path"])
+            return row
+        expected_evidence = row.get("_filesystem_evidence")
         try:
-            root_relative_path = str(path.resolve(strict=False).relative_to(root_path))
-        except ValueError:
+            if expected_evidence:
+                self._before_file_retention(path)
+                self._assert_reparse_free_path(path)
+                before = os.lstat(path)
+                if (
+                    _is_reparse_stat(before)
+                    or not stat.S_ISREG(before.st_mode)
+                    or not _evidence_matches_stat(expected_evidence, before)
+                ):
+                    raise _FilesystemSafetyError(
+                        "File identity changed between discovery and retention."
+                    )
+            resolved_path = path.resolve(strict=bool(expected_evidence))
+            if not _path_is_equal_or_beneath(resolved_path, root_path):
+                raise _FilesystemSafetyError(
+                    "Discovered file escapes the configured root."
+                )
+            root_relative_path = os.path.relpath(path, root_path)
+            if expected_evidence:
+                after = os.lstat(path)
+                if (
+                    _is_reparse_stat(after)
+                    or not _evidence_matches_stat(expected_evidence, after)
+                    or not _same_filesystem_identity(before, after)
+                    or not _stable_metadata_matches(before, after)
+                ):
+                    raise _FilesystemSafetyError(
+                        "File identity changed while discovery evidence was retained."
+                    )
+        except (ValueError, _FilesystemSafetyError, FileNotFoundError, PermissionError, OSError, RuntimeError) as exc:
             row["classification"] = "path_conflict"
-            row["reason"] = "Discovered file escapes the configured root through a symlink or reparse point."
+            row["reason"] = f"Filesystem safety could not be proven for the discovered file: {exc}"
             row["readable"] = False
             row["supported"] = False
             row["relative_path"] = None
             row["display_path"] = display_path(request.root_id, None, row["path"])
+            row["hash_needed"] = False
+            row["discovery_incomplete"] = True
             return row
         root_relative_path = self._normalize_relative_path(root_relative_path)
         row["relative_path"] = root_relative_path
         row["relative_path_alt"] = self._relative_path_variants(root_relative_path)[1]
         row["display_path"] = display_path(request.root_id, root_relative_path, row["path"])
+        row["_approved_root_path"] = str(root_path)
         if not row["readable"]:
             row["classification"] = row["classification"] or "unreadable"
             return row
@@ -746,22 +896,19 @@ class IngestionPreflightService:
         if not candidate_rows:
             return
         if not self.db.table_exists("asset_hashes"):
+            self._hash_candidate_rows(candidate_rows, "sha256")
             for row in candidate_rows:
-                row["hash_algorithm"] = "sha256"
-                row["content_hash"] = _hash_file(Path(row["path"]), algorithm="sha256")
+                if not row.get("content_hash"):
+                    continue
                 self._finalize_hash_row(row, [])
             return
         for start in range(0, len(candidate_rows), 100):
             batch = candidate_rows[start : start + 100]
-            hashes_by_value: dict[str, list[int]] = {}
-            for row in batch:
-                algorithm = preferred_hash_algorithm
-                content_hash = _hash_file(Path(row["path"]), algorithm=algorithm)
-                row["hash_algorithm"] = algorithm
-                row["content_hash"] = content_hash
-                hashes_by_value.setdefault(content_hash.lower(), []).append(id(row))
+            self._hash_candidate_rows(batch, preferred_hash_algorithm)
             matched = self._lookup_hash_matches(resolved_root_name, preferred_hash_algorithm, [row["content_hash"] for row in batch if row.get("content_hash")])
             for row in batch:
+                if not row.get("content_hash"):
+                    continue
                 self._finalize_hash_row(row, matched.get(str(row.get("content_hash") or "").lower(), []))
 
     def _finalize_hash_row(self, row: dict[str, Any], matched_file_ids: list[int]) -> None:
@@ -971,7 +1118,77 @@ class IngestionPreflightService:
         for row in rows:
             algorithm = preferred_hash_algorithm
             row["hash_algorithm"] = algorithm
-            row["content_hash"] = _hash_file(Path(row["path"]), algorithm=algorithm)
+            try:
+                row["content_hash"] = self._hash_stable_file(row, algorithm)
+            except (ValueError, _FilesystemSafetyError, FileNotFoundError, PermissionError, OSError, RuntimeError) as exc:
+                row["content_hash"] = None
+                row["classification"] = "path_conflict"
+                row["reason"] = f"File hashing was rejected because filesystem safety could not be proven: {exc}"
+                row["readable"] = False
+                row["supported"] = False
+                row["hash_needed"] = False
+                row["discovery_incomplete"] = True
+
+    def _hash_stable_file(self, row: dict[str, Any], algorithm: str) -> str:
+        path = Path(str(row["path"]))
+        approved_root = Path(str(row.get("_approved_root_path") or ""))
+        expected_evidence = row.get("_filesystem_evidence")
+        if not approved_root.is_absolute() or not expected_evidence:
+            raise _FilesystemSafetyError("Retained filesystem identity evidence is unavailable.")
+        if not _path_is_equal_or_beneath(path, approved_root):
+            raise _FilesystemSafetyError("Hash candidate is outside its approved root.")
+
+        self._assert_reparse_free_path(path)
+        before = os.lstat(path)
+        if (
+            _is_reparse_stat(before)
+            or not stat.S_ISREG(before.st_mode)
+            or not _evidence_matches_stat(expected_evidence, before)
+        ):
+            raise _FilesystemSafetyError("Hash candidate changed after discovery.")
+        self._before_file_hash(path)
+
+        descriptor = os.open(path, os.O_RDONLY | int(getattr(os, "O_BINARY", 0) or 0))
+        try:
+            opened = os.fstat(descriptor)
+            if (
+                not _same_filesystem_identity(before, opened)
+                or not _evidence_matches_stat(expected_evidence, opened)
+            ):
+                raise _FilesystemSafetyError("Hash candidate changed before it was opened.")
+            self._assert_reparse_free_path(path)
+            opened_path = os.lstat(path)
+            if (
+                not _same_filesystem_identity(opened, opened_path)
+                or not _evidence_matches_stat(expected_evidence, opened_path)
+            ):
+                raise _FilesystemSafetyError(
+                    "Hash candidate path changed before content was read."
+                )
+            hasher = hashlib.new(algorithm)
+            while True:
+                chunk = os.read(descriptor, HASH_CHUNK_SIZE)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+            after_handle = os.fstat(descriptor)
+            if (
+                not _same_filesystem_identity(opened, after_handle)
+                or not _evidence_matches_stat(expected_evidence, after_handle)
+                or not _stable_metadata_matches(opened, after_handle)
+            ):
+                raise _FilesystemSafetyError("Hash candidate changed while it was read.")
+        finally:
+            os.close(descriptor)
+
+        self._assert_reparse_free_path(path)
+        after_path = os.lstat(path)
+        if (
+            not _same_filesystem_identity(opened, after_path)
+            or not _evidence_matches_stat(expected_evidence, after_path)
+        ):
+            raise _FilesystemSafetyError("Hash candidate path changed after it was read.")
+        return hasher.hexdigest()
 
     def _lookup_existing_rows(self, root_name: str, relative_path: str) -> list[dict[str, Any]]:
         if not self.db.table_exists("files"):
@@ -1164,6 +1381,9 @@ class IngestionPreflightService:
         would_run: bool,
         threshold_assessment_complete: bool,
         discovered_count_is_lower_bound: bool,
+        discovery_complete: bool,
+        filesystem_stability_proven: bool,
+        filesystem_issue_count: int,
         hash_index_available: bool,
         preferred_hash_algorithm: str,
         requested_root_id: str,
@@ -1225,6 +1445,9 @@ class IngestionPreflightService:
             "would_exceed_threshold": would_exceed_threshold,
             "threshold_assessment_complete": threshold_assessment_complete,
             "discovered_count_is_lower_bound": discovered_count_is_lower_bound,
+            "discovery_complete": discovery_complete,
+            "filesystem_stability_proven": filesystem_stability_proven,
+            "filesystem_issue_count": filesystem_issue_count,
             "would_run": would_run,
             "classification_counts": counts,
             "sample_rows": sample_rows,
@@ -1258,6 +1481,9 @@ class IngestionPreflightService:
                 "missing_assessment_complete": missing_assessment_complete,
                 "missing_count": missing_count,
                 "discovered_count_is_lower_bound": discovered_count_is_lower_bound,
+                "discovery_complete": discovery_complete,
+                "filesystem_stability_proven": filesystem_stability_proven,
+                "filesystem_issue_count": filesystem_issue_count,
                 "threshold_assessment_complete": threshold_assessment_complete,
                 "path_lookup_queries": path_lookup_queries,
                 "name_size_lookup_queries": name_size_lookup_queries,
@@ -1348,6 +1574,9 @@ class IngestionPreflightService:
             "would_exceed_threshold": False,
             "threshold_assessment_complete": False,
             "discovered_count_is_lower_bound": False,
+            "discovery_complete": False,
+            "filesystem_stability_proven": False,
+            "filesystem_issue_count": 0,
             "would_run": False,
             "classification_counts": {},
             "sample_rows": [],
@@ -1429,6 +1658,9 @@ def render_markdown(result: dict[str, Any]) -> str:
         f"- would_exceed_threshold: `{result.get('would_exceed_threshold')}`",
         f"- threshold_assessment_complete: `{result.get('threshold_assessment_complete')}`",
         f"- discovered_count_is_lower_bound: `{result.get('discovered_count_is_lower_bound')}`",
+        f"- discovery_complete: `{result.get('discovery_complete')}`",
+        f"- filesystem_stability_proven: `{result.get('filesystem_stability_proven')}`",
+        f"- filesystem_issue_count: `{result.get('filesystem_issue_count')}`",
         f"- would_run: `{result.get('would_run')}`",
         "",
         "## Warnings",
@@ -1574,9 +1806,89 @@ def _is_acceptable_hash_status(status: str) -> bool:
     return status.lower() in SUPPORTED_STATUSES
 
 
-def _hash_file(path: Path, *, algorithm: str = "sha256") -> str:
-    hasher = hashlib.new(algorithm)
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(HASH_CHUNK_SIZE), b""):
-            hasher.update(chunk)
-    return hasher.hexdigest()
+def _stat_evidence(details: os.stat_result) -> dict[str, int]:
+    return {
+        "device": int(details.st_dev),
+        "inode": int(details.st_ino),
+        "file_type": int(stat.S_IFMT(details.st_mode)),
+        "size_bytes": int(details.st_size),
+        "mtime_ns": int(details.st_mtime_ns),
+        "ctime_ns": int(details.st_ctime_ns),
+        "file_attributes": int(getattr(details, "st_file_attributes", 0) or 0),
+    }
+
+
+def _same_filesystem_identity(first: os.stat_result, second: os.stat_result) -> bool:
+    return _identity_values_equal(_stat_evidence(first), _stat_evidence(second))
+
+
+def _identity_values_equal(first: dict[str, int], second: dict[str, int]) -> bool:
+    first_inode = int(first.get("inode") or 0)
+    second_inode = int(second.get("inode") or 0)
+    return bool(
+        first_inode
+        and second_inode
+        and int(first.get("device") or 0) == int(second.get("device") or 0)
+        and first_inode == second_inode
+        and int(first.get("file_type") or 0) == int(second.get("file_type") or 0)
+    )
+
+
+def _evidence_matches_stat(
+    evidence: dict[str, int],
+    details: os.stat_result,
+    *,
+    include_size: bool = True,
+) -> bool:
+    actual = _stat_evidence(details)
+    if not _identity_values_equal(evidence, actual):
+        return False
+    return _stable_evidence_matches(evidence, actual, include_size=include_size)
+
+
+def _stable_metadata_matches(
+    first: os.stat_result,
+    second: os.stat_result,
+    *,
+    include_size: bool = True,
+) -> bool:
+    return _stable_evidence_matches(
+        _stat_evidence(first),
+        _stat_evidence(second),
+        include_size=include_size,
+    )
+
+
+def _stable_evidence_matches(
+    first: dict[str, int],
+    second: dict[str, int],
+    *,
+    include_size: bool,
+) -> bool:
+    keys = ["mtime_ns", "ctime_ns", "file_attributes"]
+    if include_size:
+        keys.append("size_bytes")
+    return all(int(first.get(key) or 0) == int(second.get(key) or 0) for key in keys)
+
+
+def _path_components(path: Path) -> list[Path]:
+    return [*reversed(path.parents), path]
+
+
+def _path_is_equal_or_beneath(path: Path, root: Path) -> bool:
+    try:
+        common = os.path.commonpath((str(path), str(root)))
+    except ValueError:
+        return False
+    return os.path.normcase(common) == os.path.normcase(str(root))
+
+
+def _is_reparse_stat(details: os.stat_result) -> bool:
+    attributes = int(getattr(details, "st_file_attributes", 0) or 0)
+    reparse_flag = int(
+        getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", WINDOWS_REPARSE_ATTRIBUTE)
+        or WINDOWS_REPARSE_ATTRIBUTE
+    )
+    if attributes & reparse_flag:
+        return True
+    return stat.S_ISLNK(int(getattr(details, "st_mode", 0) or 0))
