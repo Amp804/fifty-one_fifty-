@@ -817,11 +817,14 @@ class IngestionPreflightService:
                         "File identity changed between discovery and retention."
                     )
             resolved_path = path.resolve(strict=bool(expected_evidence))
-            if not _path_is_equal_or_beneath(resolved_path, root_path):
+            root_relative_path = _relative_path_beneath(path, root_path)
+            if (
+                root_relative_path is None
+                or not _path_is_equal_or_beneath(resolved_path, root_path)
+            ):
                 raise _FilesystemSafetyError(
                     "Discovered file escapes the configured root."
                 )
-            root_relative_path = os.path.relpath(path, root_path)
             if expected_evidence:
                 after = os.lstat(path)
                 if (
@@ -1135,7 +1138,7 @@ class IngestionPreflightService:
         expected_evidence = row.get("_filesystem_evidence")
         if not approved_root.is_absolute() or not expected_evidence:
             raise _FilesystemSafetyError("Retained filesystem identity evidence is unavailable.")
-        if not _path_is_equal_or_beneath(path, approved_root):
+        if _relative_path_beneath(path, approved_root) is None:
             raise _FilesystemSafetyError("Hash candidate is outside its approved root.")
 
         self._assert_reparse_free_path(path)
@@ -1876,11 +1879,105 @@ def _path_components(path: Path) -> list[Path]:
 
 
 def _path_is_equal_or_beneath(path: Path, root: Path) -> bool:
+    return _relative_path_beneath(path, root) is not None
+
+
+def _relative_path_beneath(path: Path, root: Path) -> str | None:
+    candidate = Path(os.path.abspath(path))
+    parent = Path(os.path.abspath(root))
+
+    identity_relative = _relative_path_from_filesystem_identity(candidate, parent)
+    if identity_relative is None:
+        return None
+
+    projected_candidate = _project_path_from_existing_ancestor(candidate)
+    projected_parent = _project_path_from_existing_ancestor(parent)
+    if (
+        projected_candidate is not None
+        and projected_parent is not None
+        and _rendered_path_is_equal_or_beneath(projected_candidate, projected_parent)
+    ):
+        return os.path.relpath(projected_candidate, projected_parent)
+    return None
+
+
+def _project_path_from_existing_ancestor(path: Path) -> Path | None:
+    candidate = Path(os.path.abspath(path))
+    missing_suffix: list[str] = []
+    current = candidate
+    while True:
+        try:
+            os.lstat(current)
+            break
+        except (FileNotFoundError, NotADirectoryError):
+            parent = current.parent
+            if parent == current:
+                return None
+            missing_suffix.append(current.name)
+            current = parent
+        except (PermissionError, OSError):
+            return None
     try:
-        common = os.path.commonpath((str(path), str(root)))
+        return current.resolve(strict=True).joinpath(*reversed(missing_suffix))
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _relative_path_from_filesystem_identity(path: Path, root: Path) -> str | None:
+    try:
+        root_details = os.lstat(root)
+    except (FileNotFoundError, NotADirectoryError, PermissionError, OSError):
+        return None
+    if _is_reparse_stat(root_details):
+        return None
+
+    current = path
+    missing_parts: list[str] = []
+    while True:
+        try:
+            os.lstat(current)
+            break
+        except (FileNotFoundError, NotADirectoryError):
+            parent = current.parent
+            if parent == current:
+                return None
+            missing_parts.append(current.name)
+            current = parent
+        except (PermissionError, OSError):
+            return None
+
+    existing_parts: list[str] = []
+    while True:
+        try:
+            current_details = os.lstat(current)
+        except (FileNotFoundError, NotADirectoryError, PermissionError, OSError):
+            return None
+        if _is_reparse_stat(current_details):
+            return None
+        if _same_filesystem_identity(current_details, root_details):
+            relative_parts = [
+                *reversed(existing_parts),
+                *reversed(missing_parts),
+            ]
+            return os.path.join(*relative_parts) if relative_parts else "."
+        parent = current.parent
+        if parent == current:
+            return None
+        existing_parts.append(current.name)
+        current = parent
+
+
+def _rendered_path_is_equal_or_beneath(path: Path, root: Path) -> bool:
+    path_text = os.path.normpath(os.path.abspath(path))
+    root_text = os.path.normpath(os.path.abspath(root))
+    if os.name == "nt":
+        path_text = os.path.normcase(path_text).casefold()
+        root_text = os.path.normcase(root_text).casefold()
+    try:
+        common = os.path.commonpath((path_text, root_text))
     except ValueError:
         return False
-    return os.path.normcase(common) == os.path.normcase(str(root))
+    return common == root_text
 
 
 def _is_reparse_stat(details: os.stat_result) -> bool:

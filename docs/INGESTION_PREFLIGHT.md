@@ -67,6 +67,8 @@ Preflight rejects a configured root or requested scope when any existing path co
 
 Recursive discovery uses non-following metadata and retains stable filesystem identity for queued directories and files. A queued directory is revalidated immediately before descent. File identity and its reparse-free path are revalidated before the row is retained. When hashing is requested, the retained identity is checked before opening, against the opened descriptor, after reading, and against the final path; the hash is discarded if any check fails.
 
+On Windows, containment and root-relative path calculations require both filesystem-identity ancestry and canonical projection with rendered containment so equivalent long and 8.3 short-name spellings remain inside the same approved root. Missing descendants are projected from their deepest existing ancestor and compared with normalized, case-insensitive Windows semantics. Containment fails closed when either proof cannot be established; this alias handling does not permit reparse-backed traversal.
+
 Detected reparse points, inaccessible entries, and identity changes are never accepted as supported or new files. They produce a conservative result:
 
 - `status=partially_available`;

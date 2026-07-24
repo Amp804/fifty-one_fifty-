@@ -22,6 +22,8 @@ from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.ingestion_preflight import (
     IngestionPreflightRequest,
     IngestionPreflightService,
+    _path_is_equal_or_beneath,
+    _relative_path_beneath,
     infer_ingestion_preflight_format,
     render_markdown,
     write_ingestion_preflight_report,
@@ -657,7 +659,7 @@ class IngestionPreflightTests(unittest.TestCase):
 
         def replace_before_descent(path: Path) -> None:
             nonlocal replaced
-            if path == nested and not replaced:
+            if self._same_path(path, nested) and not replaced:
                 replaced = True
                 nested.rename(moved)
                 nested.mkdir()
@@ -691,7 +693,7 @@ class IngestionPreflightTests(unittest.TestCase):
 
         def replace_before_retention(path: Path) -> None:
             nonlocal replaced
-            if path == candidate and not replaced:
+            if self._same_path(path, candidate) and not replaced:
                 replaced = True
                 candidate.rename(moved)
                 candidate.write_bytes(b"replacement-file-content")
@@ -723,7 +725,7 @@ class IngestionPreflightTests(unittest.TestCase):
 
         def replace_parent_before_retention(path: Path) -> None:
             nonlocal replaced
-            if path == candidate and not replaced:
+            if self._same_path(path, candidate) and not replaced:
                 replaced = True
                 nested.rename(moved)
                 nested.mkdir()
@@ -758,7 +760,7 @@ class IngestionPreflightTests(unittest.TestCase):
 
         def replace_before_hash(path: Path) -> None:
             nonlocal replaced
-            if path == candidate and not replaced:
+            if self._same_path(path, candidate) and not replaced:
                 replaced = True
                 candidate.rename(moved)
                 candidate.write_bytes(b"replacement-hash-content")
@@ -793,7 +795,7 @@ class IngestionPreflightTests(unittest.TestCase):
 
         def replace_parent_before_hash(path: Path) -> None:
             nonlocal replaced
-            if path == candidate and not replaced:
+            if self._same_path(path, candidate) and not replaced:
                 replaced = True
                 nested.rename(moved)
                 self._create_directory_link(nested, outside)
@@ -812,6 +814,7 @@ class IngestionPreflightTests(unittest.TestCase):
             if nested.exists() or nested.is_symlink():
                 self._remove_directory_link(nested)
 
+        self.assertTrue((outside / "nested_keep.jpg").exists())
         self.assertTrue(replaced)
         self.assertEqual(result["status"], "partially_available")
         self.assertFalse(result["discovery_complete"])
@@ -1115,6 +1118,80 @@ class IngestionPreflightTests(unittest.TestCase):
         self.assertTrue(result["would_run"])
         self.assertGreater(result["exact_duplicate_count"], 0)
 
+    @unittest.skipUnless(os.name == "nt", "Windows short-path aliases are Windows-specific")
+    def test_windows_short_root_alias_preserves_containment_relative_paths_and_hashing(self) -> None:
+        short_root = self._windows_short_path(self.root)
+        if os.path.normcase(str(short_root)) == os.path.normcase(str(self.root)):
+            self.skipTest("An alternate Windows short-path alias is unavailable")
+
+        service = IngestionPreflightService(
+            ReadOnlySQLite(self.db_path),
+            config=self._config_with_root(
+                "ingest_root",
+                "ingest_root",
+                root_path=short_root,
+            ),
+        )
+        result = service.preflight(
+            IngestionPreflightRequest(
+                profile="fixture",
+                root_id="ingest_root",
+                compute_hashes=True,
+                sample_limit=50,
+            )
+        )
+
+        self.assertEqual(result["status"], "ok")
+        self.assertTrue(result["discovery_complete"])
+        self.assertTrue(result["filesystem_stability_proven"])
+        self.assertEqual(result["filesystem_issue_count"], 0)
+        self.assertEqual(
+            self._sample_by_name(result, "nested_keep.jpg")["relative_path"],
+            "nested\\nested_keep.jpg",
+        )
+        self.assertEqual(
+            self._sample_by_name(result, "duplicate.jpg")["classification"],
+            "exact_duplicate_existing_file",
+        )
+        self.assertFalse(
+            any(
+                str(row.get("relative_path") or "").startswith("..")
+                for row in result["sample_rows"]
+            )
+        )
+
+    @unittest.skipUnless(os.name == "nt", "Windows short-path aliases are Windows-specific")
+    def test_windows_short_alias_projects_missing_descendants_but_rejects_outside_paths(self) -> None:
+        short_root = self._windows_short_path(self.root)
+        if os.path.normcase(str(short_root)) == os.path.normcase(str(self.root)):
+            self.skipTest("An alternate Windows short-path alias is unavailable")
+
+        missing_child = short_root / "future" / "image.jpg"
+        outside = self.repo_root / "outside" / "image.jpg"
+
+        self.assertTrue(_path_is_equal_or_beneath(missing_child, self.root))
+        self.assertEqual(
+            _relative_path_beneath(missing_child, self.root),
+            "future\\image.jpg",
+        )
+        self.assertFalse(_path_is_equal_or_beneath(outside, self.root))
+        self.assertIsNone(_relative_path_beneath(outside, self.root))
+
+    def test_unprovable_path_projection_and_identity_fail_containment_closed(self) -> None:
+        candidate = self.root / "future" / "image.jpg"
+        with mock.patch(
+            "library_manager.ingestion_preflight._project_path_from_existing_ancestor",
+            return_value=None,
+        ):
+            self.assertFalse(_path_is_equal_or_beneath(candidate, self.root))
+            self.assertIsNone(_relative_path_beneath(candidate, self.root))
+        with mock.patch(
+            "library_manager.ingestion_preflight._relative_path_from_filesystem_identity",
+            return_value=None,
+        ):
+            self.assertFalse(_path_is_equal_or_beneath(candidate, self.root))
+            self.assertIsNone(_relative_path_beneath(candidate, self.root))
+
     def test_sample_and_output_limits_are_bounded(self) -> None:
         result = self._service().preflight(
             IngestionPreflightRequest(profile="fixture", root_id="ingest_root", compute_hashes=False, sample_limit=2)
@@ -1325,10 +1402,45 @@ class IngestionPreflightTests(unittest.TestCase):
             self.skipTest(f"Directory symlink creation is unavailable: {exc}")
 
     def _remove_directory_link(self, link: Path) -> None:
+        if os.name == "nt":
+            completed = subprocess.run(
+                ["cmd", "/d", "/c", "rmdir", str(link)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if completed.returncode != 0:
+                raise AssertionError(
+                    "Directory junction cleanup failed: "
+                    f"{completed.stderr.strip() or completed.stdout.strip()}"
+                )
+            return
         if link.is_symlink():
             link.unlink()
         else:
             link.rmdir()
+
+    def _same_path(self, first: Path, second: Path) -> bool:
+        try:
+            return os.path.samefile(first, second)
+        except (FileNotFoundError, OSError):
+            return (
+                os.path.normcase(str(Path(first).resolve(strict=False)))
+                == os.path.normcase(str(Path(second).resolve(strict=False)))
+            )
+
+    def _windows_short_path(self, path: Path) -> Path:
+        import ctypes
+
+        get_short_path_name = ctypes.windll.kernel32.GetShortPathNameW
+        required = int(get_short_path_name(str(path), None, 0))
+        if required <= 0:
+            self.skipTest("Windows short-path aliases are unavailable")
+        buffer = ctypes.create_unicode_buffer(required)
+        written = int(get_short_path_name(str(path), buffer, required))
+        if written <= 0 or written >= required:
+            self.skipTest("Windows short-path aliases are unavailable")
+        return Path(buffer.value)
 
     def _service(self) -> IngestionPreflightService:
         return IngestionPreflightService(ReadOnlySQLite(self.db_path), config=self._config())
@@ -1566,7 +1678,13 @@ class IngestionPreflightTests(unittest.TestCase):
     def _config(self):
         return self._config_with_root("ingest_root", "ingest_root")
 
-    def _config_with_root(self, root_id: str, root_name: str):
+    def _config_with_root(
+        self,
+        root_id: str,
+        root_name: str,
+        *,
+        root_path: Path | None = None,
+    ):
         from library_manager.config import AppConfig
 
         payload = {
@@ -1580,7 +1698,7 @@ class IngestionPreflightTests(unittest.TestCase):
                     "root_id": root_id,
                     "name": root_name,
                     "database_root_name": "ingest_root",
-                    "path": str(self.root),
+                    "path": str(root_path or self.root),
                     "role": "library",
                     "enabled": True,
                     "order": 0,

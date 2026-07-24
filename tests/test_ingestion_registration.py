@@ -706,7 +706,7 @@ class IngestionRegistrationTests(unittest.TestCase):
             path: Path,
         ) -> None:
             nonlocal replaced
-            if path == nested and not replaced:
+            if os.path.samefile(path, nested) and not replaced:
                 replaced = True
                 nested.rename(moved)
                 nested.mkdir()

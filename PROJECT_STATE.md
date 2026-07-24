@@ -33,7 +33,7 @@ Implemented:
 - batched read-only ingestion preflight lookups with separate filesystem, path, filename/size, hash, and missing-file phase timings plus query counters;
 - batched ingestion preflight path and filename/size lookups now use root-scoped `IN` queries per chunk instead of per-row joins;
 - ingestion SQLite scope lookups treat `_`, `%`, and the SQL escape character literally, matching only the exact root-relative scope or separator-qualified descendants rather than text-prefix siblings;
-- ingestion preflight rejects root/scope reparse traversal, revalidates queued-directory and retained-file identity, hashes through a revalidated file descriptor, and reports detected instability as incomplete without accepting the affected content;
+- ingestion preflight rejects root/scope reparse traversal, treats equivalent Windows long and 8.3 path aliases as one contained location, revalidates queued-directory and retained-file identity, hashes through a revalidated file descriptor, and reports detected instability as incomplete without accepting the affected content;
 - controlled file-registration previews and apply transactions for approved roots, with dry-run default behavior and explicit confirmation gating before any production SQLite writes;
 - controlled exact SHA-256 persistence for already-registered files, with dry-run-first scope checks, idempotent inserts, and no source-file modifications;
 - read-only relocation preflight inventory and destination validation for logical roots, proposed mappings, overlap/collision analysis, and bounded source/destination samples, with explicit complete-versus-sampled reporting and separate exact-path versus Windows case-only collisions;
