@@ -696,6 +696,49 @@ class IngestionRegistrationTests(unittest.TestCase):
         self.assertEqual(result["validation_errors"][0]["code"], "unproven_database_root")
         self.assertFalse(result["database_written"])
 
+    def test_filesystem_instability_blocks_apply_before_registration_writer(self) -> None:
+        nested = self.root / "nested"
+        moved = self.root / "nested_original"
+        replaced = False
+
+        def replace_scoped_root_before_open(
+            _preflight_service: IngestionPreflightService,
+            path: Path,
+        ) -> None:
+            nonlocal replaced
+            if os.path.samefile(path, nested) and not replaced:
+                replaced = True
+                nested.rename(moved)
+                nested.mkdir()
+                (nested / "intruder.jpg").write_bytes(b"replacement-directory-content")
+
+        with mock.patch.object(
+            IngestionPreflightService,
+            "_before_directory_open",
+            new=replace_scoped_root_before_open,
+        ), mock.patch.object(
+            ControlledSQLiteWriter,
+            "apply_new_files",
+            side_effect=AssertionError("incomplete preflight reached registration writer"),
+        ):
+            result = self._service().register(
+                IngestionRegistrationRequest(
+                    profile="fixture",
+                    root_id="ingest_root",
+                    relative_path="nested",
+                    apply=True,
+                    confirmation_token=self.tok,
+                )
+            )
+
+        self.assertTrue(replaced)
+        self.assertEqual(result["status"], "blocked")
+        self.assertFalse(result["database_written"])
+        self.assertFalse(result["discovery_complete"])
+        self.assertTrue(
+            any("lower bound" in reason.lower() for reason in result["blocked_reasons"])
+        )
+
     def _service(self) -> ControlledFileRegistrationService:
         return ControlledFileRegistrationService(ReadOnlySQLite(self.db_path), config=self._config())
 

@@ -351,7 +351,9 @@ For a small reviewed batch, exact duplicate evidence may be checked with bounded
   --summary
 ```
 
-Do not continue if the result is blocked, capped, incomplete, missing files unexpectedly, unreadable, conflicting, or different from the intended scope.
+Do not continue if the result is blocked, capped, incomplete, missing files unexpectedly, unreadable, conflicting, or different from the intended scope. In particular, require `discovery_complete=true`, `filesystem_stability_proven=true`, `filesystem_issue_count=0`, `discovered_count_is_lower_bound=false`, and `missing_assessment_complete=true`. A symlink, junction, other reparse point, inaccessible entry, or filesystem identity change makes the result partial or blocked and prevents controlled registration apply.
+
+Preflight revalidates queued directories, retained files, and descriptor-backed hashes, but it remains path-based rather than a fully handle-relative atomic snapshot. Keep the scoped tree quiescent until the preflight and registration workflow is complete; never treat an instability warning as an ignorable skipped file.
 
 Treat `$relativePath` as a literal root-relative path, never a SQL wildcard. Characters such as `_`, `%`, and `!` remain literal. Recursive ingestion scope includes the exact path and descendants after a real slash or backslash separator, but not text-prefix siblings; `120901_` therefore does not include `120901A` or `1209011`. This boundary is shared by preflight missing-file assessment, registration preview, and exact-hash discovery, with transaction-time path rechecks retained for apply operations.
 
