@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
+import ntpath
 import os
 from pathlib import Path, PureWindowsPath
 import random
@@ -28,6 +29,8 @@ MAX_SAMPLE_ROWS = 100
 WINDOWS_REPARSE_ATTRIBUTE = 0x400
 WINDOWS_MOUNT_POINT_TAG = 0xA0000003
 WINDOWS_SYMLINK_TAG = 0xA000000C
+WINDOWS_EXTENDED_PATH_PREFIX = "\\\\?\\"
+WINDOWS_EXTENDED_UNC_PREFIX = "\\\\?\\UNC\\"
 
 
 class RelocationComparisonError(ValueError):
@@ -477,7 +480,7 @@ def compare_relocation_trees(
 
 def inspect_comparison_root(path: Path) -> dict[str, Any]:
     """Inspect every existing ancestor without resolving through reparse points."""
-    supplied = Path(path)
+    supplied = _ordinary_windows_path(path)
     result = {
         "supplied_path": str(supplied),
         "lexical_path": None,
@@ -500,7 +503,7 @@ def inspect_comparison_root(path: Path) -> dict[str, Any]:
     result["lexical_path_safe"] = True
     try:
         for component in _path_components(lexical):
-            details = os.lstat(component)
+            details = os.lstat(_filesystem_operation_path(component))
             if _is_reparse_stat(details):
                 result.update(
                     {
@@ -510,12 +513,12 @@ def inspect_comparison_root(path: Path) -> dict[str, Any]:
                     }
                 )
                 return result
-        before = os.lstat(lexical)
+        before = os.lstat(_filesystem_operation_path(lexical))
         if not stat.S_ISDIR(before.st_mode):
             result["blocked_reason"] = "Comparison root is not a directory."
             return result
-        resolved = lexical.resolve(strict=True)
-        after = os.lstat(lexical)
+        resolved = _resolve_filesystem_path(lexical)
+        after = os.lstat(_filesystem_operation_path(lexical))
         if _is_reparse_stat(after) or not _same_filesystem_identity(before, after):
             result["blocked_reason"] = "Comparison root changed while its safety was being inspected."
             return result
@@ -649,7 +652,10 @@ def write_comparison_reports(
         ],
         directory_paths=(directory,),
     )
-    if not overwrite and (manifest_path.exists() or markdown_path.exists()):
+    if not overwrite and (
+        os.path.exists(_filesystem_operation_path(manifest_path))
+        or os.path.exists(_filesystem_operation_path(markdown_path))
+    ):
         raise FileExistsError("Relocation comparison report already exists; choose a new directory or explicitly overwrite.")
     prior_artifact_count = int((result.get("artifacts") or {}).get("artifact_files_written") or 0)
     result["artifacts"] = {
@@ -670,7 +676,7 @@ def write_comparison_reports(
     except Exception:
         if not overwrite:
             try:
-                manifest_path.unlink()
+                os.unlink(_filesystem_operation_path(manifest_path))
             except OSError:
                 pass
         raise
@@ -705,7 +711,7 @@ def _scan_tree(
             break
         current, expected_identity = pending.pop()
         try:
-            before = os.lstat(current)
+            before = os.lstat(_filesystem_operation_path(current))
         except (FileNotFoundError, PermissionError, OSError) as exc:
             inventory.errors.append(_error_row(current, lexical_root, exc))
             inventory.complete = False
@@ -727,7 +733,7 @@ def _scan_tree(
                 continue
         staged: list[tuple[Path, str, str, os.stat_result]] = []
         try:
-            with os.scandir(current) as iterator:
+            with os.scandir(_filesystem_operation_path(current)) as iterator:
                 entries = sorted(iterator, key=lambda item: (item.name.casefold(), item.name))
         except (PermissionError, OSError) as exc:
             inventory.errors.append(_error_row(current, lexical_root, exc))
@@ -743,12 +749,12 @@ def _scan_tree(
                 inventory.capped = True
                 break
             inventory.entries_inspected += 1
-            path = Path(entry.path)
+            path = current / entry.name
             relative = _relative_display(lexical_root, path)
             normalized_key = _normalized_relative_key(relative)
             try:
                 entry_details = entry.stat(follow_symlinks=False)
-                details = os.lstat(path)
+                details = os.lstat(_filesystem_operation_path(path))
             except (PermissionError, OSError) as exc:
                 inventory.errors.append(_error_row(path, lexical_root, exc))
                 inventory.complete = False
@@ -759,7 +765,7 @@ def _scan_tree(
                 continue
             staged.append((path, relative, normalized_key, details))
         try:
-            after = os.lstat(current)
+            after = os.lstat(_filesystem_operation_path(current))
         except (FileNotFoundError, PermissionError, OSError) as exc:
             inventory.errors.append(_error_row(current, lexical_root, exc))
             inventory.complete = False
@@ -1237,10 +1243,11 @@ def _prepare_checkpoint(
         return _new_checkpoint(options, fingerprint, total, eligible_total)
     validate_external_artifact_path(path, forbidden_roots[0], forbidden_roots[1])
     if options.resume:
-        if not path.exists():
+        if not os.path.exists(_filesystem_operation_path(path)):
             raise RelocationCheckpointError("Requested checkpoint resume but the checkpoint does not exist.")
         try:
-            checkpoint = json.loads(path.read_text(encoding="utf-8"))
+            with open(_filesystem_operation_path(path), encoding="utf-8") as handle:
+                checkpoint = json.load(handle)
         except (OSError, json.JSONDecodeError) as exc:
             raise RelocationCheckpointError("Checkpoint could not be read safely.") from exc
         if checkpoint.get("checkpoint_type") != CHECKPOINT_TYPE or checkpoint.get("checkpoint_version") != CHECKPOINT_VERSION:
@@ -1251,7 +1258,7 @@ def _prepare_checkpoint(
             raise RelocationCheckpointError("Checkpoint candidate count is incompatible.")
         _validate_checkpoint_progress(checkpoint, total)
         return checkpoint
-    if path.exists() and not options.overwrite_checkpoint:
+    if os.path.exists(_filesystem_operation_path(path)) and not options.overwrite_checkpoint:
         raise RelocationCheckpointError("Checkpoint already exists; resume it or explicitly overwrite it.")
     checkpoint = _new_checkpoint(options, fingerprint, total, eligible_total)
     _atomic_write_text(
@@ -1340,13 +1347,13 @@ def _atomic_write_text(
     target = _absolute_artifact_path(path)
     if forbidden_roots:
         validate_external_artifact_path(target, forbidden_roots[0], forbidden_roots[1])
-    target.parent.mkdir(parents=True, exist_ok=True)
+    os.makedirs(_filesystem_operation_path(target.parent), exist_ok=True)
     if forbidden_roots:
         validate_external_artifact_path(target, forbidden_roots[0], forbidden_roots[1])
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{target.name}.",
         suffix=".tmp",
-        dir=target.parent,
+        dir=_filesystem_operation_path(target.parent),
     )
     temporary = Path(temporary_name)
     try:
@@ -1357,13 +1364,19 @@ def _atomic_write_text(
         if forbidden_roots:
             validate_external_artifact_path(target, forbidden_roots[0], forbidden_roots[1])
         if overwrite:
-            os.replace(temporary, target)
+            os.replace(
+                _filesystem_operation_path(temporary),
+                _filesystem_operation_path(target),
+            )
         else:
-            os.link(temporary, target)
-            temporary.unlink()
+            os.link(
+                _filesystem_operation_path(temporary),
+                _filesystem_operation_path(target),
+            )
+            os.unlink(_filesystem_operation_path(temporary))
     except Exception:
         try:
-            temporary.unlink()
+            os.unlink(_filesystem_operation_path(temporary))
         except OSError:
             pass
         raise
@@ -1382,8 +1395,8 @@ def _base_result(
         "repository_commit": _repository_commit(repository_root),
         "comparison_mode": "complete" if request.inventory_limit is None else "bounded",
         "inventory_limit": request.inventory_limit,
-        "source_root": str(request.source_root),
-        "destination_root": str(request.destination_root),
+        "source_root": str(_ordinary_windows_path(request.source_root)),
+        "destination_root": str(_ordinary_windows_path(request.destination_root)),
         "logical_root_mappings": [mapping.to_dict() for mapping in request.logical_root_mappings],
         "status": "running",
         "completion_status": "partial",
@@ -1496,7 +1509,7 @@ def _normalize_mapping(mapping: LogicalRootMapping) -> LogicalRootMapping:
 
 
 def _absolute_artifact_path(path: Path | str) -> Path:
-    supplied = Path(path)
+    supplied = _ordinary_windows_path(path)
     return Path(os.path.abspath(supplied))
 
 
@@ -1532,7 +1545,9 @@ def validate_external_artifact_path(
         _validated_lexical_absolute(source_root),
         _validated_lexical_absolute(destination_root),
     )
-    root_identities = tuple(_stat_identity(os.lstat(root)) for root in roots)
+    root_identities = tuple(
+        _stat_identity(os.lstat(_filesystem_operation_path(root))) for root in roots
+    )
     for root in roots:
         if _path_is_equal_or_beneath(candidate, root):
             raise RelocationComparisonError("Artifact targets must remain outside both comparison trees.")
@@ -1540,7 +1555,7 @@ def validate_external_artifact_path(
     deepest_existing: Path | None = None
     for component in _path_components(candidate):
         try:
-            details = os.lstat(component)
+            details = os.lstat(_filesystem_operation_path(component))
         except FileNotFoundError:
             break
         except (PermissionError, OSError) as exc:
@@ -1557,7 +1572,7 @@ def validate_external_artifact_path(
     if deepest_existing is None:
         raise RelocationComparisonError("Artifact path safety could not identify an existing ancestor.")
     try:
-        resolved_ancestor = deepest_existing.resolve(strict=True)
+        resolved_ancestor = _resolve_filesystem_path(deepest_existing)
         suffix = candidate.relative_to(deepest_existing)
     except (OSError, RuntimeError, ValueError) as exc:
         raise RelocationComparisonError("Artifact path containment could not be proven.") from exc
@@ -1599,8 +1614,8 @@ def _artifact_targets_alias(first: Path, second: Path) -> bool:
     ):
         return True
     try:
-        first_stat = os.lstat(first)
-        second_stat = os.lstat(second)
+        first_stat = os.lstat(_filesystem_operation_path(first))
+        second_stat = os.lstat(_filesystem_operation_path(second))
     except (FileNotFoundError, NotADirectoryError):
         return False
     except (PermissionError, OSError) as exc:
@@ -1627,7 +1642,7 @@ def _projected_artifact_path(path: Path) -> Path:
     deepest_existing: Path | None = None
     for component in _path_components(candidate):
         try:
-            os.lstat(component)
+            os.lstat(_filesystem_operation_path(component))
         except (FileNotFoundError, NotADirectoryError):
             break
         except (PermissionError, OSError) as exc:
@@ -1638,7 +1653,9 @@ def _projected_artifact_path(path: Path) -> Path:
     if deepest_existing is None:
         return candidate
     try:
-        return deepest_existing.resolve(strict=True).joinpath(candidate.relative_to(deepest_existing))
+        return _resolve_filesystem_path(deepest_existing).joinpath(
+            candidate.relative_to(deepest_existing)
+        )
     except (OSError, RuntimeError, ValueError) as exc:
         raise RelocationComparisonError("Artifact path identity could not be proven.") from exc
 
@@ -1656,7 +1673,7 @@ def _path_is_equal_or_beneath(path: Path, parent: Path) -> bool:
 def _ancestor_chain_contains_identity(path: Path, identity: Mapping[str, Any]) -> bool:
     for component in _path_components(path):
         try:
-            details = os.lstat(component)
+            details = os.lstat(_filesystem_operation_path(component))
         except (FileNotFoundError, PermissionError, OSError):
             return False
         if _identity_matches_stat(identity, details):
@@ -1732,8 +1749,134 @@ def _identity_changed_row(path: Path, root: Path) -> dict[str, Any]:
     }
 
 
+def _filesystem_operation_path(path: Path | str) -> str:
+    """Render an absolute path for filesystem I/O without changing logical identity."""
+    rendered = os.fspath(path)
+    if os.name != "nt":
+        return rendered
+
+    raw_windows_path = str(rendered).replace("/", "\\")
+    folded = raw_windows_path.casefold()
+    if folded.startswith("\\\\.\\"):
+        raise RelocationComparisonError("Windows device paths are not supported.")
+    if raw_windows_path.startswith("\\\\?") and not folded.startswith(
+        WINDOWS_EXTENDED_PATH_PREFIX.casefold()
+    ):
+        raise RelocationComparisonError(
+            "Unsupported Windows extended-length path namespace."
+        )
+    if any(part in {".", ".."} for part in raw_windows_path.split("\\")):
+        raise RelocationComparisonError(
+            "Windows filesystem operation paths may not contain dot or traversal segments."
+        )
+
+    def normalized_drive_absolute(candidate: str) -> str | None:
+        if ":" in candidate and (
+            candidate.count(":") != 1
+            or len(candidate) < 3
+            or candidate[1] != ":"
+        ):
+            raise RelocationComparisonError(
+                "Windows drive filesystem operation paths permit only the drive-designator colon."
+            )
+        drive, tail = ntpath.splitdrive(candidate)
+        if (
+            len(drive) != 2
+            or not drive[0].isascii()
+            or not drive[0].isalpha()
+            or drive[1] != ":"
+            or not tail.startswith("\\")
+        ):
+            return None
+        normalized = ntpath.normpath(candidate)
+        normalized_drive, normalized_tail = ntpath.splitdrive(normalized)
+        if (
+            normalized_drive.casefold() != drive.casefold()
+            or not normalized_tail.startswith("\\")
+        ):
+            return None
+        return normalized
+
+    def normalized_unc_body(candidate: str) -> str:
+        if ":" in candidate:
+            raise RelocationComparisonError(
+                "Windows UNC filesystem operation paths may not contain colons."
+            )
+        parts = candidate.split("\\")
+        if len(parts) < 2 or not parts[0] or not parts[1]:
+            raise RelocationComparisonError(
+                "Windows UNC filesystem operation paths require a server and share."
+            )
+        if parts[0].startswith(("?", ".")):
+            raise RelocationComparisonError(
+                "Unsupported Windows namespace-like UNC server component."
+            )
+        normalized = ntpath.normpath("\\\\" + candidate)
+        if not normalized.startswith("\\\\"):
+            raise RelocationComparisonError(
+                "Windows UNC filesystem operation paths require a server and share."
+            )
+        normalized_body = normalized[2:]
+        normalized_parts = normalized_body.split("\\")
+        if (
+            len(normalized_parts) < 2
+            or not normalized_parts[0]
+            or not normalized_parts[1]
+        ):
+            raise RelocationComparisonError(
+                "Windows UNC filesystem operation paths require a server and share."
+            )
+        return normalized_body
+
+    if folded.startswith(WINDOWS_EXTENDED_PATH_PREFIX.casefold()):
+        extended_body = raw_windows_path[len(WINDOWS_EXTENDED_PATH_PREFIX) :]
+        folded_body = extended_body.casefold()
+        if folded_body == "unc" or folded_body.startswith("unc\\"):
+            if not folded_body.startswith("unc\\"):
+                raise RelocationComparisonError(
+                    "Windows UNC filesystem operation paths require a server and share."
+                )
+            return WINDOWS_EXTENDED_UNC_PREFIX + normalized_unc_body(
+                extended_body[len("UNC\\") :]
+            )
+        normalized_drive = normalized_drive_absolute(extended_body)
+        if normalized_drive is not None:
+            return WINDOWS_EXTENDED_PATH_PREFIX + normalized_drive
+        raise RelocationComparisonError(
+            "Unsupported Windows extended-length path namespace."
+        )
+
+    if raw_windows_path.startswith("\\\\"):
+        return WINDOWS_EXTENDED_UNC_PREFIX + normalized_unc_body(
+            raw_windows_path[2:]
+        )
+
+    normalized_drive = normalized_drive_absolute(raw_windows_path)
+    if normalized_drive is not None:
+        return WINDOWS_EXTENDED_PATH_PREFIX + normalized_drive
+    raise RelocationComparisonError("Windows filesystem operation paths must be absolute.")
+
+
+def _ordinary_windows_path(path: Path | str) -> Path:
+    rendered = os.fspath(path)
+    if os.name != "nt":
+        return Path(rendered)
+    windows_path = str(rendered).replace("/", "\\")
+    folded = windows_path.casefold()
+    if folded.startswith(WINDOWS_EXTENDED_UNC_PREFIX.casefold()):
+        return Path("\\\\" + windows_path[len(WINDOWS_EXTENDED_UNC_PREFIX) :])
+    if folded.startswith(WINDOWS_EXTENDED_PATH_PREFIX.casefold()):
+        return Path(windows_path[len(WINDOWS_EXTENDED_PATH_PREFIX) :])
+    return Path(windows_path)
+
+
+def _resolve_filesystem_path(path: Path | str) -> Path:
+    resolved = Path(_filesystem_operation_path(path)).resolve(strict=True)
+    return _ordinary_windows_path(resolved)
+
+
 def _validated_lexical_absolute(path: Path) -> Path:
-    supplied = Path(path)
+    supplied = _ordinary_windows_path(path)
     if not supplied.is_absolute():
         raise RelocationComparisonError("Comparison roots must be absolute paths.")
     if any(part in {".", ".."} for part in supplied.parts):
@@ -1916,7 +2059,7 @@ def _sha256_stable_file(
     if not _path_is_equal_or_beneath(candidate, root_path):
         raise RelocationComparisonError("Hash candidate is outside its approved comparison root.")
     _assert_existing_path_reparse_free(candidate)
-    before = os.lstat(candidate)
+    before = os.lstat(_filesystem_operation_path(candidate))
     if _is_reparse_stat(before) or not stat.S_ISREG(before.st_mode):
         raise RelocationComparisonError("Hash candidate is not a stable regular file.")
     if not _inventory_entry_matches_stat(expected, before):
@@ -1924,7 +2067,10 @@ def _sha256_stable_file(
     if before_file_open is not None:
         before_file_open(candidate)
 
-    descriptor = os.open(candidate, os.O_RDONLY | int(getattr(os, "O_BINARY", 0) or 0))
+    descriptor = os.open(
+        _filesystem_operation_path(candidate),
+        os.O_RDONLY | int(getattr(os, "O_BINARY", 0) or 0),
+    )
     try:
         opened = os.fstat(descriptor)
         if not _same_filesystem_identity(before, opened) or not _inventory_entry_matches_stat(expected, opened):
@@ -1944,7 +2090,7 @@ def _sha256_stable_file(
         os.close(descriptor)
 
     _assert_existing_path_reparse_free(candidate)
-    after_path = os.lstat(candidate)
+    after_path = os.lstat(_filesystem_operation_path(candidate))
     if not _same_filesystem_identity(opened, after_path) or not _inventory_entry_matches_stat(
         expected, after_path
     ):
@@ -1954,7 +2100,7 @@ def _sha256_stable_file(
 
 def _assert_existing_path_reparse_free(path: Path) -> None:
     for component in _path_components(path):
-        details = os.lstat(component)
+        details = os.lstat(_filesystem_operation_path(component))
         if _is_reparse_stat(details):
             raise RelocationComparisonError(
                 "Filesystem traversal includes a symlink, junction, mount point, or reparse point."

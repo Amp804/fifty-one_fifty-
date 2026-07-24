@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -19,9 +20,12 @@ from library_manager.relocation_compare import (
     HashVerificationOptions,
     LogicalRootMapping,
     RelocationCheckpointError,
+    RelocationComparisonError,
     RelocationComparisonRequest,
+    WINDOWS_EXTENDED_PATH_PREFIX,
     _InventoryEntry,
     _add_entry,
+    _filesystem_operation_path,
     _reparse_type,
     compare_relocation_trees,
     inspect_comparison_root,
@@ -59,6 +63,464 @@ class RelocationComparisonTests(unittest.TestCase):
         self.assertTrue(result["hash_verification"]["processing_complete"])
         self.assertTrue(result["hash_verification"]["verification_successful"])
         self._assert_read_only_invariants(result)
+
+    def test_filesystem_operation_path_allowlists_windows_drive_and_unc_paths(self) -> None:
+        long_local = r"C:\library" + (r"\segment" * 40) + r"\image.jpg"
+        long_extended_local = WINDOWS_EXTENDED_PATH_PREFIX + long_local
+        self.assertGreater(len(long_local), 260)
+        accepted = (
+            (
+                "ordinary drive absolute",
+                r"C:\library\folder\image.jpg",
+                r"\\?\C:\library\folder\image.jpg",
+            ),
+            ("ordinary drive root", "C:\\", "\\\\?\\C:\\"),
+            (
+                "extended drive absolute",
+                r"\\?\C:\library\folder\image.jpg",
+                r"\\?\C:\library\folder\image.jpg",
+            ),
+            ("extended drive root", "\\\\?\\C:\\", "\\\\?\\C:\\"),
+            (
+                "ordinary UNC",
+                r"\\server\share\folder\image.jpg",
+                r"\\?\UNC\server\share\folder\image.jpg",
+            ),
+            (
+                "ordinary UNC share root",
+                r"\\server\share",
+                r"\\?\UNC\server\share",
+            ),
+            (
+                "extended UNC",
+                r"\\?\UNC\server\share\folder\image.jpg",
+                r"\\?\UNC\server\share\folder\image.jpg",
+            ),
+            (
+                "extended UNC share root",
+                r"\\?\UNC\server\share",
+                r"\\?\UNC\server\share",
+            ),
+            (
+                "mixed drive separators",
+                r"C:/library\folder/image.jpg",
+                r"\\?\C:\library\folder\image.jpg",
+            ),
+            ("mixed drive root separators", "C:/", "\\\\?\\C:\\"),
+            (
+                "mixed extended drive separators",
+                r"//?/C:/library\folder/image.jpg",
+                r"\\?\C:\library\folder\image.jpg",
+            ),
+            (
+                "mixed UNC separators",
+                r"//server/share\folder/image.jpg",
+                r"\\?\UNC\server\share\folder\image.jpg",
+            ),
+            (
+                "mixed extended UNC separators",
+                r"//?/uNc/server/share\folder/image.jpg",
+                r"\\?\UNC\server\share\folder\image.jpg",
+            ),
+            (
+                "ordinary question-mark-like filename text",
+                r"C:\library\question-mark-like-text.txt",
+                r"\\?\C:\library\question-mark-like-text.txt",
+            ),
+            (
+                "UNC question-mark-like filename text",
+                r"\\server\share\question-mark-like-text.txt",
+                r"\\?\UNC\server\share\question-mark-like-text.txt",
+            ),
+            ("long drive absolute", long_local, long_extended_local),
+        )
+        rejected = (
+            (
+                "GLOBALROOT namespace",
+                r"\\?\GLOBALROOT\Device\HarddiskVolume1\library",
+                "Unsupported Windows extended-length path namespace",
+            ),
+            (
+                "volume GUID namespace",
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\library",
+                "Unsupported Windows extended-length path namespace",
+            ),
+            (
+                "ordinary drive relative",
+                r"C:folder",
+                "must be absolute",
+            ),
+            (
+                "extended drive relative",
+                r"\\?\C:folder",
+                "Unsupported Windows extended-length path namespace",
+            ),
+            (
+                "extended relative",
+                r"\\?\relative",
+                "Unsupported Windows extended-length path namespace",
+            ),
+            ("ordinary UNC without share", r"\\server", "server and share"),
+            ("ordinary UNC empty share", "\\\\server\\", "server and share"),
+            ("ordinary UNC empty server", r"\\\share", "server and share"),
+            ("extended UNC marker only", r"\\?\UNC", "server and share"),
+            ("extended UNC empty body", "\\\\?\\UNC\\", "server and share"),
+            (
+                "extended UNC without share",
+                r"\\?\UNC\server",
+                "server and share",
+            ),
+            (
+                "extended UNC empty share",
+                "\\\\?\\UNC\\server\\",
+                "server and share",
+            ),
+            (
+                "extended UNC empty server",
+                r"\\?\UNC\\share",
+                "server and share",
+            ),
+            (
+                "extended UNC empty middle share",
+                r"\\?\UNC\server\\folder",
+                "server and share",
+            ),
+            ("relative", r"relative\image.jpg", "must be absolute"),
+            ("rooted without drive", r"\library\image.jpg", "must be absolute"),
+            (
+                "dot segment",
+                r"C:\library\.\image.jpg",
+                "dot or traversal",
+            ),
+            (
+                "parent traversal",
+                r"C:\library\..\outside\image.jpg",
+                "dot or traversal",
+            ),
+            (
+                "mixed parent traversal",
+                r"C:/library/../outside/image.jpg",
+                "dot or traversal",
+            ),
+            ("DOS device path", r"\\.\PhysicalDrive0", "device paths"),
+            ("mixed DOS device path", r"//./PhysicalDrive0", "device paths"),
+            (
+                "unsupported pipe namespace",
+                r"\\?\PIPE\library",
+                "Unsupported Windows extended-length path namespace",
+            ),
+            (
+                "malformed extended UNC marker",
+                r"\\?\UNCserver\share\image.jpg",
+                "Unsupported Windows extended-length path namespace",
+            ),
+            (
+                "malformed extended UNC marker missing separator",
+                r"\\?UNC\server\share",
+                "Unsupported Windows extended-length path namespace",
+            ),
+            (
+                "mixed malformed extended UNC marker missing separator",
+                r"//?uNc/server\share",
+                "Unsupported Windows extended-length path namespace",
+            ),
+            (
+                "repeated extended marker separator",
+                r"\\?\\UNC\server\share",
+                "Unsupported Windows extended-length path namespace",
+            ),
+            (
+                "mixed repeated extended marker separator",
+                r"//?//uNc/server/share",
+                "Unsupported Windows extended-length path namespace",
+            ),
+            (
+                "partial extended UNC marker",
+                r"\\?\UN\server\share",
+                "Unsupported Windows extended-length path namespace",
+            ),
+            (
+                "malformed pipe marker missing separator",
+                r"\\?pipe\name",
+                "Unsupported Windows extended-length path namespace",
+            ),
+            (
+                "mixed malformed pipe marker missing separator",
+                r"//?PiPe/name",
+                "Unsupported Windows extended-length path namespace",
+            ),
+            (
+                "mixed-case unsupported extended pipe namespace",
+                r"//?/pIpE/name",
+                "Unsupported Windows extended-length path namespace",
+            ),
+            (
+                "malformed doubled question marker",
+                r"\\??\C:\file",
+                "Unsupported Windows extended-length path namespace",
+            ),
+            (
+                "mixed malformed doubled question marker",
+                r"//??/C:/file",
+                "Unsupported Windows extended-length path namespace",
+            ),
+            (
+                "partial extended marker",
+                r"\\?",
+                "Unsupported Windows extended-length path namespace",
+            ),
+            (
+                "drive alternate stream",
+                r"C:\file:stream",
+                "drive-designator colon",
+            ),
+            (
+                "drive doubled alternate stream separator",
+                r"C:\file::stream",
+                "drive-designator colon",
+            ),
+            (
+                "mixed drive alternate stream",
+                r"C:/folder\file:stream",
+                "drive-designator colon",
+            ),
+            (
+                "extended drive alternate stream",
+                r"\\?\C:\file:stream",
+                "drive-designator colon",
+            ),
+            (
+                "mixed extended drive alternate stream",
+                r"//?/c:/folder\file:stream",
+                "drive-designator colon",
+            ),
+            (
+                "ordinary UNC share colon",
+                r"\\server\share:name",
+                "may not contain colons",
+            ),
+            (
+                "ordinary UNC server colon",
+                r"\\server:name\share",
+                "may not contain colons",
+            ),
+            (
+                "ordinary UNC descendant alternate stream",
+                r"\\server\share\file:stream",
+                "may not contain colons",
+            ),
+            (
+                "mixed ordinary UNC descendant alternate stream",
+                r"//server/share\folder/file:stream",
+                "may not contain colons",
+            ),
+            (
+                "extended UNC share colon",
+                r"\\?\UNC\server\share:name",
+                "may not contain colons",
+            ),
+            (
+                "extended UNC server colon",
+                r"\\?\uNc\server:name\share",
+                "may not contain colons",
+            ),
+            (
+                "mixed extended UNC descendant alternate stream",
+                r"//?/uNc/server/share/folder\file:stream",
+                "may not contain colons",
+            ),
+            (
+                "ordinary namespace-like question server",
+                r"\\?server\share\file",
+                "Unsupported Windows extended-length path namespace",
+            ),
+            (
+                "ordinary namespace-like dot server",
+                r"\\.\share\file",
+                "device paths",
+            ),
+            (
+                "malformed drive designator",
+                r"1:\library\image.jpg",
+                "must be absolute",
+            ),
+        )
+
+        with mock.patch.object(relocation_compare.os, "name", "nt"):
+            for label, supplied, expected in accepted:
+                with self.subTest(label=label):
+                    self.assertEqual(_filesystem_operation_path(supplied), expected)
+            for label, supplied, message in rejected:
+                with self.subTest(label=label):
+                    with self.assertRaisesRegex(RelocationComparisonError, message):
+                        _filesystem_operation_path(supplied)
+
+    def test_filesystem_operation_path_is_noop_off_windows(self) -> None:
+        value = "/tmp/library/../literal/image.jpg"
+        with mock.patch.object(relocation_compare.os, "name", "posix"):
+            self.assertEqual(_filesystem_operation_path(value), value)
+
+    @unittest.skipUnless(os.name == "nt", "Windows long-path filesystem coverage")
+    def test_windows_long_path_inventory_and_source_destination_hash_match(self) -> None:
+        relative = self._long_relative_path()
+        source_path = self.source / relative
+        destination_path = self.destination / relative
+        payload = b"long-path-identical-content"
+        captured_inventories: list[object] = []
+        real_scan = relocation_compare._scan_tree
+
+        def capture_scan(*args, **kwargs):
+            inventory = real_scan(*args, **kwargs)
+            captured_inventories.append(inventory)
+            return inventory
+
+        try:
+            self._write_filesystem_path(source_path, payload)
+            self._write_filesystem_path(destination_path, payload)
+            self.assertGreater(len(str(source_path)), 260)
+            with mock.patch(
+                "library_manager.relocation_compare._scan_tree",
+                side_effect=capture_scan,
+            ):
+                result = compare_relocation_trees(
+                    RelocationComparisonRequest(
+                        source_root=Path(_filesystem_operation_path(self.source)),
+                        destination_root=Path(_filesystem_operation_path(self.destination)),
+                        inventory_limit=None,
+                        hash_options=HashVerificationOptions(
+                            mode="source-destination",
+                            limit=1,
+                            batch_size=1,
+                        ),
+                    ),
+                    repository_root=self.workspace,
+                )
+            ordinary_result = self._compare(
+                hash_options=HashVerificationOptions(
+                    mode="source-destination",
+                    limit=1,
+                    batch_size=1,
+                )
+            )
+        finally:
+            self._cleanup_long_path(relative)
+
+        expected_relative = str(relative)
+        expected_key = relocation_compare._normalized_relative_key(expected_relative)
+        self.assertEqual(len(captured_inventories), 2)
+        for inventory in captured_inventories:
+            entry = inventory.files[expected_key]
+            self.assertEqual(entry.relative_path, expected_relative)
+            self.assertNotIn("\\\\?\\", entry.relative_path)
+            self.assertEqual(entry.size_bytes, len(payload))
+            self.assertFalse(inventory.errors)
+        self.assertEqual(result["status"], "ok")
+        self.assertTrue(result["comparison_complete"])
+        self.assertEqual(result["source_inventory"]["file_count"], 1)
+        self.assertEqual(result["destination_inventory"]["file_count"], 1)
+        self.assertEqual(result["source_inventory"]["permission_or_read_error_count"], 0)
+        self.assertEqual(result["destination_inventory"]["permission_or_read_error_count"], 0)
+        self.assertEqual(result["comparison"]["source_only_file_count"], 0)
+        self.assertEqual(result["comparison"]["destination_only_file_count"], 0)
+        self.assertEqual(result["comparison"]["file_directory_type_mismatch_count"], 0)
+        self.assertEqual(result["comparison"]["size_mismatch_count"], 0)
+        self.assertEqual(result["hash_verification"]["matched"], 1)
+        self.assertEqual(result["hash_verification"]["mismatched"], 0)
+        self.assertEqual(result["hash_verification"]["failed"], 0)
+        self.assertTrue(result["hash_verification"]["verification_successful"])
+        self.assertEqual(
+            result["hash_verification"]["checkpoint_fingerprint"],
+            ordinary_result["hash_verification"]["checkpoint_fingerprint"],
+        )
+        self.assertNotIn("\\\\?\\", json.dumps(result, sort_keys=True))
+        self.assertNotIn("\\\\?\\", relocation_compare.render_comparison_markdown(result))
+
+    @unittest.skipUnless(os.name == "nt", "Windows long-path filesystem coverage")
+    def test_windows_long_path_same_size_content_difference_is_hashed(self) -> None:
+        relative = self._long_relative_path()
+        try:
+            self._write_filesystem_path(self.source / relative, b"abc")
+            self._write_filesystem_path(self.destination / relative, b"xyz")
+            result = self._compare(
+                hash_options=HashVerificationOptions(
+                    mode="source-destination",
+                    limit=1,
+                    batch_size=1,
+                )
+            )
+        finally:
+            self._cleanup_long_path(relative)
+
+        self.assertEqual(result["status"], "differences_found")
+        self.assertTrue(result["comparison_complete"])
+        self.assertEqual(result["comparison"]["size_mismatch_count"], 0)
+        self.assertEqual(result["hash_verification"]["matched"], 0)
+        self.assertEqual(result["hash_verification"]["mismatched"], 1)
+        self.assertEqual(result["hash_verification"]["failed"], 0)
+        self.assertFalse(result["hash_verification"]["verification_successful"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows long-path filesystem coverage")
+    def test_windows_long_path_missing_entry_remains_source_only(self) -> None:
+        relative = self._long_relative_path()
+        destination_path = self.destination / relative
+        try:
+            self._write_filesystem_path(self.source / relative, b"present")
+            self._write_filesystem_path(destination_path, b"present")
+            os.unlink(_filesystem_operation_path(destination_path))
+            result = self._compare()
+        finally:
+            self._cleanup_long_path(relative)
+
+        expected_relative = str(relative)
+        self.assertEqual(result["status"], "differences_found")
+        self.assertTrue(result["comparison_complete"])
+        self.assertEqual(result["comparison"]["source_only_file_count"], 1)
+        self.assertEqual(result["comparison"]["destination_only_file_count"], 0)
+        self.assertEqual(
+            result["comparison"]["source_only_file_samples"][0]["relative_path"],
+            expected_relative,
+        )
+        self.assertEqual(result["source_inventory"]["permission_or_read_error_count"], 0)
+        self.assertEqual(result["destination_inventory"]["permission_or_read_error_count"], 0)
+
+    @unittest.skipUnless(os.name == "nt", "Windows long-path filesystem coverage")
+    def test_windows_long_path_file_not_found_during_inspection_remains_error(self) -> None:
+        relative = self._long_relative_path()
+        source_path = self.source / relative
+        rendered_source = _filesystem_operation_path(source_path)
+        original_lstat = os.lstat
+        raised = False
+
+        def disappear(path):
+            nonlocal raised
+            if (
+                not raised
+                and os.path.normcase(os.fspath(path))
+                == os.path.normcase(rendered_source)
+            ):
+                raised = True
+                raise FileNotFoundError(2, "synthetic disappearance", os.fspath(path))
+            return original_lstat(path)
+
+        try:
+            self._write_filesystem_path(source_path, b"present")
+            self._write_filesystem_path(self.destination / relative, b"present")
+            with mock.patch(
+                "library_manager.relocation_compare.os.lstat",
+                side_effect=disappear,
+            ):
+                result = self._compare()
+        finally:
+            self._cleanup_long_path(relative)
+
+        self.assertTrue(raised)
+        self.assertEqual(result["status"], "partial")
+        self.assertFalse(result["comparison_complete"])
+        self.assertEqual(result["source_inventory"]["permission_or_read_error_count"], 1)
+        self.assertEqual(
+            result["source_inventory"]["permission_or_read_error_samples"][0]["error_type"],
+            "FileNotFoundError",
+        )
 
     def test_source_only_destination_only_and_size_mismatches(self) -> None:
         self._write(self.source / "source-only.jpg", b"source")
@@ -449,7 +911,7 @@ class RelocationComparisonTests(unittest.TestCase):
         original = os.scandir
 
         def guarded(path: os.PathLike[str] | str):
-            if Path(path) == self.destination:
+            if os.path.samefile(path, self.destination):
                 raise PermissionError("blocked for test")
             return original(path)
 
@@ -1394,6 +1856,24 @@ class RelocationComparisonTests(unittest.TestCase):
     def _write(self, path: Path, payload: bytes) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(payload)
+
+    def _long_relative_path(self) -> Path:
+        return (
+            Path(*[f"segment_{index}_{'x' * 32}" for index in range(6)])
+            / "long-file.jpg"
+        )
+
+    def _write_filesystem_path(self, path: Path, payload: bytes) -> None:
+        os.makedirs(_filesystem_operation_path(path.parent), exist_ok=True)
+        with open(_filesystem_operation_path(path), "wb") as handle:
+            handle.write(payload)
+
+    def _cleanup_long_path(self, relative: Path) -> None:
+        for root in (self.source, self.destination):
+            anchor = root / relative.parts[0]
+            rendered = _filesystem_operation_path(anchor)
+            if os.path.lexists(rendered):
+                shutil.rmtree(rendered)
 
     def _assert_read_only_invariants(self, result: dict[str, object]) -> None:
         self.assertTrue(result["read_only"])
