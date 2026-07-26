@@ -9,6 +9,7 @@ import ntpath
 import os
 from pathlib import Path, PureWindowsPath
 import random
+import re
 import stat
 import subprocess
 import tempfile
@@ -41,6 +42,15 @@ class RelocationCheckpointError(RelocationComparisonError):
     """Raised when a hash checkpoint is missing, stale, or incompatible."""
 
 
+def _reject_explicit_empty_path(
+    path: Path | str | None,
+    *,
+    label: str,
+) -> None:
+    if isinstance(path, str) and path == "":
+        raise RelocationComparisonError(f"Explicit {label} path must not be empty.")
+
+
 @dataclass(frozen=True)
 class LogicalRootMapping:
     logical_root_id: str
@@ -63,11 +73,13 @@ class HashVerificationOptions:
     sampling: str = "deterministic"
     random_seed: int = 0
     batch_size: int = DEFAULT_HASH_BATCH_SIZE
-    checkpoint_path: Path | None = None
+    checkpoint_path: Path | str | None = None
     resume: bool = False
     overwrite_checkpoint: bool = False
 
     def normalized(self) -> HashVerificationOptions:
+        _reject_explicit_empty_path(self.checkpoint_path, label="checkpoint")
+        checkpoint_supplied = self.checkpoint_path is not None
         mode = str(self.mode or "none").strip().lower().replace("_", "-")
         sampling = str(self.sampling or "deterministic").strip().lower()
         if mode not in {"none", "stored-destination", "source-destination"}:
@@ -81,7 +93,13 @@ class HashVerificationOptions:
         if batch_size <= 0:
             raise RelocationComparisonError("Hash batch size must be greater than zero.")
         if mode == "none":
-            if limit is not None or self.hash_all or self.checkpoint_path or self.resume or self.overwrite_checkpoint:
+            if (
+                limit is not None
+                or self.hash_all
+                or checkpoint_supplied
+                or self.resume
+                or self.overwrite_checkpoint
+            ):
                 raise RelocationComparisonError("Hash controls require an explicit non-none hash mode.")
         else:
             if self.hash_all and limit is not None:
@@ -99,7 +117,11 @@ class HashVerificationOptions:
             sampling=sampling,
             random_seed=int(self.random_seed),
             batch_size=batch_size,
-            checkpoint_path=_absolute_artifact_path(self.checkpoint_path) if self.checkpoint_path else None,
+            checkpoint_path=(
+                _absolute_artifact_path(self.checkpoint_path)
+                if checkpoint_supplied
+                else None
+            ),
             resume=bool(self.resume),
             overwrite_checkpoint=bool(self.overwrite_checkpoint),
         )
@@ -107,19 +129,51 @@ class HashVerificationOptions:
 
 @dataclass(frozen=True)
 class RelocationComparisonRequest:
-    source_root: Path
-    destination_root: Path
+    source_root: Path | str
+    destination_root: Path | str
     inventory_limit: int | None = DEFAULT_INVENTORY_LIMIT
     logical_root_mappings: tuple[LogicalRootMapping, ...] = ()
     hash_options: HashVerificationOptions = field(default_factory=HashVerificationOptions)
-    artifact_paths: tuple[Path, ...] = ()
-    artifact_file_paths: tuple[Path, ...] = ()
-    artifact_directory_paths: tuple[Path, ...] = ()
+    artifact_paths: tuple[Path | str, ...] = ()
+    artifact_file_paths: tuple[Path | str, ...] = ()
+    artifact_directory_paths: tuple[Path | str, ...] = ()
+    database_path: Path | str | None = None
 
     def normalized(self) -> RelocationComparisonRequest:
+        _reject_explicit_empty_path(self.database_path, label="database")
+        for label, paths in (
+            ("artifact", self.artifact_paths),
+            ("artifact file", self.artifact_file_paths),
+            ("artifact directory", self.artifact_directory_paths),
+        ):
+            for path in paths:
+                _reject_explicit_empty_path(path, label=label)
+        _reject_explicit_empty_path(
+            self.hash_options.checkpoint_path,
+            label="checkpoint",
+        )
+        database_path = (
+            _ordinary_windows_path(self.database_path)
+            if self.database_path is not None
+            else None
+        )
         limit = None if self.inventory_limit is None else int(self.inventory_limit)
         if limit is not None and limit <= 0:
             raise RelocationComparisonError("Inventory limit must be greater than zero.")
+        source_root = _ordinary_windows_path(self.source_root, allow_relative=False)
+        destination_root = _ordinary_windows_path(
+            self.destination_root,
+            allow_relative=False,
+        )
+        artifact_paths = tuple(
+            _ordinary_windows_path(path) for path in self.artifact_paths
+        )
+        artifact_file_paths = tuple(
+            _ordinary_windows_path(path) for path in self.artifact_file_paths
+        )
+        artifact_directory_paths = tuple(
+            _ordinary_windows_path(path) for path in self.artifact_directory_paths
+        )
         mappings = tuple(_normalize_mapping(mapping) for mapping in self.logical_root_mappings)
         database_names = [mapping.database_root_name.casefold() for mapping in mappings]
         logical_ids = [mapping.logical_root_id.casefold() for mapping in mappings]
@@ -133,17 +187,18 @@ class RelocationComparisonRequest:
         if hash_options.sampling == "random" and hash_options.mode != "none" and limit is not None:
             raise RelocationComparisonError("Random hash sampling requires complete inventory mode.")
         return RelocationComparisonRequest(
-            source_root=Path(self.source_root),
-            destination_root=Path(self.destination_root),
+            source_root=source_root,
+            destination_root=destination_root,
             inventory_limit=limit,
+            database_path=database_path,
             logical_root_mappings=mappings,
             hash_options=hash_options,
-            artifact_paths=tuple(_absolute_artifact_path(path) for path in self.artifact_paths),
+            artifact_paths=tuple(_absolute_artifact_path(path) for path in artifact_paths),
             artifact_file_paths=tuple(
-                _absolute_artifact_path(path) for path in self.artifact_file_paths
+                _absolute_artifact_path(path) for path in artifact_file_paths
             ),
             artifact_directory_paths=tuple(
-                _absolute_artifact_path(path) for path in self.artifact_directory_paths
+                _absolute_artifact_path(path) for path in artifact_directory_paths
             ),
         )
 
@@ -631,10 +686,13 @@ def render_comparison_markdown(result: Mapping[str, Any]) -> str:
 
 def write_comparison_reports(
     result: dict[str, Any],
-    output_directory: Path,
+    output_directory: Path | str,
     *,
     overwrite: bool = False,
 ) -> tuple[Path, Path]:
+    _reject_explicit_empty_path(output_directory, label="output directory")
+    checkpoint_path = (result.get("hash_verification") or {}).get("checkpoint_path")
+    _reject_explicit_empty_path(checkpoint_path, label="checkpoint")
     source_root = _validated_lexical_absolute(Path(str(result.get("source_root") or "")))
     destination_root = _validated_lexical_absolute(Path(str(result.get("destination_root") or "")))
     directory = _absolute_artifact_path(output_directory)
@@ -643,12 +701,15 @@ def write_comparison_reports(
     validate_external_artifact_path(directory, source_root, destination_root)
     validate_external_artifact_path(manifest_path, source_root, destination_root)
     validate_external_artifact_path(markdown_path, source_root, destination_root)
-    checkpoint_path = (result.get("hash_verification") or {}).get("checkpoint_path")
     validate_distinct_artifact_targets(
         [
             manifest_path,
             markdown_path,
-            *([Path(str(checkpoint_path))] if checkpoint_path else []),
+            *(
+                [Path(str(checkpoint_path))]
+                if checkpoint_path is not None
+                else []
+            ),
         ],
         directory_paths=(directory,),
     )
@@ -1093,7 +1154,11 @@ def _run_hash_verification(
         "total": len(selected),
         "batch_size": options.batch_size,
         "checkpoint_enabled": options.checkpoint_path is not None,
-        "checkpoint_path": str(options.checkpoint_path) if options.checkpoint_path else None,
+        "checkpoint_path": (
+            str(options.checkpoint_path)
+            if options.checkpoint_path is not None
+            else None
+        ),
         "checkpoint_fingerprint": fingerprint,
         "resumed": options.resume,
         "resume_revalidated_count": resume_revalidated_count,
@@ -1413,7 +1478,7 @@ def _base_result(
             "markdown_path": None,
             "checkpoint_path": (
                 str(request.hash_options.checkpoint_path)
-                if request.hash_options.checkpoint_path
+                if request.hash_options.checkpoint_path is not None
                 else None
             ),
             "checkpoint_written": False,
@@ -1509,6 +1574,7 @@ def _normalize_mapping(mapping: LogicalRootMapping) -> LogicalRootMapping:
 
 
 def _absolute_artifact_path(path: Path | str) -> Path:
+    _reject_explicit_empty_path(path, label="artifact")
     supplied = _ordinary_windows_path(path)
     return Path(os.path.abspath(supplied))
 
@@ -1749,13 +1815,54 @@ def _identity_changed_row(path: Path, root: Path) -> dict[str, Any]:
     }
 
 
-def _filesystem_operation_path(path: Path | str) -> str:
-    """Render an absolute path for filesystem I/O without changing logical identity."""
-    rendered = os.fspath(path)
-    if os.name != "nt":
-        return rendered
+def _normalized_windows_absolute_path(raw_path: str) -> tuple[str, str]:
+    """Validate raw Windows absolute-path grammar before normalizing it."""
+    raw_components = re.split(r"[\\/]", raw_path)
+    has_namespace_or_unc_prefix = (
+        len(raw_components) >= 3
+        and raw_components[0] == ""
+        and raw_components[1] == ""
+    )
+    if has_namespace_or_unc_prefix and raw_components[2] == ".":
+        raise RelocationComparisonError("Windows device paths are not supported.")
+    if (
+        has_namespace_or_unc_prefix
+        and raw_components[2].startswith("?")
+        and raw_components[2] != "?"
+    ):
+        raise RelocationComparisonError(
+            "Unsupported Windows extended-length path namespace."
+        )
+    if any(part in {".", ".."} for part in raw_components):
+        raise RelocationComparisonError(
+            "Windows filesystem operation paths may not contain dot or traversal segments."
+        )
+    if has_namespace_or_unc_prefix:
+        namespace_component = raw_components[2]
+        if namespace_component == "?":
+            namespace_body = raw_components[3:]
+            if (
+                namespace_body
+                and namespace_body[0].casefold() == "unc"
+                and (
+                    len(namespace_body) < 3
+                    or not namespace_body[1]
+                    or not namespace_body[2]
+                )
+            ):
+                raise RelocationComparisonError(
+                    "Windows UNC filesystem operation paths require a server and share."
+                )
+        elif (
+            len(raw_components) < 4
+            or not raw_components[2]
+            or not raw_components[3]
+        ):
+            raise RelocationComparisonError(
+                "Windows UNC filesystem operation paths require a server and share."
+            )
 
-    raw_windows_path = str(rendered).replace("/", "\\")
+    raw_windows_path = raw_path.replace("/", "\\")
     folded = raw_windows_path.casefold()
     if folded.startswith("\\\\.\\"):
         raise RelocationComparisonError("Windows device paths are not supported.")
@@ -1768,6 +1875,13 @@ def _filesystem_operation_path(path: Path | str) -> str:
     if any(part in {".", ".."} for part in raw_windows_path.split("\\")):
         raise RelocationComparisonError(
             "Windows filesystem operation paths may not contain dot or traversal segments."
+        )
+    raw_components = raw_windows_path.split("\\")
+    if folded.startswith(WINDOWS_EXTENDED_PATH_PREFIX.casefold()):
+        raw_components = raw_components[3:]
+    if any(part in {"?", "??"} for part in raw_components):
+        raise RelocationComparisonError(
+            "Nested Windows namespace markers are not supported."
         )
 
     def normalized_drive_absolute(candidate: str) -> str | None:
@@ -1807,9 +1921,9 @@ def _filesystem_operation_path(path: Path | str) -> str:
             raise RelocationComparisonError(
                 "Windows UNC filesystem operation paths require a server and share."
             )
-        if parts[0].startswith(("?", ".")):
+        if parts[0].startswith(("?", ".")) or parts[1].startswith("?"):
             raise RelocationComparisonError(
-                "Unsupported Windows namespace-like UNC server component."
+                "Unsupported Windows namespace-like UNC server or share component."
             )
         normalized = ntpath.normpath("\\\\" + candidate)
         if not normalized.startswith("\\\\"):
@@ -1836,38 +1950,60 @@ def _filesystem_operation_path(path: Path | str) -> str:
                 raise RelocationComparisonError(
                     "Windows UNC filesystem operation paths require a server and share."
                 )
-            return WINDOWS_EXTENDED_UNC_PREFIX + normalized_unc_body(
-                extended_body[len("UNC\\") :]
-            )
+            return "unc", normalized_unc_body(extended_body[len("UNC\\") :])
         normalized_drive = normalized_drive_absolute(extended_body)
         if normalized_drive is not None:
-            return WINDOWS_EXTENDED_PATH_PREFIX + normalized_drive
+            return "drive", normalized_drive
         raise RelocationComparisonError(
             "Unsupported Windows extended-length path namespace."
         )
 
     if raw_windows_path.startswith("\\\\"):
-        return WINDOWS_EXTENDED_UNC_PREFIX + normalized_unc_body(
-            raw_windows_path[2:]
-        )
+        return "unc", normalized_unc_body(raw_windows_path[2:])
 
     normalized_drive = normalized_drive_absolute(raw_windows_path)
     if normalized_drive is not None:
-        return WINDOWS_EXTENDED_PATH_PREFIX + normalized_drive
+        return "drive", normalized_drive
     raise RelocationComparisonError("Windows filesystem operation paths must be absolute.")
 
 
-def _ordinary_windows_path(path: Path | str) -> Path:
+def _filesystem_operation_path(path: Path | str) -> str:
+    """Render an absolute path for filesystem I/O without changing logical identity."""
+    rendered = os.fspath(path)
+    if os.name != "nt":
+        return rendered
+    path_kind, normalized = _normalized_windows_absolute_path(str(rendered))
+    if path_kind == "unc":
+        return WINDOWS_EXTENDED_UNC_PREFIX + normalized
+    return WINDOWS_EXTENDED_PATH_PREFIX + normalized
+
+
+def _ordinary_windows_path(
+    path: Path | str,
+    *,
+    allow_relative: bool = True,
+) -> Path:
     rendered = os.fspath(path)
     if os.name != "nt":
         return Path(rendered)
-    windows_path = str(rendered).replace("/", "\\")
-    folded = windows_path.casefold()
-    if folded.startswith(WINDOWS_EXTENDED_UNC_PREFIX.casefold()):
-        return Path("\\\\" + windows_path[len(WINDOWS_EXTENDED_UNC_PREFIX) :])
-    if folded.startswith(WINDOWS_EXTENDED_PATH_PREFIX.casefold()):
-        return Path(windows_path[len(WINDOWS_EXTENDED_PATH_PREFIX) :])
-    return Path(windows_path)
+    raw_windows_path = str(rendered)
+    raw_components = re.split(r"[\\/]", raw_windows_path)
+    requires_absolute_validation = bool(
+        ":" in raw_windows_path
+        or raw_windows_path.startswith(("\\", "/"))
+        or any(part in {"?", "??"} for part in raw_components)
+    )
+    if allow_relative and not requires_absolute_validation:
+        if any(part in {".", ".."} for part in raw_components):
+            raise RelocationComparisonError(
+                "Relative artifact paths may not contain dot or traversal segments."
+            )
+        windows_path = raw_windows_path.replace("/", "\\")
+        return Path(windows_path)
+    path_kind, normalized = _normalized_windows_absolute_path(raw_windows_path)
+    if path_kind == "unc":
+        return Path("\\\\" + normalized)
+    return Path(normalized)
 
 
 def _resolve_filesystem_path(path: Path | str) -> Path:

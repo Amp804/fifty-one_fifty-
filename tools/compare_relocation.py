@@ -16,6 +16,7 @@ from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.relocation_compare import (
     DEFAULT_HASH_BATCH_SIZE,
     HashVerificationOptions,
+    RelocationComparisonError,
     RelocationComparisonRequest,
     compare_relocation_trees,
     derive_logical_root_mappings,
@@ -29,6 +30,37 @@ EXIT_DIFFERENCES = 3
 EXIT_PARTIAL = 4
 EXIT_BLOCKED = 5
 EXIT_OPERATIONAL_FAILURE = 6
+
+
+def _blocked_request(reason: str) -> dict[str, object]:
+    return {
+        "status": "blocked",
+        "completion_status": "blocked",
+        "comparison_complete": False,
+        "read_only": True,
+        "apply_enabled": False,
+        "database_written": False,
+        "files_written": False,
+        "source_files_written": False,
+        "destination_files_written": False,
+        "artifacts": {
+            "manifest_path": None,
+            "markdown_path": None,
+            "checkpoint_path": None,
+            "checkpoint_written": False,
+            "artifact_files_written": 0,
+            "ordinary_files_written": False,
+        },
+        "blocked_reasons": [reason],
+        "warnings": [],
+    }
+
+
+def _emit_blocked_request(reason: str, *, summary: bool) -> int:
+    result = _blocked_request(reason)
+    payload = _summary(result) if summary else result
+    print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True))
+    return EXIT_BLOCKED
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -106,7 +138,17 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.db_path and args.profile != "none":
+    if args.output_dir is not None and args.output_dir == "":
+        return _emit_blocked_request(
+            "Explicit output directory path must not be empty.",
+            summary=args.summary,
+        )
+    if args.checkpoint is not None and args.checkpoint == "":
+        return _emit_blocked_request(
+            "Explicit checkpoint path must not be empty.",
+            summary=args.summary,
+        )
+    if args.db_path is not None and args.profile != "none":
         parser.error("--db-path and --profile are mutually exclusive")
     if args.inventory_limit is not None and args.inventory_limit <= 0:
         parser.error("--inventory-limit must be greater than zero")
@@ -114,12 +156,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--hash-limit must be greater than zero")
     if args.hash_batch_size <= 0:
         parser.error("--hash-batch-size must be greater than zero")
-    if args.root_id and not args.db_path and args.profile == "none":
+    if args.root_id and args.db_path is None and args.profile == "none":
         parser.error("--root-id requires --profile or --db-path")
     if args.hash_mode == "none" and (
         args.hash_limit
         or args.hash_all
-        or args.checkpoint
+        or args.checkpoint is not None
         or args.resume
         or args.overwrite_checkpoint
     ):
@@ -130,14 +172,14 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--hash-all requires --complete-inventory")
     if args.hash_sampling == "random" and not args.complete_inventory:
         parser.error("Random hash sampling requires --complete-inventory")
-    if args.resume and not args.checkpoint:
+    if args.resume and args.checkpoint is None:
         parser.error("--resume requires --checkpoint")
-    if args.overwrite_checkpoint and not args.checkpoint:
+    if args.overwrite_checkpoint and args.checkpoint is None:
         parser.error("--overwrite-checkpoint requires --checkpoint")
-    if args.overwrite_output and not args.output_dir:
+    if args.overwrite_output and args.output_dir is None:
         parser.error("--overwrite-output requires --output-dir")
 
-    output_directory = Path(args.output_dir) if args.output_dir else None
+    output_directory = args.output_dir if args.output_dir is not None else None
     hash_options = HashVerificationOptions(
         mode=args.hash_mode,
         limit=args.hash_limit,
@@ -145,38 +187,60 @@ def main(argv: list[str] | None = None) -> int:
         sampling=args.hash_sampling,
         random_seed=args.hash_seed,
         batch_size=args.hash_batch_size,
-        checkpoint_path=Path(args.checkpoint) if args.checkpoint else None,
+        checkpoint_path=args.checkpoint if args.checkpoint is not None else None,
         resume=args.resume,
         overwrite_checkpoint=args.overwrite_checkpoint,
     )
-    artifact_paths: list[Path] = []
-    artifact_file_paths: list[Path] = []
-    artifact_directory_paths: list[Path] = []
+    artifact_paths: list[Path | str] = []
+    artifact_file_paths: list[Path | str] = []
+    artifact_directory_paths: list[Path | str] = []
     if output_directory is not None:
-        manifest_path = output_directory / "relocation_comparison.json"
-        markdown_path = output_directory / "relocation_comparison.md"
-        artifact_paths.extend(
-            (
-                output_directory,
-                manifest_path,
-                markdown_path,
-            )
-        )
-        artifact_file_paths.extend((manifest_path, markdown_path))
+        artifact_paths.append(output_directory)
         artifact_directory_paths.append(output_directory)
     if hash_options.checkpoint_path is not None:
         artifact_file_paths.append(hash_options.checkpoint_path)
     request = RelocationComparisonRequest(
-        source_root=Path(args.source),
-        destination_root=Path(args.destination),
+        source_root=args.source,
+        destination_root=args.destination,
         inventory_limit=None if args.complete_inventory else args.inventory_limit,
+        database_path=args.db_path,
         hash_options=hash_options,
         artifact_paths=tuple(artifact_paths),
         artifact_file_paths=tuple(artifact_file_paths),
         artifact_directory_paths=tuple(artifact_directory_paths),
     )
     try:
-        normalized_request = request.normalized()
+        try:
+            normalized_request = request.normalized()
+        except RelocationComparisonError as exc:
+            return _emit_blocked_request(str(exc), summary=args.summary)
+        normalized_output_directory = (
+            normalized_request.artifact_directory_paths[0]
+            if output_directory is not None
+            else None
+        )
+        if normalized_output_directory is not None:
+            manifest_path = normalized_output_directory / "relocation_comparison.json"
+            markdown_path = normalized_output_directory / "relocation_comparison.md"
+            normalized_request = RelocationComparisonRequest(
+                source_root=normalized_request.source_root,
+                destination_root=normalized_request.destination_root,
+                inventory_limit=normalized_request.inventory_limit,
+                database_path=normalized_request.database_path,
+                logical_root_mappings=normalized_request.logical_root_mappings,
+                hash_options=normalized_request.hash_options,
+                artifact_paths=(
+                    *normalized_request.artifact_paths,
+                    manifest_path,
+                    markdown_path,
+                ),
+                artifact_file_paths=(
+                    *normalized_request.artifact_file_paths,
+                    manifest_path,
+                    markdown_path,
+                ),
+                artifact_directory_paths=normalized_request.artifact_directory_paths,
+            ).normalized()
         preflight_artifacts = list(normalized_request.artifact_paths)
         if normalized_request.hash_options.checkpoint_path is not None:
             preflight_artifacts.append(normalized_request.hash_options.checkpoint_path)
@@ -195,24 +259,29 @@ def main(argv: list[str] | None = None) -> int:
 
         db = None
         mappings = ()
-        if args.db_path or args.profile != "none":
+        if normalized_request.database_path is not None or args.profile != "none":
             config = load_config()
-            db_path = Path(args.db_path) if args.db_path else (
-                config.database.production_path
-                if args.profile == "production"
-                else config.database.fixture_path
+            db_path = (
+                normalized_request.database_path
+                if normalized_request.database_path is not None
+                else (
+                    config.database.production_path
+                    if args.profile == "production"
+                    else config.database.fixture_path
+                )
             )
             db = ReadOnlySQLite(db_path, query_timeout_ms=120_000)
             mappings = derive_logical_root_mappings(
                 config,
                 db,
-                Path(args.source),
+                normalized_request.source_root,
                 root_ids=args.root_id or None,
             )
         request = RelocationComparisonRequest(
             source_root=normalized_request.source_root,
             destination_root=normalized_request.destination_root,
             inventory_limit=normalized_request.inventory_limit,
+            database_path=normalized_request.database_path,
             logical_root_mappings=mappings,
             hash_options=normalized_request.hash_options,
             artifact_paths=normalized_request.artifact_paths,
@@ -227,7 +296,7 @@ def main(argv: list[str] | None = None) -> int:
         if output_directory is not None and result.get("status") != "blocked":
             write_comparison_reports(
                 result,
-                output_directory,
+                normalized_request.artifact_directory_paths[0],
                 overwrite=args.overwrite_output,
             )
     except Exception as exc:

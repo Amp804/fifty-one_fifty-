@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import ExitStack, closing, redirect_stderr, redirect_stdout
 import hashlib
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -31,6 +32,7 @@ from library_manager.relocation_compare import (
     inspect_comparison_root,
     write_comparison_reports,
 )
+from tools import compare_relocation as compare_relocation_cli
 
 
 class RelocationComparisonTests(unittest.TestCase):
@@ -45,6 +47,247 @@ class RelocationComparisonTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
+
+    def _assert_normalization_rejected_before_io(
+        self,
+        supplied: str,
+        *,
+        artifact: bool,
+    ) -> None:
+        patch_targets = (
+            "library_manager.relocation_compare.os.path.abspath",
+            "library_manager.relocation_compare.os.lstat",
+            "library_manager.relocation_compare.os.scandir",
+            "library_manager.relocation_compare.os.open",
+            "builtins.open",
+            "library_manager.relocation_compare.os.makedirs",
+            "library_manager.relocation_compare.os.path.exists",
+            "library_manager.relocation_compare._resolve_filesystem_path",
+            "library_manager.relocation_compare.tempfile.mkstemp",
+            "library_manager.relocation_compare.os.replace",
+            "library_manager.relocation_compare._atomic_write_text",
+        )
+        with ExitStack() as stack:
+            patched = {
+                target: stack.enter_context(mock.patch(target))
+                for target in patch_targets
+            }
+            with self.assertRaises(RelocationComparisonError):
+                if artifact:
+                    RelocationComparisonRequest(
+                        self.source,
+                        self.destination,
+                        inventory_limit=None,
+                        artifact_paths=(supplied,),
+                        artifact_file_paths=(supplied,),
+                    ).normalized()
+                else:
+                    RelocationComparisonRequest(
+                        supplied,
+                        self.destination,
+                        inventory_limit=None,
+                    ).normalized()
+        for inspected in patched.values():
+            inspected.assert_not_called()
+
+    def test_empty_explicit_database_path_fails_before_path_construction(self) -> None:
+        with mock.patch.object(relocation_compare, "Path") as constructed, mock.patch(
+            "library_manager.relocation_compare.os.path.abspath"
+        ) as made_absolute, mock.patch(
+            "library_manager.relocation_compare.os.lstat"
+        ) as inspected:
+            with self.assertRaisesRegex(
+                RelocationComparisonError,
+                "database path must not be empty",
+            ):
+                RelocationComparisonRequest(
+                    self.source,
+                    self.destination,
+                    inventory_limit=None,
+                    database_path="",
+                ).normalized()
+
+        constructed.assert_not_called()
+        made_absolute.assert_not_called()
+        inspected.assert_not_called()
+
+    def test_empty_artifact_and_checkpoint_paths_fail_before_path_preprocessing(
+        self,
+    ) -> None:
+        requests = {
+            "artifact": RelocationComparisonRequest(
+                self.source,
+                self.destination,
+                inventory_limit=None,
+                artifact_paths=("",),
+            ),
+            "artifact file": RelocationComparisonRequest(
+                self.source,
+                self.destination,
+                inventory_limit=None,
+                artifact_file_paths=("",),
+            ),
+            "artifact directory": RelocationComparisonRequest(
+                self.source,
+                self.destination,
+                inventory_limit=None,
+                artifact_directory_paths=("",),
+            ),
+            "checkpoint": RelocationComparisonRequest(
+                self.source,
+                self.destination,
+                inventory_limit=None,
+                hash_options=HashVerificationOptions(
+                    mode="source-destination",
+                    limit=1,
+                    checkpoint_path="",
+                ),
+            ),
+        }
+
+        for label, request in requests.items():
+            with self.subTest(label=label), ExitStack() as stack:
+                preprocessing = (
+                    stack.enter_context(mock.patch.object(relocation_compare, "Path")),
+                    stack.enter_context(
+                        mock.patch.object(relocation_compare, "PureWindowsPath")
+                    ),
+                    stack.enter_context(
+                        mock.patch.object(relocation_compare.ntpath, "splitdrive")
+                    ),
+                    stack.enter_context(
+                        mock.patch.object(relocation_compare.ntpath, "normpath")
+                    ),
+                    stack.enter_context(
+                        mock.patch.object(relocation_compare.os.path, "abspath")
+                    ),
+                )
+                with self.assertRaisesRegex(
+                    RelocationComparisonError,
+                    rf"{label} path must not be empty",
+                ):
+                    request.normalized()
+
+            for inspected in preprocessing:
+                inspected.assert_not_called()
+
+    def test_empty_report_output_rejects_before_path_construction(self) -> None:
+        with mock.patch.object(
+            relocation_compare,
+            "Path",
+        ) as constructed, mock.patch.object(
+            relocation_compare.os.path,
+            "abspath",
+        ) as made_absolute:
+            with self.assertRaisesRegex(
+                RelocationComparisonError,
+                "output directory path must not be empty",
+            ):
+                write_comparison_reports({}, "")
+
+        constructed.assert_not_called()
+        made_absolute.assert_not_called()
+
+    def test_empty_checkpoint_options_reject_before_semantic_gating_or_paths(
+        self,
+    ) -> None:
+        cases = (
+            HashVerificationOptions(checkpoint_path="", resume=True),
+            HashVerificationOptions(
+                mode="source-destination",
+                limit=1,
+                checkpoint_path="",
+                resume=True,
+            ),
+            HashVerificationOptions(
+                mode="source-destination",
+                limit=1,
+                checkpoint_path="",
+                overwrite_checkpoint=True,
+            ),
+            HashVerificationOptions(
+                mode="source-destination",
+                limit=1,
+                checkpoint_path="",
+                resume=True,
+                overwrite_checkpoint=True,
+            ),
+        )
+
+        for options in cases:
+            with self.subTest(options=options), mock.patch.object(
+                relocation_compare,
+                "Path",
+            ) as constructed, mock.patch.object(
+                relocation_compare.os.path,
+                "abspath",
+            ) as made_absolute:
+                with self.assertRaisesRegex(
+                    RelocationComparisonError,
+                    "checkpoint path must not be empty",
+                ):
+                    options.normalized()
+
+            constructed.assert_not_called()
+            made_absolute.assert_not_called()
+
+    def test_omitted_and_valid_checkpoint_options_preserve_presence_semantics(
+        self,
+    ) -> None:
+        omitted = HashVerificationOptions(
+            mode="source-destination",
+            limit=1,
+            checkpoint_path=None,
+        ).normalized()
+        self.assertIsNone(omitted.checkpoint_path)
+        self.assertFalse(omitted.resume)
+        self.assertFalse(omitted.overwrite_checkpoint)
+
+        for supplied in (
+            Path("checkpoints") / "relocation.json",
+            self.workspace / "absolute-checkpoint.json",
+        ):
+            expected = Path(os.path.abspath(supplied))
+            for option_name in ("resume", "overwrite_checkpoint"):
+                with self.subTest(supplied=supplied, option_name=option_name):
+                    normalized = HashVerificationOptions(
+                        mode="source-destination",
+                        limit=1,
+                        checkpoint_path=supplied,
+                        **{option_name: True},
+                    ).normalized()
+
+                    self.assertEqual(normalized.checkpoint_path, expected)
+                    self.assertTrue(getattr(normalized, option_name))
+
+    def test_platform_relative_and_absolute_database_paths_normalize_without_io(
+        self,
+    ) -> None:
+        cases = (
+            Path("fixture.sqlite"),
+            Path("fixtures") / "nested" / "library.sqlite",
+            self.db_path,
+        )
+
+        for supplied in cases:
+            with self.subTest(supplied=supplied), mock.patch(
+                "library_manager.relocation_compare.os.lstat"
+            ) as inspected, mock.patch(
+                "library_manager.relocation_compare.os.scandir"
+            ) as scanned, mock.patch(
+                "library_manager.relocation_compare._resolve_filesystem_path"
+            ) as resolved:
+                normalized = RelocationComparisonRequest(
+                    self.source,
+                    self.destination,
+                    inventory_limit=None,
+                    database_path=str(supplied),
+                ).normalized()
+
+                self.assertEqual(normalized.database_path, supplied)
+                inspected.assert_not_called()
+                scanned.assert_not_called()
+                resolved.assert_not_called()
 
     def test_identical_complete_trees_compare_without_hashing(self) -> None:
         self._write_pair("a/one.jpg", b"one")
@@ -92,6 +335,11 @@ class RelocationComparisonTests(unittest.TestCase):
                 r"\\?\UNC\server\share",
             ),
             (
+                "ordinary UNC dot-prefixed share",
+                r"\\server\.share\folder\image.jpg",
+                r"\\?\UNC\server\.share\folder\image.jpg",
+            ),
+            (
                 "extended UNC",
                 r"\\?\UNC\server\share\folder\image.jpg",
                 r"\\?\UNC\server\share\folder\image.jpg",
@@ -100,6 +348,11 @@ class RelocationComparisonTests(unittest.TestCase):
                 "extended UNC share root",
                 r"\\?\UNC\server\share",
                 r"\\?\UNC\server\share",
+            ),
+            (
+                "extended UNC double-dot-prefixed share",
+                r"\\?\UNC\server\..share\folder\image.jpg",
+                r"\\?\UNC\server\..share\folder\image.jpg",
             ),
             (
                 "mixed drive separators",
@@ -359,6 +612,387 @@ class RelocationComparisonTests(unittest.TestCase):
         value = "/tmp/library/../literal/image.jpg"
         with mock.patch.object(relocation_compare.os, "name", "posix"):
             self.assertEqual(_filesystem_operation_path(value), value)
+
+    @unittest.skipUnless(os.name == "nt", "Windows extended-path normalization coverage")
+    def test_malformed_nested_extended_unc_roots_fail_before_filesystem_io(self) -> None:
+        malformed = (
+            r"\\?\UNC\?\C:\Windows",
+            r"\\?\UNC\?\UNC\server\share",
+            r"//?/uNc/?/C:/Windows",
+            r"//?/UNC/?/uNc/server/share",
+            r"\\?\UNC\.\C:\Windows",
+            r"\\?\UNC\server\?\Windows",
+        )
+        before = tuple(self.workspace.iterdir())
+
+        for supplied in malformed:
+            with self.subTest(supplied=supplied), mock.patch(
+                "library_manager.relocation_compare.os.lstat"
+            ) as inspected, mock.patch(
+                "library_manager.relocation_compare.os.scandir"
+            ) as scanned, mock.patch(
+                "library_manager.relocation_compare.os.makedirs"
+            ) as created, mock.patch(
+                "library_manager.relocation_compare._resolve_filesystem_path"
+            ) as resolved, mock.patch(
+                "library_manager.relocation_compare._atomic_write_text"
+            ) as written:
+                with self.assertRaises(RelocationComparisonError):
+                    RelocationComparisonRequest(
+                        supplied,
+                        self.destination,
+                        inventory_limit=None,
+                    ).normalized()
+                inspected.assert_not_called()
+                scanned.assert_not_called()
+                created.assert_not_called()
+                resolved.assert_not_called()
+                written.assert_not_called()
+
+        self.assertEqual(tuple(self.workspace.iterdir()), before)
+
+    @unittest.skipUnless(os.name == "nt", "Windows extended-path normalization coverage")
+    def test_malformed_nested_extended_unc_artifacts_fail_before_normalization_or_io(
+        self,
+    ) -> None:
+        malformed = (
+            r"\\?\UNC\?\C:\Windows\report.json",
+            r"\\?\UNC\?\UNC\server\share\report.json",
+            r"//?/uNc/?/C:/Windows/report.json",
+            r"//?/UNC/?/uNc/server/share/report.json",
+            r"\\?\UNC\server\.\report.json",
+            r"\\?\UNC\server\?\report.json",
+        )
+        before = tuple(self.workspace.iterdir())
+
+        for supplied in malformed:
+            with self.subTest(supplied=supplied), mock.patch(
+                "library_manager.relocation_compare.os.path.abspath"
+            ) as made_absolute, mock.patch(
+                "library_manager.relocation_compare.os.lstat"
+            ) as inspected, mock.patch(
+                "library_manager.relocation_compare.os.scandir"
+            ) as scanned, mock.patch(
+                "library_manager.relocation_compare.os.makedirs"
+            ) as created, mock.patch(
+                "library_manager.relocation_compare.tempfile.mkstemp"
+            ) as temporary, mock.patch(
+                "library_manager.relocation_compare._atomic_write_text"
+            ) as written:
+                with self.assertRaises(RelocationComparisonError):
+                    RelocationComparisonRequest(
+                        self.source,
+                        self.destination,
+                        inventory_limit=None,
+                        artifact_paths=(supplied,),
+                        artifact_file_paths=(supplied,),
+                    ).normalized()
+                made_absolute.assert_not_called()
+                inspected.assert_not_called()
+                scanned.assert_not_called()
+                created.assert_not_called()
+                temporary.assert_not_called()
+                written.assert_not_called()
+
+        self.assertEqual(tuple(self.workspace.iterdir()), before)
+
+    @unittest.skipUnless(os.name == "nt", "Windows extended-path normalization coverage")
+    def test_nested_namespace_markers_fail_through_all_windows_path_routes(self) -> None:
+        malformed = (
+            r"\\?\C:\library\?\UNC\server\share",
+            r"\\?\UNC\server\share\?\UNC\other\share",
+            r"\\?\UNC\server\share\\?\UNC\other\share",
+            r"//?/c:/library/?/uNc/server/share",
+            r"//?/uNc/server/share/?/uNc/other/share",
+            r"//?/UNC/server/share//?/UNC/other/share",
+        )
+        before = tuple(self.workspace.iterdir())
+
+        for supplied in malformed:
+            with self.subTest(route="root", supplied=supplied):
+                self._assert_normalization_rejected_before_io(
+                    supplied,
+                    artifact=False,
+                )
+
+            with self.subTest(route="artifact", supplied=supplied):
+                self._assert_normalization_rejected_before_io(
+                    supplied,
+                    artifact=True,
+                )
+
+            with self.subTest(route="renderer", supplied=supplied):
+                with self.assertRaises(RelocationComparisonError):
+                    _filesystem_operation_path(supplied)
+
+        self.assertEqual(tuple(self.workspace.iterdir()), before)
+
+    @unittest.skipUnless(os.name == "nt", "Windows absolute-path normalization coverage")
+    def test_malformed_ordinary_windows_paths_fail_before_normalization_or_io(self) -> None:
+        malformed = (
+            r"\\.server\share\report.json",
+            r"//.server/share/report.json",
+            r"\\?server\share\report.json",
+            r"\\server\?share\report.json",
+            r"//server/?share/report.json",
+            r"\\server\.\report.json",
+            r"\\server\..\report.json",
+            r"\\?\UNC\server\.\report.json",
+            r"\\?\UNC\server\..\report.json",
+            r"//server/./report.json",
+            r"//?/UNC/server/../report.json",
+            r"C:\reports\..\report.json",
+            r"C:/reports/../report.json",
+            r"C:\reports\.\report.json",
+            r"\\server\share\folder\..\report.json",
+            r"//server/share/folder/./report.json",
+            r"C:reports\report.json",
+            r"\reports\report.json",
+            r"relative\comparison-root",
+        )
+        before = tuple(self.workspace.iterdir())
+
+        for supplied in malformed:
+            with self.subTest(route="root", supplied=supplied):
+                self._assert_normalization_rejected_before_io(
+                    supplied,
+                    artifact=False,
+                )
+
+        malformed_artifacts = malformed[:-1]
+        for supplied in malformed_artifacts:
+            with self.subTest(route="artifact", supplied=supplied):
+                self._assert_normalization_rejected_before_io(
+                    supplied,
+                    artifact=True,
+                )
+
+        self.assertEqual(tuple(self.workspace.iterdir()), before)
+
+    @unittest.skipUnless(os.name == "nt", "Windows UNC share normalization coverage")
+    def test_dot_prefixed_unc_share_names_normalize_without_filesystem_access(self) -> None:
+        cases = (
+            (r"\\server\.share\source", r"\\server\.share\source"),
+            (
+                r"\\?\UNC\server\.share\source",
+                r"\\server\.share\source",
+            ),
+            ("//server/.share/source", r"\\server\.share\source"),
+            (
+                "//?/uNc/server/.share/source",
+                r"\\server\.share\source",
+            ),
+            (r"\\server\..share\source", r"\\server\..share\source"),
+            (
+                r"\\?\UNC\server\..share\source",
+                r"\\server\..share\source",
+            ),
+            (r"\\server\...\source", r"\\server\...\source"),
+        )
+
+        for supplied, expected in cases:
+            with self.subTest(supplied=supplied), mock.patch(
+                "library_manager.relocation_compare.os.lstat"
+            ) as inspected, mock.patch(
+                "library_manager.relocation_compare.os.scandir"
+            ) as scanned, mock.patch(
+                "library_manager.relocation_compare._resolve_filesystem_path"
+            ) as resolved:
+                normalized = RelocationComparisonRequest(
+                    supplied,
+                    self.destination,
+                    inventory_limit=None,
+                ).normalized()
+
+                self.assertEqual(
+                    os.path.normcase(str(normalized.source_root)),
+                    os.path.normcase(expected),
+                )
+                inspected.assert_not_called()
+                scanned.assert_not_called()
+                resolved.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Windows relative-artifact normalization coverage")
+    def test_relative_artifact_and_checkpoint_traversal_fail_before_normalization_or_io(
+        self,
+    ) -> None:
+        relative_parent = f"relocation-review-{self.workspace.name}"
+        requested_parent = Path.cwd() / relative_parent
+        self.assertFalse(requested_parent.exists())
+        malformed = (
+            rf"{relative_parent}\.\report.json",
+            rf"{relative_parent}\..\report.json",
+            f"{relative_parent}/./report.json",
+            f"{relative_parent}/../report.json",
+            rf"{relative_parent}\\.\report.json",
+            f"{relative_parent}//../report.json",
+        )
+        patch_targets = (
+            "library_manager.relocation_compare.os.path.abspath",
+            "library_manager.relocation_compare._resolve_filesystem_path",
+            "library_manager.relocation_compare.os.lstat",
+            "library_manager.relocation_compare.os.scandir",
+            "library_manager.relocation_compare.os.open",
+            "builtins.open",
+            "library_manager.relocation_compare.os.makedirs",
+            "library_manager.relocation_compare.os.path.exists",
+            "library_manager.relocation_compare.tempfile.mkstemp",
+            "library_manager.relocation_compare.os.replace",
+            "library_manager.relocation_compare._atomic_write_text",
+        )
+
+        for supplied in malformed:
+            requests = {
+                "artifact": RelocationComparisonRequest(
+                    self.source,
+                    self.destination,
+                    inventory_limit=None,
+                    artifact_paths=(supplied,),
+                ),
+                "artifact-file": RelocationComparisonRequest(
+                    self.source,
+                    self.destination,
+                    inventory_limit=None,
+                    artifact_file_paths=(supplied,),
+                ),
+                "artifact-directory": RelocationComparisonRequest(
+                    self.source,
+                    self.destination,
+                    inventory_limit=None,
+                    artifact_directory_paths=(supplied,),
+                ),
+                "checkpoint": RelocationComparisonRequest(
+                    self.source,
+                    self.destination,
+                    inventory_limit=None,
+                    hash_options=HashVerificationOptions(
+                        mode="source-destination",
+                        limit=1,
+                        checkpoint_path=supplied,
+                    ),
+                ),
+            }
+            for route, request in requests.items():
+                with self.subTest(route=route, supplied=supplied), ExitStack() as stack:
+                    patched = {
+                        target: stack.enter_context(mock.patch(target))
+                        for target in patch_targets
+                    }
+                    with self.assertRaisesRegex(
+                        RelocationComparisonError,
+                        "dot or traversal",
+                    ):
+                        request.normalized()
+                for inspected in patched.values():
+                    inspected.assert_not_called()
+
+        self.assertFalse(requested_parent.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows relative-artifact normalization coverage")
+    def test_safe_relative_artifact_and_checkpoint_paths_remain_supported(self) -> None:
+        artifact = Path("reports") / "nested" / "comparison.json"
+        checkpoint = Path("checkpoints") / "nested" / "relocation.json"
+
+        normalized = RelocationComparisonRequest(
+            self.source,
+            self.destination,
+            inventory_limit=None,
+            artifact_paths=(artifact,),
+            artifact_file_paths=(artifact,),
+            hash_options=HashVerificationOptions(
+                mode="source-destination",
+                limit=1,
+                checkpoint_path=checkpoint,
+            ),
+        ).normalized()
+
+        self.assertEqual(
+            normalized.artifact_paths,
+            ((Path.cwd() / artifact).absolute(),),
+        )
+        self.assertEqual(
+            normalized.artifact_file_paths,
+            ((Path.cwd() / artifact).absolute(),),
+        )
+        self.assertEqual(
+            normalized.hash_options.checkpoint_path,
+            (Path.cwd() / checkpoint).absolute(),
+        )
+
+    @unittest.skipUnless(os.name == "nt", "Windows extended-path normalization coverage")
+    def test_valid_windows_roots_and_relative_artifacts_retain_logical_identity(self) -> None:
+        root_pairs = (
+            ("C:\\", "\\\\?\\C:\\"),
+            (r"C:\library\folder", r"\\?\C:\library\folder"),
+            (r"C:/library\folder", r"//?/C:/library\folder"),
+            (r"\\server\share", r"\\?\UNC\server\share"),
+            (
+                r"\\server\share\folder",
+                r"\\?\uNc\server\share\folder",
+            ),
+            (
+                r"//server/share\folder",
+                r"//?/UNC/server/share\folder",
+            ),
+        )
+
+        for ordinary, extended in root_pairs:
+            with self.subTest(ordinary=ordinary, extended=extended):
+                ordinary_request = RelocationComparisonRequest(
+                    ordinary,
+                    self.destination,
+                ).normalized()
+                extended_request = RelocationComparisonRequest(
+                    extended,
+                    self.destination,
+                ).normalized()
+                self.assertEqual(
+                    os.path.normcase(str(ordinary_request.source_root)),
+                    os.path.normcase(str(extended_request.source_root)),
+                )
+
+        relative_artifact = Path("reports") / "relocation" / "comparison.json"
+        normalized = RelocationComparisonRequest(
+            self.source,
+            self.destination,
+            artifact_paths=(relative_artifact,),
+        ).normalized()
+        self.assertEqual(
+            normalized.artifact_paths,
+            ((Path.cwd() / relative_artifact).absolute(),),
+        )
+
+        ordinary_checkpoint = self.workspace / "checkpoint.json"
+        extended_source = Path(_filesystem_operation_path(self.source))
+        extended_checkpoint = Path(_filesystem_operation_path(ordinary_checkpoint))
+        ordinary_identity = RelocationComparisonRequest(
+            self.source,
+            self.destination,
+            inventory_limit=None,
+            hash_options=HashVerificationOptions(
+                mode="source-destination",
+                limit=1,
+                checkpoint_path=ordinary_checkpoint,
+            ),
+        ).normalized()
+        extended_identity = RelocationComparisonRequest(
+            extended_source,
+            self.destination,
+            inventory_limit=None,
+            hash_options=HashVerificationOptions(
+                mode="source-destination",
+                limit=1,
+                checkpoint_path=extended_checkpoint,
+            ),
+        ).normalized()
+        self.assertEqual(
+            os.path.normcase(str(ordinary_identity.source_root)),
+            os.path.normcase(str(extended_identity.source_root)),
+        )
+        self.assertEqual(
+            os.path.normcase(str(ordinary_identity.hash_options.checkpoint_path)),
+            os.path.normcase(str(extended_identity.hash_options.checkpoint_path)),
+        )
 
     @unittest.skipUnless(os.name == "nt", "Windows long-path filesystem coverage")
     def test_windows_long_path_inventory_and_source_destination_hash_match(self) -> None:
@@ -626,13 +1260,16 @@ class RelocationComparisonTests(unittest.TestCase):
     def test_lexical_traversal_root_is_rejected_before_scan(self) -> None:
         unsafe = self.source / ".." / self.source.name
 
-        result = compare_relocation_trees(
-            RelocationComparisonRequest(unsafe, self.destination, inventory_limit=None)
-        )
-
-        self.assertEqual(result["status"], "blocked")
-        self.assertFalse(result["comparison_complete"])
-        self.assertTrue(any("traversal" in reason.lower() for reason in result["blocked_reasons"]))
+        with mock.patch("library_manager.relocation_compare.os.scandir") as scanned:
+            with self.assertRaisesRegex(RelocationComparisonError, "traversal"):
+                compare_relocation_trees(
+                    RelocationComparisonRequest(
+                        unsafe,
+                        self.destination,
+                        inventory_limit=None,
+                    )
+                )
+        scanned.assert_not_called()
 
     def test_equal_and_overlapping_roots_block_before_enumeration(self) -> None:
         nested = self.source / "nested-destination"
@@ -666,10 +1303,14 @@ class RelocationComparisonTests(unittest.TestCase):
     def test_normalization_alias_root_blocks_before_enumeration(self) -> None:
         alias = self.source / "unused" / ".."
         with mock.patch("library_manager.relocation_compare.os.scandir") as scanned:
-            result = compare_relocation_trees(
-                RelocationComparisonRequest(alias, self.destination, inventory_limit=None)
-            )
-        self.assertEqual(result["status"], "blocked")
+            with self.assertRaisesRegex(RelocationComparisonError, "traversal"):
+                compare_relocation_trees(
+                    RelocationComparisonRequest(
+                        alias,
+                        self.destination,
+                        inventory_limit=None,
+                    )
+                )
         scanned.assert_not_called()
 
     def test_artifact_targets_inside_comparison_trees_block_without_writes(self) -> None:
@@ -684,15 +1325,18 @@ class RelocationComparisonTests(unittest.TestCase):
             with self.subTest(target=target), mock.patch(
                 "library_manager.relocation_compare.os.scandir"
             ) as scanned:
-                result = compare_relocation_trees(
-                    RelocationComparisonRequest(
-                        self.source,
-                        self.destination,
-                        inventory_limit=None,
-                        artifact_paths=(target,),
-                    )
+                request = RelocationComparisonRequest(
+                    self.source,
+                    self.destination,
+                    inventory_limit=None,
+                    artifact_paths=(target,),
                 )
-            self.assertEqual(result["status"], "blocked")
+                if ".." in target.parts:
+                    with self.assertRaisesRegex(RelocationComparisonError, "traversal"):
+                        compare_relocation_trees(request)
+                else:
+                    result = compare_relocation_trees(request)
+                    self.assertEqual(result["status"], "blocked")
             scanned.assert_not_called()
         self.assertFalse((self.source / "new").exists())
         self.assertFalse((self.destination / "new").exists())
@@ -763,7 +1407,7 @@ class RelocationComparisonTests(unittest.TestCase):
     def test_artifact_file_collisions_block_before_scan_hash_or_writes(self) -> None:
         output = self.workspace / "not-created" / "reports"
         manifest = output / "relocation_comparison.json"
-        checkpoint = output / "unused" / ".." / "relocation_comparison.json"
+        checkpoint = manifest
         with mock.patch("library_manager.relocation_compare.os.scandir") as scanned, mock.patch(
             "library_manager.relocation_compare._sha256_stable_file"
         ) as hashed:
@@ -843,17 +1487,19 @@ class RelocationComparisonTests(unittest.TestCase):
     def test_normalized_artifact_file_ancestor_of_output_directory_is_blocked(self) -> None:
         checkpoint = self.workspace / "not-created" / "artifact"
         output = checkpoint / "nested" / ".." / "reports"
-        result = compare_relocation_trees(
-            RelocationComparisonRequest(
-                self.source,
-                self.destination,
-                inventory_limit=None,
-                artifact_paths=(output,),
-                artifact_file_paths=(checkpoint,),
-                artifact_directory_paths=(output,),
-            )
-        )
-        self.assertEqual(result["status"], "blocked")
+        with mock.patch("library_manager.relocation_compare.os.scandir") as scanned:
+            with self.assertRaisesRegex(RelocationComparisonError, "traversal"):
+                compare_relocation_trees(
+                    RelocationComparisonRequest(
+                        self.source,
+                        self.destination,
+                        inventory_limit=None,
+                        artifact_paths=(output,),
+                        artifact_file_paths=(checkpoint,),
+                        artifact_directory_paths=(output,),
+                    )
+                )
+        scanned.assert_not_called()
         self.assertFalse(checkpoint.exists())
 
     def test_output_directory_ancestor_of_distinct_artifact_files_is_allowed(self) -> None:
@@ -1541,6 +2187,26 @@ class RelocationComparisonTests(unittest.TestCase):
         self.assertEqual(result["artifacts"]["artifact_files_written"], 0)
         self.assertEqual(set(self.workspace.iterdir()), {self.source, self.destination})
 
+    def test_hashing_without_checkpoint_preserves_omitted_checkpoint_behavior(
+        self,
+    ) -> None:
+        self._write_pair("one.jpg", b"one")
+
+        result = self._compare(
+            hash_options=HashVerificationOptions(
+                mode="source-destination",
+                limit=1,
+                checkpoint_path=None,
+            )
+        )
+
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["hash_verification"]["processed"], 1)
+        self.assertFalse(result["hash_verification"]["checkpoint_enabled"])
+        self.assertIsNone(result["hash_verification"]["checkpoint_path"])
+        self.assertFalse(result["hash_verification"]["checkpoint_written"])
+        self.assertEqual(result["artifacts"]["artifact_files_written"], 0)
+
     def test_cli_requires_explicit_inventory_scope_and_runs_read_only_summary(self) -> None:
         self._write_pair("one.jpg", b"one")
         tool = Path(__file__).resolve().parents[1] / "tools" / "compare_relocation.py"
@@ -1646,7 +2312,972 @@ class RelocationComparisonTests(unittest.TestCase):
         self.assertEqual(json.loads(differences.stdout)["status"], "differences_found")
         self.assertEqual(json.loads(partial.stdout)["completion_status"], "partial")
         self.assertEqual(json.loads(blocked.stdout)["status"], "blocked")
-        self.assertEqual(json.loads(operational.stderr)["status"], "operational_failure")
+        self.assertEqual(operational.stdout, "")
+        operational_payload = json.loads(operational.stderr)
+        self.assertEqual(operational_payload["status"], "operational_failure")
+        self.assertEqual(
+            operational_payload["error_type"],
+            "RelocationCheckpointError",
+        )
+        self.assertIn("checkpoint does not exist", operational_payload["message"])
+
+    def test_cli_empty_output_and_checkpoint_matrix_blocks_before_all_activity(
+        self,
+    ) -> None:
+        parser = compare_relocation_cli.build_parser()
+        cases = (
+            ("output", ["--output-dir", ""], "output directory"),
+            (
+                "output-overwrite",
+                ["--output-dir", "", "--overwrite-output"],
+                "output directory",
+            ),
+            (
+                "checkpoint",
+                ["--checkpoint", ""],
+                "checkpoint",
+            ),
+            (
+                "checkpoint-resume",
+                ["--checkpoint", "", "--resume"],
+                "checkpoint",
+            ),
+            (
+                "checkpoint-overwrite",
+                ["--checkpoint", "", "--overwrite-checkpoint"],
+                "checkpoint",
+            ),
+            (
+                "checkpoint-resume-overwrite",
+                [
+                    "--checkpoint",
+                    "",
+                    "--resume",
+                    "--overwrite-checkpoint",
+                ],
+                "checkpoint",
+            ),
+        )
+        initial_entries = set(self.workspace.iterdir())
+
+        for label, path_args, reason_fragment in cases:
+            stdout = StringIO()
+            stderr = StringIO()
+            with self.subTest(label=label), ExitStack() as stack:
+                built_parser = stack.enter_context(
+                    mock.patch.object(
+                        compare_relocation_cli,
+                        "build_parser",
+                        return_value=parser,
+                    )
+                )
+                inactive = {
+                    "cli_path": stack.enter_context(
+                        mock.patch.object(compare_relocation_cli, "Path")
+                    ),
+                    "shared_path": stack.enter_context(
+                        mock.patch.object(relocation_compare, "Path")
+                    ),
+                    "pure_windows_path": stack.enter_context(
+                        mock.patch.object(relocation_compare, "PureWindowsPath")
+                    ),
+                    "splitdrive": stack.enter_context(
+                        mock.patch.object(relocation_compare.ntpath, "splitdrive")
+                    ),
+                    "normpath": stack.enter_context(
+                        mock.patch.object(relocation_compare.ntpath, "normpath")
+                    ),
+                    "abspath": stack.enter_context(
+                        mock.patch.object(relocation_compare.os.path, "abspath")
+                    ),
+                    "resolve": stack.enter_context(
+                        mock.patch.object(
+                            relocation_compare,
+                            "_resolve_filesystem_path",
+                        )
+                    ),
+                    "config": stack.enter_context(
+                        mock.patch.object(compare_relocation_cli, "load_config")
+                    ),
+                    "sqlite": stack.enter_context(
+                        mock.patch.object(compare_relocation_cli, "ReadOnlySQLite")
+                    ),
+                    "sqlite_open": stack.enter_context(
+                        mock.patch(
+                            "library_manager.db.readonly.sqlite3.connect",
+                        )
+                    ),
+                    "preflight": stack.enter_context(
+                        mock.patch.object(
+                            compare_relocation_cli,
+                            "validate_comparison_paths",
+                        )
+                    ),
+                    "artifact_preflight": stack.enter_context(
+                        mock.patch.object(
+                            relocation_compare,
+                            "validate_external_artifact_path",
+                        )
+                    ),
+                    "collision_preflight": stack.enter_context(
+                        mock.patch.object(
+                            relocation_compare,
+                            "validate_distinct_artifact_targets",
+                        )
+                    ),
+                    "comparison": stack.enter_context(
+                        mock.patch.object(
+                            compare_relocation_cli,
+                            "compare_relocation_trees",
+                        )
+                    ),
+                    "scan": stack.enter_context(
+                        mock.patch.object(relocation_compare, "_scan_tree")
+                    ),
+                    "hash": stack.enter_context(
+                        mock.patch.object(relocation_compare, "_sha256_stable_file")
+                    ),
+                    "checkpoint": stack.enter_context(
+                        mock.patch.object(relocation_compare, "_prepare_checkpoint")
+                    ),
+                    "lstat": stack.enter_context(
+                        mock.patch.object(relocation_compare.os, "lstat")
+                    ),
+                    "scandir": stack.enter_context(
+                        mock.patch.object(relocation_compare.os, "scandir")
+                    ),
+                    "os_open": stack.enter_context(
+                        mock.patch.object(relocation_compare.os, "open")
+                    ),
+                    "open": stack.enter_context(mock.patch("builtins.open")),
+                    "exists": stack.enter_context(
+                        mock.patch.object(relocation_compare.os.path, "exists")
+                    ),
+                    "makedirs": stack.enter_context(
+                        mock.patch.object(relocation_compare.os, "makedirs")
+                    ),
+                    "temporary": stack.enter_context(
+                        mock.patch.object(relocation_compare.tempfile, "mkstemp")
+                    ),
+                    "replace": stack.enter_context(
+                        mock.patch.object(relocation_compare.os, "replace")
+                    ),
+                    "atomic_write": stack.enter_context(
+                        mock.patch.object(relocation_compare, "_atomic_write_text")
+                    ),
+                    "reports": stack.enter_context(
+                        mock.patch.object(
+                            compare_relocation_cli,
+                            "write_comparison_reports",
+                        )
+                    ),
+                }
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    exit_code = compare_relocation_cli.main(
+                        [
+                            "--source",
+                            str(self.source),
+                            "--destination",
+                            str(self.destination),
+                            "--complete-inventory",
+                            "--profile",
+                            "production",
+                            "--hash-mode",
+                            "source-destination",
+                            "--hash-limit",
+                            "1",
+                            *path_args,
+                        ]
+                    )
+
+            self.assertEqual(exit_code, 5)
+            self.assertEqual(stderr.getvalue(), "")
+            payload = json.loads(stdout.getvalue())
+            self.assertEqual(payload["status"], "blocked")
+            self.assertEqual(payload["completion_status"], "blocked")
+            self.assertFalse(payload["files_written"])
+            self.assertEqual(payload["artifacts"]["artifact_files_written"], 0)
+            self.assertTrue(
+                any(
+                    reason_fragment in reason.lower()
+                    for reason in payload["blocked_reasons"]
+                )
+            )
+            built_parser.assert_called_once_with()
+            for inspected in inactive.values():
+                inspected.assert_not_called()
+            self.assertEqual(set(self.workspace.iterdir()), initial_entries)
+
+    def test_cli_absolute_output_checkpoint_overwrite_and_resume_remain_supported(
+        self,
+    ) -> None:
+        self._write_pair("a.jpg", b"a")
+        tool = Path(__file__).resolve().parents[1] / "tools" / "compare_relocation.py"
+        output = self.workspace / "absolute-reports"
+        checkpoint = self.workspace / "absolute-checkpoint.json"
+        base_args = [
+            sys.executable,
+            str(tool),
+            "--source",
+            str(self.source),
+            "--destination",
+            str(self.destination),
+            "--complete-inventory",
+            "--hash-mode",
+            "source-destination",
+            "--hash-limit",
+            "1",
+            "--checkpoint",
+            str(checkpoint),
+        ]
+        environment = {
+            **os.environ,
+            "LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE": "1",
+        }
+
+        initial = subprocess.run(
+            [*base_args, "--output-dir", str(output)],
+            capture_output=True,
+            text=True,
+            env=environment,
+        )
+        overwritten = subprocess.run(
+            [
+                *base_args,
+                "--overwrite-checkpoint",
+                "--output-dir",
+                str(output),
+                "--overwrite-output",
+            ],
+            capture_output=True,
+            text=True,
+            env=environment,
+        )
+        resumed = subprocess.run(
+            [*base_args, "--resume"],
+            capture_output=True,
+            text=True,
+            env=environment,
+        )
+
+        for completed in (initial, overwritten, resumed):
+            with self.subTest(arguments=completed.args):
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertEqual(completed.stderr, "")
+                self.assertEqual(json.loads(completed.stdout)["status"], "ok")
+        self.assertTrue(checkpoint.is_file())
+        self.assertTrue((output / "relocation_comparison.json").is_file())
+        self.assertTrue((output / "relocation_comparison.md").is_file())
+
+    @unittest.skipUnless(os.name == "nt", "Windows raw CLI path-boundary coverage")
+    def test_cli_rejects_raw_incomplete_extended_unc_before_path_construction_or_io(
+        self,
+    ) -> None:
+        malformed = (
+            r"\\?\UNC\\server\share",
+            "//?/UNC//server/share",
+        )
+        artifact_parent = self.workspace / "must-not-be-created"
+        patch_targets = (
+            "ntpath.join",
+            "library_manager.relocation_compare.os.path.abspath",
+            "library_manager.relocation_compare.ntpath.normpath",
+            "library_manager.relocation_compare._resolve_filesystem_path",
+            "library_manager.relocation_compare.os.lstat",
+            "library_manager.relocation_compare.os.scandir",
+            "library_manager.relocation_compare.os.open",
+            "builtins.open",
+            "library_manager.relocation_compare.os.makedirs",
+            "library_manager.relocation_compare.os.path.exists",
+            "library_manager.relocation_compare.tempfile.mkstemp",
+            "library_manager.relocation_compare.os.replace",
+            "library_manager.relocation_compare._atomic_write_text",
+        )
+
+        for supplied in malformed:
+            stdout = StringIO()
+            stderr = StringIO()
+            with self.subTest(supplied=supplied), ExitStack() as stack:
+                patched = {
+                    target: stack.enter_context(mock.patch(target))
+                    for target in patch_targets
+                }
+                cli_spies = {
+                    "cli_path": stack.enter_context(
+                        mock.patch.object(compare_relocation_cli, "Path")
+                    ),
+                    "shared_path": stack.enter_context(
+                        mock.patch.object(relocation_compare, "Path")
+                    ),
+                    "shared_pure_path": stack.enter_context(
+                        mock.patch.object(relocation_compare, "PureWindowsPath")
+                    ),
+                    "config": stack.enter_context(
+                        mock.patch.object(compare_relocation_cli, "load_config")
+                    ),
+                    "sqlite": stack.enter_context(
+                        mock.patch.object(compare_relocation_cli, "ReadOnlySQLite")
+                    ),
+                    "preflight": stack.enter_context(
+                        mock.patch.object(
+                            compare_relocation_cli,
+                            "validate_comparison_paths",
+                        )
+                    ),
+                    "comparison": stack.enter_context(
+                        mock.patch.object(
+                            compare_relocation_cli,
+                            "compare_relocation_trees",
+                        )
+                    ),
+                    "mappings": stack.enter_context(
+                        mock.patch.object(
+                            compare_relocation_cli,
+                            "derive_logical_root_mappings",
+                        )
+                    ),
+                    "reports": stack.enter_context(
+                        mock.patch.object(
+                            compare_relocation_cli,
+                            "write_comparison_reports",
+                        )
+                    ),
+                }
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    exit_code = compare_relocation_cli.main(
+                        [
+                            "--source",
+                            supplied,
+                            "--destination",
+                            str(self.destination),
+                            "--complete-inventory",
+                            "--profile",
+                            "production",
+                            "--hash-mode",
+                            "source-destination",
+                            "--hash-limit",
+                            "1",
+                            "--checkpoint",
+                            str(artifact_parent / "checkpoint.json"),
+                            "--output-dir",
+                            str(artifact_parent / "reports"),
+                            "--summary",
+                        ]
+                    )
+
+            self.assertEqual(exit_code, 5)
+            self.assertEqual(stderr.getvalue(), "")
+            payload = json.loads(stdout.getvalue())
+            self.assertEqual(payload["status"], "blocked")
+            self.assertTrue(
+                any(
+                    "server and share" in reason.lower()
+                    for reason in payload["blocked_reasons"]
+                )
+            )
+            for inspected in (*patched.values(), *cli_spies.values()):
+                inspected.assert_not_called()
+
+        self.assertFalse(artifact_parent.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows raw CLI path-boundary coverage")
+    def test_cli_rejects_raw_incomplete_extended_unc_database_path_before_any_io(
+        self,
+    ) -> None:
+        malformed = (
+            r"\\?\UNC\\server\share",
+            "//?/UNC//server/share",
+        )
+        artifact_parent = self.workspace / "database-path-must-not-be-created"
+        patch_targets = (
+            "ntpath.join",
+            "library_manager.relocation_compare.ntpath.splitdrive",
+            "library_manager.db.readonly.Path",
+            "library_manager.db.readonly.sqlite3.connect",
+            "library_manager.relocation_compare.os.path.abspath",
+            "library_manager.relocation_compare.ntpath.normpath",
+            "library_manager.relocation_compare._resolve_filesystem_path",
+            "library_manager.relocation_compare.os.lstat",
+            "library_manager.relocation_compare.os.scandir",
+            "library_manager.relocation_compare.os.open",
+            "builtins.open",
+            "library_manager.relocation_compare.os.makedirs",
+            "library_manager.relocation_compare.os.path.exists",
+            "library_manager.relocation_compare.tempfile.mkstemp",
+            "library_manager.relocation_compare.os.replace",
+            "library_manager.relocation_compare._atomic_write_text",
+        )
+        parser = compare_relocation_cli.build_parser()
+
+        for supplied in malformed:
+            stdout = StringIO()
+            stderr = StringIO()
+            with self.subTest(supplied=supplied), ExitStack() as stack:
+                built_parser = stack.enter_context(
+                    mock.patch.object(
+                        compare_relocation_cli,
+                        "build_parser",
+                        return_value=parser,
+                    )
+                )
+                patched = {
+                    target: stack.enter_context(mock.patch(target))
+                    for target in patch_targets
+                }
+                cli_spies = {
+                    "cli_path": stack.enter_context(
+                        mock.patch.object(compare_relocation_cli, "Path")
+                    ),
+                    "shared_path": stack.enter_context(
+                        mock.patch.object(relocation_compare, "Path")
+                    ),
+                    "shared_pure_path": stack.enter_context(
+                        mock.patch.object(relocation_compare, "PureWindowsPath")
+                    ),
+                    "config": stack.enter_context(
+                        mock.patch.object(compare_relocation_cli, "load_config")
+                    ),
+                    "sqlite": stack.enter_context(
+                        mock.patch.object(compare_relocation_cli, "ReadOnlySQLite")
+                    ),
+                    "preflight": stack.enter_context(
+                        mock.patch.object(
+                            compare_relocation_cli,
+                            "validate_comparison_paths",
+                        )
+                    ),
+                    "comparison": stack.enter_context(
+                        mock.patch.object(
+                            compare_relocation_cli,
+                            "compare_relocation_trees",
+                        )
+                    ),
+                    "mappings": stack.enter_context(
+                        mock.patch.object(
+                            compare_relocation_cli,
+                            "derive_logical_root_mappings",
+                        )
+                    ),
+                    "reports": stack.enter_context(
+                        mock.patch.object(
+                            compare_relocation_cli,
+                            "write_comparison_reports",
+                        )
+                    ),
+                }
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    exit_code = compare_relocation_cli.main(
+                        [
+                            "--source",
+                            str(self.source),
+                            "--destination",
+                            str(self.destination),
+                            "--complete-inventory",
+                            "--db-path",
+                            supplied,
+                            "--hash-mode",
+                            "source-destination",
+                            "--hash-limit",
+                            "1",
+                            "--checkpoint",
+                            str(artifact_parent / "checkpoint.json"),
+                            "--output-dir",
+                            str(artifact_parent / "reports"),
+                            "--summary",
+                        ]
+                    )
+
+            self.assertEqual(exit_code, 5)
+            self.assertEqual(stderr.getvalue(), "")
+            payload = json.loads(stdout.getvalue())
+            self.assertEqual(payload["status"], "blocked")
+            self.assertTrue(
+                any(
+                    "server and share" in reason.lower()
+                    for reason in payload["blocked_reasons"]
+                )
+            )
+            built_parser.assert_called_once_with()
+            for inspected in (*patched.values(), *cli_spies.values()):
+                inspected.assert_not_called()
+
+        self.assertFalse(artifact_parent.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows raw CLI path-boundary coverage")
+    def test_cli_preserves_valid_raw_windows_roots_until_shared_normalization(
+        self,
+    ) -> None:
+        long_source = r"C:\library" + (r"\segment" * 40)
+        cases = (
+            (r"C:\library\source", r"D:\library\destination", r"C:\library\source"),
+            (r"\\?\C:\library\source", r"D:\library\destination", r"C:\library\source"),
+            (r"\\server\share\source", r"C:\destination", r"\\server\share\source"),
+            (
+                r"\\?\UNC\server\share\source",
+                r"C:\destination",
+                r"\\server\share\source",
+            ),
+            (r"C:/library\source", r"D:/library/destination", r"C:\library\source"),
+            (long_source, r"D:\library\destination", long_source),
+        )
+        clean_result = {
+            "status": "ok",
+            "completion_status": "complete",
+            "comparison_complete": True,
+            "read_only": True,
+            "apply_enabled": False,
+            "database_written": False,
+            "files_written": False,
+            "source_files_written": False,
+            "destination_files_written": False,
+            "artifacts": {},
+            "warnings": [],
+            "blocked_reasons": [],
+        }
+
+        for source, destination, expected_source in cases:
+            stdout = StringIO()
+            stderr = StringIO()
+            with self.subTest(source=source), mock.patch.object(
+                compare_relocation_cli,
+                "validate_comparison_paths",
+                return_value={"safe": True},
+            ) as preflight, mock.patch.object(
+                compare_relocation_cli,
+                "compare_relocation_trees",
+                return_value=clean_result,
+            ) as compared, redirect_stdout(stdout), redirect_stderr(stderr):
+                exit_code = compare_relocation_cli.main(
+                    [
+                        "--source",
+                        source,
+                        "--destination",
+                        destination,
+                        "--complete-inventory",
+                    ]
+                )
+
+            self.assertEqual(exit_code, 0)
+            self.assertEqual(stderr.getvalue(), "")
+            normalized_source = preflight.call_args.args[0]
+            self.assertEqual(
+                os.path.normcase(str(normalized_source)),
+                os.path.normcase(expected_source),
+            )
+            downstream_request = compared.call_args.args[0]
+            self.assertEqual(downstream_request.source_root, normalized_source)
+
+    @unittest.skipUnless(os.name == "nt", "Windows raw CLI path-boundary coverage")
+    def test_cli_preserves_valid_explicit_database_paths_after_shared_normalization(
+        self,
+    ) -> None:
+        cases = (
+            ("fixture.sqlite", "fixture.sqlite"),
+            ("fixtures/library.sqlite", r"fixtures\library.sqlite"),
+            (r"C:\library\fixture.sqlite", r"C:\library\fixture.sqlite"),
+            (
+                r"\\?\C:\library\fixture.sqlite",
+                r"C:\library\fixture.sqlite",
+            ),
+            (
+                r"\\server\share\fixture.sqlite",
+                r"\\server\share\fixture.sqlite",
+            ),
+            (
+                "//?/UNC/server/share/fixture.sqlite",
+                r"\\server\share\fixture.sqlite",
+            ),
+        )
+        clean_result = {
+            "status": "ok",
+            "completion_status": "complete",
+            "comparison_complete": True,
+            "read_only": True,
+            "apply_enabled": False,
+            "database_written": False,
+            "files_written": False,
+            "source_files_written": False,
+            "destination_files_written": False,
+            "artifacts": {},
+            "warnings": [],
+            "blocked_reasons": [],
+        }
+
+        for supplied, expected in cases:
+            stdout = StringIO()
+            stderr = StringIO()
+            with self.subTest(supplied=supplied), mock.patch.object(
+                compare_relocation_cli,
+                "validate_comparison_paths",
+                return_value={"safe": True},
+            ) as preflight, mock.patch.object(
+                compare_relocation_cli,
+                "load_config",
+            ) as configured, mock.patch.object(
+                compare_relocation_cli,
+                "ReadOnlySQLite",
+            ) as sqlite_adapter, mock.patch.object(
+                compare_relocation_cli,
+                "derive_logical_root_mappings",
+                return_value=(),
+            ) as mappings, mock.patch.object(
+                compare_relocation_cli,
+                "compare_relocation_trees",
+                return_value=clean_result,
+            ) as compared, redirect_stdout(stdout), redirect_stderr(stderr):
+                exit_code = compare_relocation_cli.main(
+                    [
+                        "--source",
+                        str(self.source),
+                        "--destination",
+                        str(self.destination),
+                        "--complete-inventory",
+                        "--db-path",
+                        supplied,
+                    ]
+                )
+
+            self.assertEqual(exit_code, 0)
+            self.assertEqual(stderr.getvalue(), "")
+            preflight.assert_called_once()
+            configured.assert_called_once()
+            sqlite_adapter.assert_called_once()
+            mappings.assert_called_once()
+            normalized_database_path = sqlite_adapter.call_args.args[0]
+            self.assertEqual(
+                os.path.normcase(str(normalized_database_path)),
+                os.path.normcase(expected),
+            )
+            downstream_request = compared.call_args.args[0]
+            self.assertEqual(
+                downstream_request.database_path,
+                normalized_database_path,
+            )
+
+    def test_cli_valid_database_path_retains_operational_configuration_failure(
+        self,
+    ) -> None:
+        stdout = StringIO()
+        stderr = StringIO()
+        with mock.patch.object(
+            compare_relocation_cli,
+            "validate_comparison_paths",
+            return_value={"safe": True},
+        ) as preflight, mock.patch.object(
+            compare_relocation_cli,
+            "load_config",
+            side_effect=RuntimeError("synthetic configuration failure"),
+        ) as configured, mock.patch.object(
+            compare_relocation_cli,
+            "ReadOnlySQLite",
+        ) as sqlite_adapter, redirect_stdout(stdout), redirect_stderr(stderr):
+            exit_code = compare_relocation_cli.main(
+                [
+                    "--source",
+                    str(self.source),
+                    "--destination",
+                    str(self.destination),
+                    "--complete-inventory",
+                    "--db-path",
+                    "fixture.sqlite",
+                ]
+            )
+
+        self.assertEqual(exit_code, 6)
+        self.assertEqual(stdout.getvalue(), "")
+        payload = json.loads(stderr.getvalue())
+        self.assertEqual(payload["status"], "operational_failure")
+        self.assertEqual(payload["error_type"], "RuntimeError")
+        self.assertEqual(payload["message"], "synthetic configuration failure")
+        preflight.assert_called_once()
+        configured.assert_called_once()
+        sqlite_adapter.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Windows raw CLI subprocess coverage")
+    def test_cli_subprocess_rejects_raw_incomplete_extended_unc_before_preflight(
+        self,
+    ) -> None:
+        tool = Path(__file__).resolve().parents[1] / "tools" / "compare_relocation.py"
+        invalid_config = self.workspace / "must-not-be-read.json"
+        invalid_config.write_text("{not valid json", encoding="utf-8")
+        malformed = (
+            r"\\?\UNC\\server\share",
+            "//?/UNC//server/share",
+        )
+
+        for index, supplied in enumerate(malformed):
+            artifact_parent = self.workspace / f"raw-unc-{index}"
+            output = artifact_parent / "reports"
+            checkpoint = artifact_parent / "checkpoint.json"
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    str(tool),
+                    "--source",
+                    supplied,
+                    "--destination",
+                    str(self.destination),
+                    "--complete-inventory",
+                    "--profile",
+                    "production",
+                    "--hash-mode",
+                    "source-destination",
+                    "--hash-limit",
+                    "1",
+                    "--checkpoint",
+                    str(checkpoint),
+                    "--output-dir",
+                    str(output),
+                    "--summary",
+                ],
+                capture_output=True,
+                text=True,
+                env={
+                    **os.environ,
+                    "LIBRARY_MANAGER_CONFIG": str(invalid_config),
+                    "LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE": "1",
+                },
+            )
+
+            with self.subTest(supplied=supplied):
+                self.assertEqual(completed.returncode, 5, completed.stderr)
+                self.assertEqual(completed.stderr, "")
+                payload = json.loads(completed.stdout)
+                self.assertEqual(payload["status"], "blocked")
+                self.assertTrue(
+                    any(
+                        "server and share" in reason.lower()
+                        for reason in payload["blocked_reasons"]
+                    )
+                )
+                self.assertFalse(payload["files_written"])
+                self.assertFalse(payload["artifacts"]["checkpoint_written"])
+                self.assertEqual(payload["artifacts"]["artifact_files_written"], 0)
+                self.assertFalse(artifact_parent.exists())
+                self.assertFalse(output.exists())
+                self.assertFalse(checkpoint.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows raw CLI subprocess coverage")
+    def test_cli_subprocess_rejects_raw_incomplete_extended_unc_database_path(
+        self,
+    ) -> None:
+        tool = Path(__file__).resolve().parents[1] / "tools" / "compare_relocation.py"
+        invalid_config = self.workspace / "database-path-config-must-not-be-read.json"
+        invalid_config.write_text("{not valid json", encoding="utf-8")
+        malformed = (
+            r"\\?\UNC\\server\share",
+            "//?/UNC//server/share",
+        )
+
+        for index, supplied in enumerate(malformed):
+            artifact_parent = self.workspace / f"raw-database-unc-{index}"
+            output = artifact_parent / "reports"
+            checkpoint = artifact_parent / "checkpoint.json"
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    str(tool),
+                    "--source",
+                    str(self.source),
+                    "--destination",
+                    str(self.destination),
+                    "--complete-inventory",
+                    "--db-path",
+                    supplied,
+                    "--hash-mode",
+                    "source-destination",
+                    "--hash-limit",
+                    "1",
+                    "--checkpoint",
+                    str(checkpoint),
+                    "--output-dir",
+                    str(output),
+                    "--summary",
+                ],
+                capture_output=True,
+                text=True,
+                env={
+                    **os.environ,
+                    "LIBRARY_MANAGER_CONFIG": str(invalid_config),
+                    "LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE": "1",
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                },
+            )
+
+            with self.subTest(supplied=supplied):
+                self.assertEqual(completed.returncode, 5, completed.stderr)
+                self.assertEqual(completed.stderr, "")
+                payload = json.loads(completed.stdout)
+                self.assertEqual(payload["status"], "blocked")
+                self.assertTrue(
+                    any(
+                        "server and share" in reason.lower()
+                        for reason in payload["blocked_reasons"]
+                    )
+                )
+                self.assertFalse(payload["files_written"])
+                self.assertFalse(payload["artifacts"]["checkpoint_written"])
+                self.assertEqual(payload["artifacts"]["artifact_files_written"], 0)
+                self.assertFalse(artifact_parent.exists())
+                self.assertFalse(output.exists())
+                self.assertFalse(checkpoint.exists())
+
+    def test_cli_malformed_request_is_blocked_before_artifacts_or_config_access(self) -> None:
+        tool = Path(__file__).resolve().parents[1] / "tools" / "compare_relocation.py"
+        artifact_parent = self.workspace / "malformed-request-artifacts"
+        output = artifact_parent / "reports"
+        checkpoint = artifact_parent / "checkpoint.json"
+        invalid_config = self.workspace / "must-not-be-read.json"
+        invalid_config.write_text("{not valid json", encoding="utf-8")
+
+        completed = subprocess.run(
+            [
+                sys.executable,
+                str(tool),
+                "--source",
+                r"\\?\UNC\?\C:\Windows",
+                "--destination",
+                str(self.destination),
+                "--complete-inventory",
+                "--profile",
+                "production",
+                "--hash-mode",
+                "source-destination",
+                "--hash-limit",
+                "1",
+                "--checkpoint",
+                str(checkpoint),
+                "--output-dir",
+                str(output),
+                "--summary",
+            ],
+            capture_output=True,
+            text=True,
+            env={
+                **os.environ,
+                "LIBRARY_MANAGER_CONFIG": str(invalid_config),
+                "LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE": "1",
+            },
+        )
+
+        self.assertEqual(completed.returncode, 5, completed.stderr)
+        self.assertEqual(completed.stderr, "")
+        payload = json.loads(completed.stdout)
+        self.assertEqual(payload["status"], "blocked")
+        self.assertEqual(payload["completion_status"], "blocked")
+        self.assertFalse(payload["comparison_complete"])
+        self.assertFalse(payload["files_written"])
+        self.assertFalse(payload["artifacts"]["checkpoint_written"])
+        self.assertEqual(payload["artifacts"]["artifact_files_written"], 0)
+        self.assertTrue(
+            any("namespace marker" in reason.lower() for reason in payload["blocked_reasons"])
+        )
+        self.assertFalse(artifact_parent.exists())
+        self.assertFalse(output.exists())
+        self.assertFalse(checkpoint.exists())
+
+    def test_cli_relative_artifact_and_checkpoint_traversal_are_blocked(self) -> None:
+        tool = Path(__file__).resolve().parents[1] / "tools" / "compare_relocation.py"
+        cases = (
+            (
+                "output-directory-dot",
+                [
+                    "--output-dir",
+                    r"relative-output\.\reports",
+                ],
+                self.workspace / "relative-output",
+            ),
+            (
+                "checkpoint-parent",
+                [
+                    "--hash-mode",
+                    "source-destination",
+                    "--hash-limit",
+                    "1",
+                    "--checkpoint",
+                    r"relative-checkpoint\sub\..\checkpoint.json",
+                ],
+                self.workspace / "relative-checkpoint",
+            ),
+        )
+
+        for label, extra, requested_parent in cases:
+            with self.subTest(label=label):
+                completed = subprocess.run(
+                    [
+                        sys.executable,
+                        str(tool),
+                        "--source",
+                        str(self.source),
+                        "--destination",
+                        str(self.destination),
+                        "--complete-inventory",
+                        *extra,
+                        "--summary",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    cwd=self.workspace,
+                    env={
+                        **os.environ,
+                        "LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE": "1",
+                    },
+                )
+
+                self.assertEqual(completed.returncode, 5, completed.stderr)
+                self.assertEqual(completed.stderr, "")
+                payload = json.loads(completed.stdout)
+                self.assertEqual(payload["status"], "blocked")
+                self.assertTrue(
+                    any(
+                        "dot or traversal" in reason.lower()
+                        for reason in payload["blocked_reasons"]
+                    )
+                )
+                self.assertFalse(payload["files_written"])
+                self.assertEqual(payload["artifacts"]["artifact_files_written"], 0)
+                self.assertFalse(requested_parent.exists())
+
+    def test_cli_safe_nested_relative_output_and_checkpoint_paths(self) -> None:
+        self._write_pair("a.jpg", b"a")
+        tool = Path(__file__).resolve().parents[1] / "tools" / "compare_relocation.py"
+        output = self.workspace / "reports" / "nested"
+        checkpoint = self.workspace / "checkpoints" / "nested" / "relocation.json"
+        completed = subprocess.run(
+            [
+                sys.executable,
+                str(tool),
+                "--source",
+                str(self.source),
+                "--destination",
+                str(self.destination),
+                "--complete-inventory",
+                "--hash-mode",
+                "source-destination",
+                "--hash-limit",
+                "1",
+                "--checkpoint",
+                r"checkpoints\nested/relocation.json",
+                "--output-dir",
+                r"reports/nested",
+                "--summary",
+            ],
+            capture_output=True,
+            text=True,
+            cwd=self.workspace,
+            env={
+                **os.environ,
+                "LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE": "1",
+            },
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stderr, "")
+        payload = json.loads(completed.stdout)
+        self.assertEqual(payload["status"], "ok")
+        self.assertTrue(checkpoint.is_file())
+        self.assertTrue((output / "relocation_comparison.json").is_file())
+        self.assertTrue((output / "relocation_comparison.md").is_file())
 
     def test_cli_complete_bounded_hash_sample_is_clean_but_reports_population_warning(self) -> None:
         self._write_pair("a.jpg", b"a")
