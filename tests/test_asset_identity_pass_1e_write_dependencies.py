@@ -1401,7 +1401,7 @@ class AssetIdentityPass1EWriteDependencyTests(unittest.TestCase):
                     root_id="ingestion_root",
                     relative_path="nested",
                     apply=True,
-                    confirmation_token=REGISTRATION_CONFIRMATION_TOKEN,
+                    confirmation_token=(REGISTRATION_CONFIRMATION_TOKEN),
                 )
             )
 

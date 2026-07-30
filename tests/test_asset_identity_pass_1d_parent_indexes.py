@@ -1294,7 +1294,7 @@ class AssetIdentityPass1DParentIndexTests(unittest.TestCase):
                     root_id="ingest_root",
                     relative_path="nested",
                     apply=True,
-                    confirmation_token=REGISTRATION_CONFIRMATION_TOKEN,
+                    confirmation_token=(REGISTRATION_CONFIRMATION_TOKEN),
                 )
             )
         self.assertEqual(result["status"], "blocked")
