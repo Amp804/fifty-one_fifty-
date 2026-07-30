@@ -41,6 +41,27 @@ Each configured root has:
 Runtime status such as missing, unreadable, or available is derived when loaded
 and is not persisted as truth.
 
+## Workflow Stages
+
+Optional `workflow_stages` are policy configuration, not roots or asset
+identity. A stage has a stable key and label, logical-root/path-prefix ownership
+with explicit precedence, management and registration policies, a human-review
+flag, an optional opaque processing-profile reference, and allowed destination
+stage keys.
+
+Stage ownership uses safe root-relative prefixes with Windows
+case/separator/Unicode normalization and separator-aware boundaries. The
+highest precedence wins. Equal-precedence overlaps between different stages
+are rejected instead of being resolved by JSON order. Cycles and returns to
+earlier stages are valid when explicitly configured.
+
+Legacy configurations without `workflow_stages` still load. An empty stage
+configuration does not authorize future automatic discovery. Only a resolved
+`managed` stage with registration policy `discovery` may allow that behavior;
+unmanaged, excluded, unowned, and ambiguous locations fail closed. Root edits
+preserve stage configuration. See
+`docs/examples/workflow_stages.example.json` for a non-production example.
+
 ## Operations
 
 The local configuration layer supports:

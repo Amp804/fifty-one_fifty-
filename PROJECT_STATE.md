@@ -6,6 +6,61 @@ This repository contains the local Image Library Manager application through Pha
 
 The authoritative cross-session summary, audit reconciliation, safety boundaries, and prioritized roadmap are in `docs/CURRENT_HANDOFF_AND_ROADMAP.md`. At the 2026-07-19 reconciliation, current `main` was `d3b6eae` (PR #35), not the earlier PR #34 merge `7955522`. The original H/M/L audit-label source was not preserved in reachable repository/GitHub evidence, so reconstructed mappings are identified and unverifiable L1/L2 labels remain `needs_verification`.
 
+### Uncommitted asset-identity correction state
+
+The working tree on `codex/immutable-asset-workflow-foundation` at
+`c4afaa47030db70c3c7028d7338f2b631f94f0b6` contains the uncommitted
+correction-pass-1E asset-identity foundation. It remains
+`asset_identity.v1`/schema version `1` because no production version has been
+installed. It is not part of the merged capability baseline and does not
+authorize production installation or backfill.
+
+The corrected uncommitted contract provides:
+
+- helper-only retirement through an ephemeral connection-local capability;
+  ordinary raw ledger SQL cannot activate the destructive transition, while
+  deliberately privileged Python and schema replacement are explicitly outside
+  the application-integrity guarantee;
+- permanent numeric allocation above active IDs, retired reservations, and the
+  case-insensitively matched main `sqlite_sequence` high-water mark for
+  `files`, without consulting TEMP/attached catalogs or manually changing the
+  sequence;
+- exact parent readiness requiring a true `INTEGER PRIMARY KEY` rowid alias,
+  rejecting `WITHOUT ROWID` and indexed primary-key variants, using
+  deterministic typed discovery, and applying explicit BINARY path comparisons.
+  Every non-primary-key UNIQUE key retains the non-partial, ascending,
+  single-column BINARY `files.path` contract. Separately, every maintained
+  `main.files` index key term must use SQLite's built-in BINARY, NOCASE, or
+  RTRIM collation, and its write program must not require a custom collation.
+  A custom declared/default collation remains acceptable when no maintained
+  index depends on it. A maintained index whose program cannot compile on a
+  fresh supported connection is also incompatible rather than failing later
+  inside a write. Every persistent trigger targeting `main.files` must be one
+  of the exact canonical owned triggers; non-owned triggers are incompatible.
+  A data-free schema clone separately compiles the controlled INSERT, an
+  all-writable-column UPDATE, and DELETE on a fresh query-only connection.
+  CHECK constraints, generated columns, trigger expressions, and equivalent
+  stored write dependencies that need an unavailable function or collation,
+  contain a malformed definition, or otherwise cannot compile now fail closed
+  before allocation or mutation. Caller-local TEMP triggers that actually
+  compile for `main.files` writes, the supported identity INSERT, or the
+  retirement INSERT and its nested active-identity DELETE are rejected at
+  installer and mutation boundaries. Inert identity-owned events and
+  TEMP/attached lookalikes absent from those programs remain harmless and
+  outside persistent-main diagnostics;
+- pre-inspection rejection of an attached alias matching `pragma`, plus
+  installer emergency rollback that first disables persistent cancellation and
+  reports recovery as unproven when atomic rollback cannot be demonstrated;
+- one absolute planner-CLI deadline through the final pre-write check, small
+  busy-retry quanta, primary-error precedence over cleanup errors, and honest
+  limits for process startup, OS/SQLite scheduling granularity, and blocking
+  stdout after a write begins; and
+- complete private inspection facts for decisions with separately bounded
+  public samples, and fail-closed normal CLI output of exactly one JSON line no
+  larger than 32,768 UTF-8 bytes. Human-readable `--help` is the argparse
+  exception; `--db-path` accepts only ordinary filesystem paths, not SQLite URI
+  syntax.
+
 Implemented:
 
 - read-only FastAPI/OpenAPI service over authoritative SQLite;
@@ -57,6 +112,8 @@ Implemented:
 Not implemented:
 
 - production migrations or general production writes beyond the narrowly controlled registration and exact-hash operations;
+- production installation, backup, migration, resumable backfill, verification,
+  or rollback for the uncommitted `asset_identity.v1` foundation;
 - applying Tag Gap Auditor proposals to existing tag tables;
 - write-enabled FiftyOne operators;
 - production relocation apply/rollback;
@@ -74,6 +131,14 @@ Not implemented:
 
 ## Future High-Priority Scope
 
+- Keep asset-identity correction pass 2 separate: it requires an explicitly
+  authorized backup, production migration/install plan, resumable backfill,
+  verification, and rollback. Correction pass 1E detects and blocks unsupported
+  parent-index and stored `main.files` write-program dependencies. It never
+  registers a collation or function on the caller/writer connection, executes
+  REINDEX or a probed mutation, rebuilds parent indexes, or provides production
+  authorization; dummy dependencies exist only temporarily on isolated
+  data-free compile probes.
 - PR #37 restored the supported Python 3.11 baseline by explicitly closing the test-owned SQLite connection, making Windows path-alias mocks canonical, and giving legacy relocation tests self-contained fixture configuration. The M2 correction now applies deterministic offset windows and evidence-backed person diversification; the next product step is bounded existing-file face search through the sanitized LLM tool.
 - Future image-anchor search distinguishes selected library `file_id` reuse, exact-upload SHA-256 resolution, reviewed transformed-copy candidates, and bounded temporary processing for genuinely external images. External anchors use compatible local embedding models, estimate-first candidate scopes, TTL cleanup, no arbitrary paths, and no automatic registration or production write.
 - Future portable metadata uses separate person/entity facts, inheritable folder defaults, group/subset assertions, and file overrides with deterministic precedence and provenance. Predictable folder manifests may use companion JSONL shards at large scale; the UI should author them instead of requiring one JSON file per image.
@@ -88,6 +153,9 @@ Not implemented:
 ## Safety Rules
 
 - SQLite production data remains authoritative and read-only by default.
+- The uncommitted asset-identity installer and any future backfill remain
+  development-only until correction pass 2 supplies explicit production
+  authorization, backup, verification, and rollback.
 - The normal API is structurally read-only. Controlled registration and exact-hash API routes exist only in the separately enabled writer application.
 - The writer API is unauthenticated, accepts only loopback startup hosts, and must never be exposed to a LAN or the internet.
 - Legacy tag-audit schema/proposal tools cannot write the configured production database; their old acknowledgement is retained only as an additional fixture/test safeguard and cannot bypass the production quarantine.

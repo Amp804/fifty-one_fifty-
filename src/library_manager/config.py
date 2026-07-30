@@ -116,6 +116,51 @@ class LibraryRootConfig:
 
 
 @dataclass(frozen=True)
+class WorkflowStageOwnershipConfig:
+    root_id: str
+    path_prefix: str | None = None
+    precedence: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "root_id": self.root_id,
+            "precedence": self.precedence,
+        }
+        if self.path_prefix:
+            payload["path_prefix"] = self.path_prefix
+        return payload
+
+
+@dataclass(frozen=True)
+class WorkflowStageConfig:
+    stage_key: str
+    label: str
+    ownership: list[WorkflowStageOwnershipConfig] = field(default_factory=list)
+    management_policy: str = "unmanaged"
+    registration_policy: str = "never"
+    human_review_required: bool = True
+    processing_profile: str | None = None
+    allowed_destination_stages: list[str] = field(default_factory=list)
+    notes: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "stage_key": self.stage_key,
+            "label": self.label,
+            "ownership": [owner.to_dict() for owner in self.ownership],
+            "management_policy": self.management_policy,
+            "registration_policy": self.registration_policy,
+            "human_review_required": self.human_review_required,
+            "allowed_destination_stages": list(self.allowed_destination_stages),
+        }
+        if self.processing_profile:
+            payload["processing_profile"] = self.processing_profile
+        if self.notes:
+            payload["notes"] = self.notes
+        return payload
+
+
+@dataclass(frozen=True)
 class ProviderConfig:
     provider_id: str
     provider_type: str
@@ -145,6 +190,7 @@ class AppConfig:
     database: DatabaseConfig = field(default_factory=DatabaseConfig)
     paths: PathsConfig = field(default_factory=PathsConfig)
     library_roots: list[LibraryRootConfig] = field(default_factory=list)
+    workflow_stages: list[WorkflowStageConfig] = field(default_factory=list)
     optional_model_locations: list[Path] = field(default_factory=list)
     providers: list[ProviderConfig] = field(default_factory=list)
     config_path: Path | None = None
@@ -206,25 +252,38 @@ class AppConfig:
             fiftyone_plugin_dir=_optional_path(paths_payload.get("fiftyone_plugin_dir"), defaults.paths.fiftyone_plugin_dir),
         )
         roots = [_root_from_dict(item, index) for index, item in enumerate(payload.get("library_roots", []) or [])]
+        workflow_stages = [
+            _workflow_stage_from_dict(item, index)
+            for index, item in enumerate(_configuration_list(payload.get("workflow_stages"), "workflow_stages"))
+        ]
         model_locations = [Path(str(item)) for item in payload.get("optional_model_locations", []) or []]
         providers = [_provider_from_dict(item) for item in payload.get("providers", []) or []]
-        return cls(
+        config = cls(
             database=database,
             paths=paths,
             library_roots=roots,
+            workflow_stages=workflow_stages,
             optional_model_locations=model_locations,
             providers=providers or defaults.providers,
             config_path=config_path,
         )
+        if workflow_stages:
+            from library_manager.workflow_policy import validate_workflow_config
+
+            validate_workflow_config(config)
+        return config
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "database": self.database.to_dict(),
             "paths": self.paths.to_dict(),
             "library_roots": [root.to_dict() for root in sorted(self.library_roots, key=lambda item: item.order)],
             "optional_model_locations": [str(path) for path in self.optional_model_locations],
             "providers": [provider.to_dict() for provider in self.providers],
         }
+        if self.workflow_stages:
+            payload["workflow_stages"] = [stage.to_dict() for stage in self.workflow_stages]
+        return payload
 
 
 def load_config(config_path: str | os.PathLike[str] | None = None) -> AppConfig:
@@ -235,6 +294,7 @@ def load_config(config_path: str | os.PathLike[str] | None = None) -> AppConfig:
             database=defaults.database,
             paths=defaults.paths,
             library_roots=defaults.library_roots,
+            workflow_stages=defaults.workflow_stages,
             optional_model_locations=defaults.optional_model_locations,
             providers=defaults.providers,
             config_path=path,
@@ -260,6 +320,65 @@ def _root_from_dict(item: Mapping[str, Any], index: int) -> LibraryRootConfig:
     )
 
 
+def _workflow_stage_from_dict(item: Any, index: int) -> WorkflowStageConfig:
+    if not isinstance(item, Mapping):
+        raise ValueError(f"workflow_stages[{index}] must be a JSON object")
+    stage_key = _configuration_text(item.get("stage_key"), f"workflow_stages[{index}].stage_key")
+    label = _configuration_text(item.get("label"), f"workflow_stages[{index}].label")
+    ownership = [
+        _workflow_ownership_from_dict(owner, index, owner_index)
+        for owner_index, owner in enumerate(_configuration_list(item.get("ownership"), f"workflow_stages[{index}].ownership"))
+    ]
+    destinations = [
+        _configuration_text(value, f"workflow_stages[{index}].allowed_destination_stages[{destination_index}]")
+        for destination_index, value in enumerate(_configuration_list(
+            item.get("allowed_destination_stages"),
+            f"workflow_stages[{index}].allowed_destination_stages",
+        ))
+    ]
+    return WorkflowStageConfig(
+        stage_key=stage_key,
+        label=label,
+        ownership=ownership,
+        management_policy=_configuration_text(
+            item.get("management_policy", "unmanaged"),
+            f"workflow_stages[{index}].management_policy",
+        ).lower(),
+        registration_policy=_configuration_text(
+            item.get("registration_policy", "never"),
+            f"workflow_stages[{index}].registration_policy",
+        ).lower(),
+        human_review_required=_configuration_bool(
+            item.get("human_review_required"),
+            f"workflow_stages[{index}].human_review_required",
+            default=True,
+        ),
+        processing_profile=_configuration_optional_text(
+            item.get("processing_profile"),
+            f"workflow_stages[{index}].processing_profile",
+        ),
+        allowed_destination_stages=destinations,
+        notes=_configuration_optional_text(item.get("notes"), f"workflow_stages[{index}].notes"),
+    )
+
+
+def _workflow_ownership_from_dict(item: Any, stage_index: int, owner_index: int) -> WorkflowStageOwnershipConfig:
+    field_name = f"workflow_stages[{stage_index}].ownership[{owner_index}]"
+    if not isinstance(item, Mapping):
+        raise ValueError(f"{field_name} must be a JSON object")
+    precedence = item.get("precedence", 0)
+    if isinstance(precedence, bool) or not isinstance(precedence, int):
+        raise ValueError(f"{field_name}.precedence must be an integer")
+    return WorkflowStageOwnershipConfig(
+        root_id=_configuration_text(item.get("root_id"), f"{field_name}.root_id"),
+        path_prefix=_configuration_optional_path_prefix(
+            item.get("path_prefix"),
+            f"{field_name}.path_prefix",
+        ),
+        precedence=precedence,
+    )
+
+
 def _provider_from_dict(item: Mapping[str, Any]) -> ProviderConfig:
     return ProviderConfig(
         provider_id=str(item["provider_id"]),
@@ -274,6 +393,42 @@ def _provider_from_dict(item: Mapping[str, Any]) -> ProviderConfig:
 
 def _mapping(value: Any) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
+
+
+def _configuration_list(value: Any, field_name: str) -> list[Any]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError(f"{field_name} must be a JSON array")
+    return value
+
+
+def _configuration_bool(value: Any, field_name: str, *, default: bool) -> bool:
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a JSON boolean")
+    return value
+
+
+def _configuration_text(value: Any, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a JSON string")
+    return value.strip()
+
+
+def _configuration_optional_text(value: Any, field_name: str) -> str | None:
+    if value is None:
+        return None
+    return _configuration_text(value, field_name) or None
+
+
+def _configuration_optional_path_prefix(value: Any, field_name: str) -> str | None:
+    if value in (None, ""):
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a JSON string")
+    return value
 
 
 def _path(value: Any, fallback: Path) -> Path:

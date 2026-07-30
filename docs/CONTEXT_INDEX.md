@@ -22,6 +22,7 @@ For continuity, audit status, current safety boundaries, and the prioritized roa
 - `docs/INGESTION_PREFLIGHT.md`: read-only filesystem ingestion preflight for approved logical roots and root-relative scopes.
 - `docs/CONTROLLED_FILE_REGISTRATION.md`: controlled preview/apply registration for newly arrived files under approved logical roots, available through CLI or the separate writer API.
 - `docs/CONTROLLED_EXACT_HASH_PERSISTENCE.md`: controlled dry-run-first SHA-256 backfill for already-registered files, available through CLI or the separate writer API.
+- `docs/ASSET_IDENTITY_AND_WORKFLOW_FOUNDATION.md`: additive immutable UUID identity, legacy migration boundary, read-only move reconciliation, configurable workflow-stage policy, and deferred embedded-metadata order.
 - `docs/TAG_GAP_AUDITOR.md`: metadata-only audit/proposal schema, read-only runner/reports/API endpoints, and the configured-production quarantine for legacy direct writers.
 - `docs/METADATA_LIFECYCLE_INVENTORY.md`: read-only inventory of metadata, tag storage, relocation readiness, lifecycle gaps, and redacted draft manifest/table options.
 - `docs/MODEL_PIPELINE_INVENTORY.md`: exact-root, read-only inventory of all scoped executables, filtered references, capability variants/duplicates, unsafe writers, known-path model artifacts, four-state artifact validity, bounded newest-file gaps, and proposed workflow boundaries.

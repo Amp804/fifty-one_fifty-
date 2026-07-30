@@ -46,13 +46,112 @@ python -m library_manager.api.writer_app --host 127.0.0.1 --port 8002
 
 The writer application is unauthenticated and must not be exposed to a LAN or the internet. Its acknowledgement is enforced at startup and before every HTTP request, but remains a safety guard rather than authentication. `tools/register_ingestion.py` remains the supported CLI workflow and uses the same registration service and operation safeguards.
 
-The registration response keeps request provenance fields (`operation_id`, `requested_by`, `reason`, `source_type`, `source_reference`) and reports the live schema guard outcome before any write transaction starts. If the `files` table is missing required columns or the `file_id` generation contract is not supported, the request is blocked explicitly rather than failing inside SQLite.
+The registration response keeps request provenance fields (`operation_id`, `requested_by`, `reason`, `source_type`, `source_reference`) and may report a preliminary read-only schema status before writing. Exact identity readiness is revalidated inside the active write transaction before any identity mutation. If the `files` table is missing required columns or the `file_id` generation contract is not supported, the request is blocked explicitly rather than failing inside SQLite.
+
+Registration now also requires the explicit additive `asset_identity.v1` schema
+and complete legacy identity coverage. Version 1 is the complete exact contract
+for the active mapping, immutable validated assignment provenance, the
+append-only retirement ledger, UUID reservation, parent-integrity guards, and
+owned lifecycle triggers—not merely the presence of an `asset_identities`
+table. The writer inserts one canonical UUIDv4 mapping in the same transaction
+as each new `files` row and returns both `file_id` and `asset_id`. A repeated
+unchanged registration returns the original pair. Missing, partial, damaged, or
+incompatible schema and incomplete legacy mappings produce a clear
+migration-required block; registration never installs or backfills the schema
+automatically.
+
+This version-1 integration remains part of the uncommitted asset-identity
+foundation. It does not authorize production schema installation, backfill,
+custom-collation registration, or parent-index modification. Those remediation
+steps remain separately authorized correction-pass-2 work.
+
+The parent contract requires `files.file_id` to be the sole declared
+`INTEGER PRIMARY KEY` and a true rowid alias; `WITHOUT ROWID` and indexed
+primary-key variants are incompatible. Transaction-time path identity uses
+explicit BINARY comparisons. A custom `files.path` default or default collation
+does not by itself make the parent incompatible. The UNIQUE conflict contract
+remains exact: every non-primary-key UNIQUE key is a non-partial, ascending,
+single-column BINARY `files.path` key. Separately, every effective key-term
+collation across all maintained `main.files` indexes must be built-in BINARY,
+NOCASE, or RTRIM, and index expression or partial-predicate maintenance must
+not require a custom collation. Built-in-collated non-unique composite,
+expression, partial, and descending indexes are not rejected by this separate
+collation check when both their effective key collations and compiled
+maintenance dependencies remain built-in-only. A maintained index whose fresh
+maintenance program cannot compile is separately incompatible and reports
+`files_index_write_program_ready=false` with bounded error samples and an exact
+error count. Parent discovery is typed and deterministic, so a case-variant
+name, view, or wrong object type cannot be mistaken for a usable table.
+
+Every persistent trigger targeting `main.files` must also be one of the exact
+owned canonical triggers. Any non-owned trigger is incompatible because its
+side effects can escape the parent/identity transaction contract. A data-free
+schema clone prepares, but never executes, the controlled writer's actual
+INSERT column list, an all-writable-column UPDATE, and DELETE under
+`PRAGMA query_only=ON`. This detects unavailable functions or collations in
+trigger `WHEN` clauses/bodies, CHECK constraints, virtual or stored generated
+columns, and equivalent stored write expressions. It also rejects a
+writer-owned column that has become generated before numeric-ID planning or
+UUID allocation. Malformed definitions are distinguished from unavailable
+dependencies and other compile failures. Public results expose exact totals and
+bounded deterministic samples through `files_write_dependencies_ready`,
+`unexpected_files_triggers`, and `files_write_dependency_errors`; the
+registration result carries the same bounded `asset_identity_plan` used by its
+preliminary guard.
+
+The preliminary registration schema guard and the in-transaction writer gate
+consume the same asset-identity inspector result. An unsupported maintained
+index therefore blocks before allocation or INSERT; registration does not
+install a collation or function on its connection, execute REINDEX, drop or
+rebuild an index, or backfill automatically. Dummy callbacks used to enumerate
+dependencies exist only temporarily on isolated data-free compile probes.
+Persistent diagnostics ignore TEMP and attached decoys. An active caller-local
+TEMP trigger that actually compiles for `main.files` is rejected by installer
+and mutation entry points before work begins. The mutation gate also compiles
+the exact identity INSERT and retirement INSERT programs on the caller
+connection, without executing them, and rejects TEMP triggers activated
+directly or by retirement's nested active-identity DELETE. Controlled
+registration therefore rejects before numeric-ID planning or UUID allocation.
+The registration service reports a structured
+`caller_local_temp_trigger_conflict=true` block if its writer connection ever
+encounters this condition. Inert identity UPDATE-only triggers and TEMP or
+attached lookalike-table triggers remain harmless because they do not appear in
+the supported compiled programs.
+
+When workflow stages are configured, every proposed new row is resolved
+independently so a higher-precedence excluded subtree cannot hide inside a
+broader managed scope. Explicit apply is allowed only for a matched,
+non-excluded stage whose registration policy is `explicit_promotion` or
+`discovery`. Legacy configuration with no stages retains the existing explicit
+registration path but does not authorize any future automatic discovery.
 
 ## Safety And Idempotency
 
-The writer is separate from the normal read-only SQLite adapter. It uses a single bounded transaction, rechecks proposed paths inside the transaction, and skips rows that already appeared since preview. Re-running the same unchanged request should insert zero duplicates.
+The writer is separate from the normal read-only SQLite adapter. It uses a single bounded transaction, rechecks proposed paths inside the transaction, and skips rows that already appeared since preview. Before identity mutation it proves that the transaction is active, `PRAGMA foreign_keys=ON`, the exact versioned schema is ready, complete legacy coverage remains intact, and the newly inserted parent row exists. FK-independent owned triggers also reject ordinary orphan insertion and mapped-parent deletion, replacement, or key update, but the supported writer still refuses every FK-off mutation. File-row creation and asset-ID assignment commit or roll back together. Re-running the same unchanged request inserts zero duplicates, reports the original IDs, and never replaces identity.
 
-The service reports a request or batch identifier, preview counts, insert counts, skipped-existing counts, and query/timing diagnostics. If no durable audit table is available, the response clearly reports that limitation instead of inventing a broad lifecycle schema.
+Inside its existing `BEGIN IMMEDIATE`, the writer explicitly allocates the next
+numeric `file_id` above the maximum current main file row, durable main
+retired-file reservation, and main `sqlite_sequence` high-water entry whose
+table identifier matches `files` case-insensitively. Missing sequence metadata
+is safe and normal; TEMP and attached sequence catalogs are ignored, malformed
+main high-water evidence fails closed, and the allocator never updates the
+sequence itself. Concurrent supported writers therefore serialize in DELETE
+and WAL modes, and neither a retired ID nor an AUTOINCREMENT ID preserved only
+by the main high-water mark is reused.
+Owned INSERT and UPDATE guards reject explicit, implicit, REPLACE, and
+key-update attempts to reuse a retired ID even when foreign-key enforcement is
+off. Exhausting SQLite's positive signed-integer domain fails the complete
+registration transaction.
+
+The service reports a request or batch identifier, preview counts, insert counts, skipped-existing counts, and query/timing diagnostics. The immutable identity-retirement ledger records only explicit identity lifecycle transitions; it is not a general registration request/batch audit table. If no durable batch audit table is available, the response clearly reports that separate limitation instead of treating retirement history as broad request auditing.
+
+Retirement remains separate from registration. Its destructive trigger requires
+an ephemeral connection-local capability installed only around the controlled
+helper's ledger INSERT. Cleanup invalidates the one-use private state before
+restoring an always-deny connection-local function. Ordinary raw SQL cannot
+activate retirement merely by copying valid ledger values. Privileged Python
+that deliberately registers the private function, or a caller that replaces
+owned schema, is outside the supported application-integrity boundary.
 
 ## Processing Gaps
 

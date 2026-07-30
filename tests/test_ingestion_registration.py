@@ -15,6 +15,12 @@ from unittest import mock
 from fastapi.testclient import TestClient
 
 from library_manager.api.writer_app import ACKNOWLEDGEMENT_ENV_VAR, ACKNOWLEDGEMENT_VALUE, create_app
+from library_manager.asset_identity import (
+    AssetIdentityCallerLocalTriggerError,
+    insert_asset_identity,
+    install_asset_identity_schema,
+    is_valid_asset_id,
+)
 from library_manager.config import AppConfig
 from library_manager.db.controlled_writer import ControlledSQLiteWriter
 from library_manager.db.readonly import ReadOnlySQLite
@@ -71,6 +77,7 @@ class IngestionRegistrationTests(unittest.TestCase):
         self.previous_config = os.environ.get("LIBRARY_MANAGER_CONFIG")
         os.environ["LIBRARY_MANAGER_CONFIG"] = str(self.config_path)
         self._seed_db()
+        self._install_and_backfill_asset_identities()
         self.file_count_before = self._count("files")
         self.face_embeddings_before = self._count("face_embeddings")
 
@@ -264,6 +271,17 @@ class IngestionRegistrationTests(unittest.TestCase):
         self.assertEqual(result["proposed_insert_count"], 1)
         self.assertEqual(result["inserted_count"], 1)
         self.assertEqual(len(result["inserted_file_ids"]), 1)
+        self.assertEqual(len(result["inserted_asset_ids"]), 1)
+        self.assertTrue(is_valid_asset_id(result["inserted_asset_ids"][0]))
+        self.assertEqual(result["inserted_rows"][0]["asset_id"], result["inserted_asset_ids"][0])
+        self.assertEqual(result["asset_identity_assignment_count"], 1)
+        self.assertEqual(
+            self._count_where(
+                "asset_identities",
+                f"file_id = {int(result['inserted_file_ids'][0])}",
+            ),
+            1,
+        )
         self.assertEqual(result["requested_by"], "tester")
         self.assertEqual(result["reason"], "fixture smoke")
         self.assertEqual(result["source_type"], "manual")
@@ -301,13 +319,214 @@ class IngestionRegistrationTests(unittest.TestCase):
             )
         )
         self.assertEqual(first["inserted_count"], 1)
-        self.assertEqual(second["proposed_insert_count"], 0)
         self.assertEqual(second["inserted_count"], 0)
+        self.assertTrue(second["applied_noop"])
+        self.assertEqual(second["skipped_existing_count"], 1)
+        self.assertEqual(second["skipped_rows"][0]["file_id"], first["inserted_file_ids"][0])
+        self.assertEqual(second["skipped_rows"][0]["asset_id"], first["inserted_asset_ids"][0])
+        self.assertEqual(second["asset_identity_rows"][0]["asset_id"], first["inserted_asset_ids"][0])
+        self.assertEqual(second["proposed_insert_count"], 0)
         self.assertFalse(second["database_written"])
         self.assertFalse(second["dry_run"])
-        self.assertTrue(second["applied_noop"])
         self.assertFalse(second["write_transaction_executed"])
         self.assertTrue(second["read_only"])
+
+    def test_legacy_missing_identity_blocks_apply_but_not_dry_run(self) -> None:
+        legacy_path = self.root / "legacy_without_id.jpg"
+        legacy_path.write_bytes(b"legacy-without-identity")
+        stat = legacy_path.stat()
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            self._insert_file(
+                conn,
+                file_id=9901,
+                path=legacy_path,
+                relative_path="legacy_without_id.jpg",
+                size_bytes=stat.st_size,
+                mtime_ns=stat.st_mtime_ns,
+                image_pixels=100,
+                missing=False,
+                filename=legacy_path.name,
+                role="library",
+                phase="unknown",
+            )
+            conn.commit()
+        dry_run = self._service().register(
+            IngestionRegistrationRequest(
+                profile="fixture",
+                root_id="ingest_root",
+                relative_path="new_only.jpg",
+            )
+        )
+        apply_result = self._service().register(
+            IngestionRegistrationRequest(
+                profile="fixture",
+                root_id="ingest_root",
+                relative_path="new_only.jpg",
+                apply=True,
+                confirmation_token=self.tok,
+            )
+        )
+        self.assertFalse(dry_run["database_written"])
+        self.assertTrue(dry_run["asset_identity_migration_required"])
+        self.assertEqual(apply_result["status"], "blocked")
+        self.assertFalse(apply_result["database_written"])
+        self.assertFalse(apply_result["write_transaction_executed"])
+        self.assertTrue(apply_result["asset_identity_migration_required"])
+        self.assertTrue(
+            any("migration required" in reason.lower() for reason in apply_result["blocked_reasons"])
+        )
+        self.assertEqual(self._count_where("files", "filename = 'new_only.jpg'"), 0)
+
+    def test_caller_local_temp_trigger_guard_returns_structured_block(
+        self,
+    ) -> None:
+        self._write_bytes(
+            "nested/temp_trigger_guard.jpg",
+            b"caller-local-temp-trigger-guard",
+        )
+        writer = mock.Mock()
+        writer.apply_new_files.side_effect = (
+            AssetIdentityCallerLocalTriggerError(
+                "asset identity mutation requires identity-owned writes to "
+                "be free of caller-local TEMP triggers; conflict_count=1"
+            )
+        )
+        with mock.patch(
+            "library_manager.ingestion_registration.ControlledSQLiteWriter",
+            return_value=writer,
+        ):
+            result = self._service().register(
+                IngestionRegistrationRequest(
+                    profile="fixture",
+                    root_id="ingest_root",
+                    relative_path="nested",
+                    apply=True,
+                    confirmation_token=self.tok,
+                )
+            )
+
+        self.assertEqual(result["status"], "blocked")
+        self.assertFalse(result["database_written"])
+        self.assertFalse(result["write_transaction_executed"])
+        self.assertTrue(
+            result["caller_local_temp_trigger_conflict"]
+        )
+        self.assertTrue(result["schema_compatible"])
+        self.assertFalse(result["asset_identity_migration_required"])
+        self.assertIn(
+            "caller-local TEMP trigger",
+            result["database_written_reason"],
+        )
+        self.assertEqual(self._count("files"), self.file_count_before)
+
+    def test_configured_excluded_stage_blocks_registration_apply(self) -> None:
+        self._write_bytes("excluded/new.jpg", b"excluded-new-image")
+        payload = self._config().to_dict()
+        payload["workflow_stages"] = [
+            {
+                "stage_key": "managed",
+                "label": "Managed",
+                "ownership": [
+                    {"root_id": "ingest_root", "precedence": 10},
+                ],
+                "management_policy": "managed",
+                "registration_policy": "discovery",
+                "human_review_required": False,
+                "allowed_destination_stages": ["excluded"],
+            },
+            {
+                "stage_key": "excluded",
+                "label": "Excluded",
+                "ownership": [
+                    {
+                        "root_id": "ingest_root",
+                        "path_prefix": "excluded",
+                        "precedence": 100,
+                    },
+                ],
+                "management_policy": "excluded",
+                "registration_policy": "never",
+                "human_review_required": True,
+                "allowed_destination_stages": ["managed"],
+            },
+        ]
+        service = ControlledFileRegistrationService(
+            ReadOnlySQLite(self.db_path),
+            config=AppConfig.from_dict(payload),
+        )
+        preview = service.register(
+            IngestionRegistrationRequest(
+                profile="fixture",
+                root_id="ingest_root",
+                relative_path="excluded",
+            )
+        )
+        result = service.register(
+            IngestionRegistrationRequest(
+                profile="fixture",
+                root_id="ingest_root",
+                relative_path="excluded",
+                apply=True,
+                confirmation_token=self.tok,
+            )
+        )
+        self.assertFalse(preview["workflow_policy"]["explicit_registration_allowed"])
+        self.assertFalse(preview["workflow_policy"]["automatic_discovery_allowed"])
+        self.assertEqual(result["status"], "blocked")
+        self.assertFalse(result["database_written"])
+        self.assertFalse(result["write_transaction_executed"])
+        self.assertTrue(
+            any("workflow policy" in reason.lower() for reason in result["blocked_reasons"])
+        )
+        self.assertEqual(self._count_where("files", "filename = 'new.jpg'"), 0)
+
+    def test_workflow_assessment_is_bounded_but_checks_rows_beyond_sample(self) -> None:
+        payload = self._config().to_dict()
+        payload["workflow_stages"] = [
+            {
+                "stage_key": "managed",
+                "label": "Managed",
+                "ownership": [{"root_id": "ingest_root", "precedence": 10}],
+                "management_policy": "managed",
+                "registration_policy": "discovery",
+                "human_review_required": False,
+                "allowed_destination_stages": ["excluded"],
+            },
+            {
+                "stage_key": "excluded",
+                "label": "Excluded",
+                "ownership": [
+                    {
+                        "root_id": "ingest_root",
+                        "path_prefix": "excluded",
+                        "precedence": 100,
+                    }
+                ],
+                "management_policy": "excluded",
+                "registration_policy": "never",
+                "human_review_required": True,
+                "allowed_destination_stages": ["managed"],
+            },
+        ]
+        service = ControlledFileRegistrationService(
+            ReadOnlySQLite(self.db_path),
+            config=AppConfig.from_dict(payload),
+        )
+        assessment = service._workflow_registration_assessment(
+            root_id="ingest_root",
+            rows=[
+                {"relative_path": "managed\\first.jpg"},
+                {"relative_path": "excluded\\blocked.jpg"},
+                {"relative_path": "managed\\last.jpg"},
+            ],
+            sample_limit=1,
+        )
+        self.assertFalse(assessment["explicit_registration_allowed"])
+        self.assertEqual(assessment["blocked_count"], 1)
+        self.assertEqual(len(assessment["rows"]), 1)
+        self.assertEqual(len(assessment["blocked_reason_samples"]), 1)
+        self.assertEqual(len(assessment["blocked_reasons"]), 1)
+        self.assertTrue(assessment["samples_truncated"])
 
     def test_toctou_recheck_skips_rows_that_appeared_since_preview(self) -> None:
         service = self._service()
@@ -321,7 +540,8 @@ class IngestionRegistrationTests(unittest.TestCase):
         )
         self.assertEqual(inspection["public_result"]["proposed_new_count"], 1)
         with closing(sqlite3.connect(self.db_path)) as conn:
-            conn.execute(
+            conn.execute("PRAGMA foreign_keys=ON")
+            cursor = conn.execute(
                 """
                 INSERT INTO files (
                     path, root_name, role, priority, phase, relative_path, parent_folder, top_folder,
@@ -352,6 +572,13 @@ class IngestionRegistrationTests(unittest.TestCase):
                     0,
                     1,
                 ),
+            )
+            if cursor.lastrowid is None:
+                raise AssertionError("TOCTOU fixture insert did not return file_id")
+            insert_asset_identity(
+                conn,
+                int(cursor.lastrowid),
+                assignment_source="synthetic_toctou_insert",
             )
             conn.commit()
         with unittest.mock.patch.object(service, "_inspect_scope", return_value=inspection):
@@ -492,6 +719,61 @@ class IngestionRegistrationTests(unittest.TestCase):
             else:
                 os.environ["LIBRARY_MANAGER_CONFIG"] = previous_config
             tmp.cleanup()
+
+    def test_schema_guard_requires_true_file_id_rowid_alias(self) -> None:
+        cases = (
+            ("integer-primary-key-desc", "INTEGER PRIMARY KEY DESC", False),
+            ("integer-affinity-primary-key", "INT PRIMARY KEY", False),
+            ("without-rowid", "INTEGER PRIMARY KEY", True),
+        )
+        for label, declaration, without_rowid in cases:
+            with self.subTest(label=label):
+                tmp, db_path, _root, config_path = (
+                    self._create_guard_fixture(
+                        file_id_decl_override=declaration,
+                        without_rowid=without_rowid,
+                    )
+                )
+                previous_config = os.environ.get("LIBRARY_MANAGER_CONFIG")
+                os.environ["LIBRARY_MANAGER_CONFIG"] = str(config_path)
+                try:
+                    service = ControlledFileRegistrationService(
+                        ReadOnlySQLite(db_path),
+                        config=None,
+                    )
+                    result = service.register(
+                        IngestionRegistrationRequest(
+                            profile="fixture",
+                            root_id="ingest_root",
+                            relative_path="nested",
+                            apply=True,
+                            confirmation_token=self.tok,
+                        )
+                    )
+                    self.assertEqual(result["status"], "blocked")
+                    self.assertFalse(result["database_written"])
+                    self.assertFalse(
+                        result["write_transaction_executed"]
+                    )
+                    self.assertFalse(
+                        result["file_id_generation_supported"]
+                    )
+                    self.assertTrue(
+                        any(
+                            item.get("column") == "file_id"
+                            and "true rowid alias"
+                            in str(item.get("reason"))
+                            for item in result["incompatible_columns"]
+                        )
+                    )
+                finally:
+                    if previous_config is None:
+                        os.environ.pop("LIBRARY_MANAGER_CONFIG", None)
+                    else:
+                        os.environ[
+                            "LIBRARY_MANAGER_CONFIG"
+                        ] = previous_config
+                    tmp.cleanup()
 
     def test_schema_guard_blocks_incompatible_default_behavior(self) -> None:
         tmp, db_path, _root, config_path = self._create_guard_fixture(bad_default_value=2)
@@ -807,6 +1089,34 @@ class IngestionRegistrationTests(unittest.TestCase):
             )
             conn.commit()
 
+    def _install_and_backfill_asset_identities(self) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS "
+                "uq_test_files_path_binary ON files(path COLLATE BINARY)"
+            )
+            install_asset_identity_schema(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            file_ids = [
+                int(row[0])
+                for row in conn.execute(
+                    """
+                    SELECT f.file_id
+                    FROM files AS f
+                    LEFT JOIN asset_identities AS ai ON ai.file_id = f.file_id
+                    WHERE ai.file_id IS NULL
+                    ORDER BY f.file_id
+                    """
+                ).fetchall()
+            ]
+            for file_id in file_ids:
+                insert_asset_identity(
+                    conn,
+                    file_id,
+                    assignment_source="synthetic_registration_test_backfill",
+                )
+            conn.commit()
+
     def _insert_file(
         self,
         conn: sqlite3.Connection,
@@ -894,6 +1204,8 @@ class IngestionRegistrationTests(unittest.TestCase):
         missing_tag_normalization: bool = False,
         bad_file_id: bool = False,
         bad_default_value: int | None = None,
+        file_id_decl_override: str | None = None,
+        without_rowid: bool = False,
     ):
         tmp = tempfile.TemporaryDirectory()
         repo_root = Path(tmp.name)
@@ -901,7 +1213,16 @@ class IngestionRegistrationTests(unittest.TestCase):
         (root / "nested").mkdir(parents=True)
         (root / "nested" / "new_only.jpg").write_bytes(b"guard-image-bytes")
         db_path = repo_root / "guard.sqlite"
-        file_id_decl = "TEXT PRIMARY KEY" if bad_file_id else "INTEGER PRIMARY KEY"
+        file_id_decl = (
+            file_id_decl_override
+            if file_id_decl_override is not None
+            else (
+                "TEXT PRIMARY KEY"
+                if bad_file_id
+                else "INTEGER PRIMARY KEY"
+            )
+        )
+        files_table_suffix = " WITHOUT ROWID" if without_rowid else ""
         needs_metadata_default = bad_default_value if bad_default_value is not None else 0
         needs_tag_default = bad_default_value if bad_default_value is not None else 0
         needs_tag_column = "" if missing_tag_normalization else f", needs_tag_normalization INTEGER DEFAULT {needs_tag_default}"
@@ -952,7 +1273,7 @@ class IngestionRegistrationTests(unittest.TestCase):
                         primary_face_center_score REAL,
                         extra_face_count INTEGER,
                         face_processed_at TEXT
-                    )
+                    ){files_table_suffix}
                     """
                 )
             conn.execute(

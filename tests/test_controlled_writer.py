@@ -9,10 +9,45 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from library_manager.asset_identity import (
+    AssetIdentityMigrationRequiredError,
+    insert_asset_identity,
+    install_asset_identity_schema,
+    is_valid_asset_id,
+)
 from library_manager.db.controlled_writer import ControlledExactHashWriter, ControlledSQLiteWriter
 
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "synthetic_library_fixture.sqlite"
+
+
+def _install_and_backfill_test_identities(db_path: Path) -> None:
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS "
+            "uq_test_files_path_binary ON files(path COLLATE BINARY)"
+        )
+        install_asset_identity_schema(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        file_ids = [
+            int(row[0])
+            for row in conn.execute(
+                """
+                SELECT f.file_id
+                FROM files AS f
+                LEFT JOIN asset_identities AS ai ON ai.file_id = f.file_id
+                WHERE ai.file_id IS NULL
+                ORDER BY f.file_id
+                """
+            ).fetchall()
+        ]
+        for file_id in file_ids:
+            insert_asset_identity(
+                conn,
+                file_id,
+                assignment_source="synthetic_test_backfill",
+            )
+        conn.commit()
 
 
 class ControlledSQLiteWriterTests(unittest.TestCase):
@@ -25,6 +60,7 @@ class ControlledSQLiteWriterTests(unittest.TestCase):
         shutil.copy2(FIXTURE, self.db_path)
         self._ensure_asset_hashes_table()
         self._ensure_asset_hashes_table()
+        _install_and_backfill_test_identities(self.db_path)
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -107,9 +143,81 @@ class ControlledSQLiteWriterTests(unittest.TestCase):
         first = writer.apply_new_files("writer_root", [self._registration_row(file_path, relative_path="toctou.jpg")])
         second = writer.apply_new_files("writer_root", [self._registration_row(file_path, relative_path="toctou.jpg")])
         self.assertEqual(first.inserted_count, 1)
+        self.assertEqual(len(first.inserted_asset_ids), 1)
+        self.assertTrue(is_valid_asset_id(first.inserted_asset_ids[0]))
         self.assertEqual(second.inserted_count, 0)
         self.assertEqual(second.skipped_existing_count, 1)
         self.assertEqual(second.conflict_count, 0)
+        self.assertEqual(second.skipped_existing_rows[0]["file_id"], first.inserted_file_ids[0])
+        self.assertEqual(second.skipped_existing_rows[0]["asset_id"], first.inserted_asset_ids[0])
+
+    def test_file_and_asset_identity_insert_roll_back_together_on_uuid_collision(self) -> None:
+        first_path = self.root / "first.jpg"
+        second_path = self.root / "second.jpg"
+        first_path.write_bytes(b"same-content")
+        second_path.write_bytes(b"same-content")
+        fixed_id = "f6cabf90-40b5-4fc5-b078-337dcf61f99e"
+        first = ControlledSQLiteWriter(
+            self.db_path,
+            asset_id_factory=lambda: fixed_id,
+        ).apply_new_files(
+            "writer_root",
+            [self._registration_row(first_path, relative_path="first.jpg")],
+        )
+        self.assertEqual(first.inserted_asset_ids, [fixed_id])
+        before = self._file_count()
+        with self.assertRaises(sqlite3.IntegrityError):
+            ControlledSQLiteWriter(
+                self.db_path,
+                asset_id_factory=lambda: fixed_id,
+            ).apply_new_files(
+                "writer_root",
+                [self._registration_row(second_path, relative_path="second.jpg")],
+            )
+        self.assertEqual(self._file_count(), before)
+        self.assertEqual(self._path_count(str(second_path)), 0)
+
+    def test_equal_content_does_not_merge_distinct_file_registrations(self) -> None:
+        first_path = self.root / "equal-a.jpg"
+        second_path = self.root / "equal-b.jpg"
+        first_path.write_bytes(b"equal-content")
+        second_path.write_bytes(b"equal-content")
+        result = ControlledSQLiteWriter(self.db_path).apply_new_files(
+            "writer_root",
+            [
+                self._registration_row(first_path, relative_path="equal-a.jpg"),
+                self._registration_row(second_path, relative_path="equal-b.jpg"),
+            ],
+        )
+        self.assertEqual(result.inserted_count, 2)
+        self.assertEqual(len(set(result.inserted_file_ids)), 2)
+        self.assertEqual(len(set(result.inserted_asset_ids)), 2)
+
+    def test_unmigrated_database_fails_closed_without_inserting_file(self) -> None:
+        db_path = self.repo_root / "unmigrated.sqlite"
+        shutil.copy2(FIXTURE, db_path)
+        file_path = self.root / "unmigrated.jpg"
+        file_path.write_bytes(b"unmigrated")
+        with self.assertRaises(AssetIdentityMigrationRequiredError):
+            ControlledSQLiteWriter(db_path).apply_new_files(
+                "writer_root",
+                [self._registration_row(file_path, relative_path="unmigrated.jpg")],
+            )
+        with closing(sqlite3.connect(db_path)) as conn:
+            self.assertEqual(
+                int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM files WHERE path = ?",
+                        (str(file_path),),
+                    ).fetchone()[0]
+                ),
+                0,
+            )
+            self.assertIsNone(
+                conn.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='asset_identities'"
+                ).fetchone()
+            )
 
     def test_unicode_filename_round_trip_and_rerun_is_idempotent(self) -> None:
         file_path = self.root / "unicode_ñ.jpg"
@@ -177,7 +285,8 @@ class ControlledSQLiteWriterTests(unittest.TestCase):
         mtime_ns: int,
     ) -> None:
         with closing(sqlite3.connect(self.db_path)) as conn:
-            conn.execute(
+            conn.execute("PRAGMA foreign_keys=ON")
+            cursor = conn.execute(
                 """
                 INSERT INTO files (
                     path, root_name, role, priority, phase, relative_path, parent_folder, top_folder,
@@ -209,6 +318,13 @@ class ControlledSQLiteWriterTests(unittest.TestCase):
                     1,
                 ),
             )
+            if cursor.lastrowid is None:
+                raise AssertionError("test file insert did not return file_id")
+            insert_asset_identity(
+                conn,
+                int(cursor.lastrowid),
+                assignment_source="synthetic_test_insert",
+            )
             conn.commit()
 
     def _ensure_asset_hashes_table(self) -> None:
@@ -235,6 +351,19 @@ class ControlledSQLiteWriterTests(unittest.TestCase):
                 "CREATE INDEX IF NOT EXISTS idx_asset_hashes_lookup ON asset_hashes(hash_algorithm, content_hash, status)"
             )
             conn.commit()
+
+    def _file_count(self) -> int:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            return int(conn.execute("SELECT COUNT(*) FROM files").fetchone()[0])
+
+    def _path_count(self, path: str) -> int:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            return int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM files WHERE path = ?",
+                    (path,),
+                ).fetchone()[0]
+            )
 
     def _ensure_asset_hashes_table(self) -> None:
         with closing(sqlite3.connect(self.db_path)) as conn:
@@ -273,6 +402,7 @@ class ControlledExactHashWriterTests(unittest.TestCase):
         shutil.copy2(FIXTURE, self.db_path)
         self._ensure_asset_hashes_table()
         self._ensure_asset_hashes_table()
+        _install_and_backfill_test_identities(self.db_path)
 
     def tearDown(self) -> None:
         self.tmp.cleanup()

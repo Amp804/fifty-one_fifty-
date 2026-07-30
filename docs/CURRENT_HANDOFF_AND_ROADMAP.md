@@ -12,9 +12,91 @@ This is the authoritative continuity page for a new Codex or ChatGPT session. Th
 - Leave the unrelated untracked `docs/future.txt` untouched.
 - Do not perform production writes, source-file operations, or model runs unless the active task explicitly authorizes them and supplies the required controlled workflow.
 
-At this correction, the starting `main` is `bebd750` (`Stabilize Windows Python 3.11 test cleanup (#37)`). The earlier `7955522` observation is the PR #34 merge, not current `main`.
+The product-roadmap reconciliation below was prepared from starting `main`
+`bebd750` (`Stabilize Windows Python 3.11 test cleanup (#37)`); its merged PR
+evidence remains historical context. The current asset-identity correction
+overlay described next is an uncommitted working tree on
+`codex/immutable-asset-workflow-foundation` at
+`c4afaa47030db70c3c7028d7338f2b631f94f0b6`. Do not mistake that working tree
+for merged or production-installed state.
 
 To identify the next task, start with the unresolved and partially resolved rows below, confirm the code still has the cited behavior, and select one bounded correction. The recommended next PR is at the end of this document.
+
+## Uncommitted Asset-Identity Correction Overlay
+
+Correction pass 1E keeps the additive contract at `asset_identity.v1`, schema
+version `1`. It does not install or backfill production, migrate any existing
+numeric ID, or authorize a production writer. The corrections tighten the
+not-yet-installed implementation:
+
+- retirement can be activated only by the controlled helper's ephemeral
+  connection-local capability; ordinary raw ledger SQL is rejected before
+  destructive trigger work, while deliberately privileged Python or schema
+  replacement remains outside the application-integrity boundary;
+- controlled registration allocates above active IDs, durable retired IDs, and
+  the case-insensitively matched main `sqlite_sequence` high-water mark for
+  `files`, ignoring TEMP and attached catalogs;
+- the parent must expose a true `INTEGER PRIMARY KEY` rowid alias and the safe
+  explicit-BINARY path conflict contract. `WITHOUT ROWID`, indexed-primary-key,
+  unsafe uniqueness, and nondeterministic/wrong-type parent discovery fail
+  closed as damaged. Separately, every maintained `main.files` index key term
+  must use built-in BINARY, NOCASE, or RTRIM, and index maintenance must not
+  require a custom collation; violations are incompatible. A custom
+  declared/default collation remains acceptable when no maintained index
+  depends on it, and
+  built-in-collated non-unique composite, expression, partial, and descending
+  indexes remain accepted only when their compiled maintenance dependencies are
+  also available. A program that cannot compile on a fresh supported connection
+  is separately incompatible and reports bounded errors with an exact total;
+- every persistent trigger targeting `main.files` must be one of the exact
+  canonical owned triggers. A data-free schema clone prepares the controlled
+  INSERT surface, an all-writable-column UPDATE, and DELETE on a fresh
+  query-only connection without copying rows or executing a mutation,
+  trigger, CHECK, or generated expression. This detects unavailable functions
+  and collations, malformed definitions, other compile failures, and
+  writer-owned columns that have become generated. Complete private facts drive
+  readiness while public unexpected-trigger and dependency-error samples remain
+  bounded and deterministic. Active caller-local TEMP triggers on `main.files`,
+  the controlled identity INSERT, the retirement INSERT, or retirement's
+  nested identity DELETE are rejected at installer/mutation boundaries before
+  allocation, callbacks, or row changes. Inert identity-owned events and
+  harmless TEMP/attached lookalikes do not taint persistent-main diagnostics;
+- an attached alias matching `pragma` is rejected before structural PRAGMA
+  inspection. Installer emergency recovery disables persistent cancellation
+  before rollback and reports recovery as unproven if atomic rollback cannot be
+  demonstrated;
+- one absolute planner-CLI deadline extends through the final pre-write check,
+  using small busy-retry quanta. Primary failures outrank cleanup failures.
+  Full private inspection facts drive decisions while public diagnostics remain
+  bounded samples; startup, OS/SQLite scheduling granularity, and blocking
+  stdout after writing begins are stated limitations; and
+- normal planner execution emits one fail-closed JSON line of at most 32,768
+  UTF-8 bytes. `--help` remains human-readable argparse output, and `--db-path`
+  accepts ordinary filesystem paths rather than SQLite URI syntax.
+
+These corrections are review evidence, not a current-use production approval.
+Pass 1E detects and blocks unsupported parent-index and stored files-write
+dependencies. It never registers a dependency on the caller/writer connection
+or persists one, executes REINDEX or a probed INSERT/UPDATE/DELETE, or alters or
+rebuilds production parent indexes; temporary dummy callbacks exist only on
+isolated data-free compile probes.
+The follow-up caller-local correction compiles the exact identity and
+retirement root writes on the caller connection and intersects their trigger
+programs with TEMP trigger inventory. It executes no lifecycle DML and
+preserves caller transactions and savepoints. Persistent inspectors and fresh
+planner connections remain TEMP-independent by design.
+Pass 1E validation on 2026-07-29 used Python 3.11.9 with `-B`,
+`PYTHONDONTWRITEBYTECODE=1`, and
+`LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1`. The focused Pass 1D/1E modules
+passed 42 tests, and the complete suite ran 707 tests: 704 passed and 3 were
+skipped.
+Caller-local identity-owned TEMP-trigger correction validation on 2026-07-30
+used the same interpreter and safety environment. Its 10 independent fixtures
+passed; the Pass 1C-1E modules plus those fixtures passed 92 tests; and the
+complete suite ran 718 tests: 715 passed and 3 were skipped.
+Correction pass 2 remains separately authorized work for backup, migration,
+resumable backfill, verification, rollback, parent-index/function remediation,
+and any production installation.
 
 ## Evidence And Audit Provenance
 
@@ -323,6 +405,13 @@ Actual relocation apply/cutover remains a separately reviewed change.
 KoboldCpp may already act as a replaceable model backend behind a compatible OpenAPI-tool client. Direct KoboldAI Lite tool integration remains deferred and would need an MCP adapter unless that client gains generic OpenAPI-tool support.
 
 ## Recommended Next PR
+
+Final Pass 1 read-only verification is complete. Pass 1C, Pass 1D, Pass 1E,
+and the caller-local TEMP-trigger correction passed together; the complete
+suite ran 718 tests, with 715 passed and 3 skipped. No in-scope
+production-write blocker remains. The implementation remains uncommitted and
+uninstalled. Production installation, backup, migration, and backfill remain
+separately authorized Pass 2 work.
 
 Create exactly one small product PR: **Expose bounded existing-file face search through the sanitized read-only LLM tool using explicit `file_id` anchors**.
 
