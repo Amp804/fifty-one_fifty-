@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from library_manager.config import AppConfig, LibraryRootConfig, load_config, resolve_config_path
+from library_manager.workflow_policy import validate_workflow_config
 
 
 class RootConfigError(ValueError):
@@ -67,6 +68,7 @@ class LocalConfigStore:
 
     def save(self, config: AppConfig) -> None:
         self._validate(config.library_roots)
+        validate_workflow_config(config)
         payload = config.to_dict()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = self.path.with_name(f"{self.path.name}.tmp")

@@ -1,0 +1,187 @@
+{
+  "library_roots": [
+    {
+      "root_id": "raw_intake",
+      "name": "Raw intake",
+      "path": "D:\\ImageLibrary\\raw_intake",
+      "role": "intake",
+      "enabled": true,
+      "order": 0
+    },
+    {
+      "root_id": "review_area",
+      "name": "Review area",
+      "path": "D:\\ImageLibrary\\review",
+      "role": "review",
+      "enabled": true,
+      "order": 1
+    },
+    {
+      "root_id": "decided_library",
+      "name": "Decided library",
+      "path": "D:\\ImageLibrary\\decided",
+      "role": "library",
+      "enabled": true,
+      "order": 2
+    },
+    {
+      "root_id": "ig_registry",
+      "name": "Social identity registry",
+      "path": "D:\\ImageLibrary\\ig",
+      "role": "identity_registry",
+      "enabled": true,
+      "order": 3
+    },
+    {
+      "root_id": "unmanaged_storage",
+      "name": "Unmanaged storage",
+      "path": "D:\\ImageLibrary\\unmanaged",
+      "role": "unmanaged",
+      "enabled": true,
+      "order": 4
+    }
+  ],
+  "workflow_stages": [
+    {
+      "stage_key": "unmanaged_holding",
+      "label": "Unmanaged or undecided",
+      "ownership": [
+        {
+          "root_id": "raw_intake",
+          "precedence": 0
+        },
+        {
+          "root_id": "unmanaged_storage",
+          "precedence": 0
+        }
+      ],
+      "management_policy": "unmanaged",
+      "registration_policy": "never",
+      "human_review_required": true,
+      "allowed_destination_stages": [
+        "raw_social_intake",
+        "review_queue"
+      ],
+      "notes": "Catch-all storage, including generated and undecided material, is not discovered for registration."
+    },
+    {
+      "stage_key": "raw_social_intake",
+      "label": "Raw social intake",
+      "ownership": [
+        {
+          "root_id": "raw_intake",
+          "path_prefix": "erome",
+          "precedence": 100
+        },
+        {
+          "root_id": "raw_intake",
+          "path_prefix": "instagram",
+          "precedence": 100
+        },
+        {
+          "root_id": "raw_intake",
+          "path_prefix": "reddit",
+          "precedence": 100
+        },
+        {
+          "root_id": "raw_intake",
+          "path_prefix": "twitter",
+          "precedence": 100
+        }
+      ],
+      "management_policy": "managed",
+      "registration_policy": "discovery",
+      "human_review_required": true,
+      "processing_profile": "intake_light",
+      "allowed_destination_stages": [
+        "review_queue",
+        "decided",
+        "ig_identity_registry",
+        "unmanaged_holding",
+        "excluded_material"
+      ],
+      "notes": "Folder ownership is operational routing only; it does not prove the original platform or any image metadata."
+    },
+    {
+      "stage_key": "review_queue",
+      "label": "Review and cleanup",
+      "ownership": [
+        {
+          "root_id": "review_area",
+          "precedence": 100
+        }
+      ],
+      "management_policy": "managed",
+      "registration_policy": "explicit_promotion",
+      "human_review_required": true,
+      "processing_profile": "review_full",
+      "allowed_destination_stages": [
+        "raw_social_intake",
+        "decided",
+        "ig_identity_registry",
+        "unmanaged_holding",
+        "excluded_material"
+      ]
+    },
+    {
+      "stage_key": "decided",
+      "label": "Decided material",
+      "ownership": [
+        {
+          "root_id": "decided_library",
+          "precedence": 100
+        }
+      ],
+      "management_policy": "managed",
+      "registration_policy": "explicit_promotion",
+      "human_review_required": false,
+      "allowed_destination_stages": [
+        "review_queue",
+        "ig_identity_registry",
+        "unmanaged_holding",
+        "excluded_material"
+      ],
+      "notes": "Race, ethnicity, NSFW, theme, style, and People folder names may seed correctable metadata; they are not verified truth."
+    },
+    {
+      "stage_key": "ig_identity_registry",
+      "label": "Established social identity registry",
+      "ownership": [
+        {
+          "root_id": "ig_registry",
+          "precedence": 100
+        }
+      ],
+      "management_policy": "managed",
+      "registration_policy": "explicit_promotion",
+      "human_review_required": false,
+      "allowed_destination_stages": [
+        "review_queue",
+        "decided",
+        "excluded_material"
+      ]
+    },
+    {
+      "stage_key": "excluded_material",
+      "label": "Excluded material",
+      "ownership": [
+        {
+          "root_id": "raw_intake",
+          "path_prefix": "excluded",
+          "precedence": 200
+        },
+        {
+          "root_id": "unmanaged_storage",
+          "path_prefix": "excluded",
+          "precedence": 200
+        }
+      ],
+      "management_policy": "excluded",
+      "registration_policy": "never",
+      "human_review_required": true,
+      "allowed_destination_stages": [
+        "review_queue"
+      ]
+    }
+  ]
+}

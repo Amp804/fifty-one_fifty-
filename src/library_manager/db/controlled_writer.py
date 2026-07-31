@@ -6,48 +6,21 @@ from dataclasses import dataclass
 from pathlib import Path
 import sqlite3
 from time import perf_counter
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
+from library_manager.asset_identity import (
+    FILES_REGISTRATION_INSERT_COLUMNS,
+    _insert_asset_identity_prevalidated,
+    new_asset_id,
+    require_asset_identity_write_ready,
+)
 from library_manager.image_io.formats import is_image_extension
 
 
 WRITE_RECHECK_BATCH_SIZE = 300
+SQLITE_MAX_INTEGER = 9_223_372_036_854_775_807
 
-FILE_INSERT_COLUMNS = [
-    "path",
-    "root_name",
-    "role",
-    "priority",
-    "phase",
-    "relative_path",
-    "parent_folder",
-    "top_folder",
-    "filename",
-    "stem",
-    "extension",
-    "size_bytes",
-    "mtime_ns",
-    "width",
-    "height",
-    "image_pixels",
-    "ig_timestamp_ms",
-    "first_seen",
-    "last_seen",
-    "last_changed",
-    "missing",
-    "needs_metadata",
-    "needs_face_embedding",
-    "needs_image_embedding",
-    "needs_tag_normalization",
-    "read_error",
-    "face_status",
-    "face_count",
-    "primary_face_score",
-    "primary_face_area_ratio",
-    "primary_face_center_score",
-    "extra_face_count",
-    "face_processed_at",
-]
+FILE_INSERT_COLUMNS = list(FILES_REGISTRATION_INSERT_COLUMNS)
 
 FILE_REQUIRED_DEFAULTS = {
     "missing": "0",
@@ -70,6 +43,8 @@ class ControlledWriteResult:
     lookup_queries: int
     insert_queries: int
     transaction_ms: float
+    inserted_asset_ids: list[str]
+    identity_rows: list[dict[str, Any]]
 
 
 HASH_INSERT_COLUMNS = [
@@ -101,17 +76,25 @@ class ControlledHashWriteResult:
 
 
 class ControlledSQLiteWriter:
-    def __init__(self, db_path: str | Path):
+    def __init__(
+        self,
+        db_path: str | Path,
+        *,
+        asset_id_factory: Callable[[], str] = new_asset_id,
+    ):
         self.db_path = Path(db_path)
+        self.asset_id_factory = asset_id_factory
 
     def apply_new_files(self, root_name: str, rows: Sequence[dict[str, Any]]) -> ControlledWriteResult:
         if not rows:
-            return ControlledWriteResult([], [], 0, 0, [], 0, [], 0, 0, 0.0)
+            return ControlledWriteResult([], [], 0, 0, [], 0, [], 0, 0, 0.0, [], [])
 
         start = perf_counter()
         lookup_queries = 0
         insert_queries = 0
         inserted_file_ids: list[int] = []
+        inserted_asset_ids: list[str] = []
+        identity_rows: list[dict[str, Any]] = []
         inserted_rows: list[dict[str, Any]] = []
         skipped_existing_rows: list[dict[str, Any]] = []
         conflict_rows: list[dict[str, Any]] = []
@@ -119,6 +102,7 @@ class ControlledSQLiteWriter:
         with closing(self._connect()) as conn:
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                require_asset_identity_write_ready(conn)
                 existing_by_path, path_lookup_queries = self._lookup_existing_paths(conn, [str(row["path"]) for row in rows])
                 existing_by_relative, relative_lookup_queries = self._lookup_existing_relative_paths(
                     conn,
@@ -157,14 +141,46 @@ class ControlledSQLiteWriter:
                         lookup_queries=lookup_queries,
                         insert_queries=0,
                         transaction_ms=transaction_ms,
+                        inserted_asset_ids=[],
+                        identity_rows=[],
                     )
 
+                next_file_id = (
+                    self._next_file_id(
+                        conn,
+                        requested_count=len(planned_inserts),
+                    )
+                    if planned_inserts
+                    else 0
+                )
                 for row in planned_inserts:
-                    cursor = conn.execute(self._insert_sql(), self._registration_row_values(row))
+                    file_id = next_file_id
+                    next_file_id += 1
+                    cursor = conn.execute(
+                        self._insert_sql(),
+                        (file_id, *self._registration_row_values(row)),
+                    )
                     insert_queries += 1
-                    if cursor.lastrowid is not None:
-                        inserted_file_ids.append(int(cursor.lastrowid))
-                    inserted_rows.append(dict(row))
+                    if (
+                        cursor.lastrowid is None
+                        or int(cursor.lastrowid) != file_id
+                    ):
+                        raise RuntimeError(
+                            "files insert did not preserve the reserved file_id"
+                        )
+                    asset_id = _insert_asset_identity_prevalidated(
+                        conn,
+                        file_id,
+                        asset_id_factory=self.asset_id_factory,
+                    )
+                    insert_queries += 1
+                    inserted_file_ids.append(file_id)
+                    inserted_asset_ids.append(asset_id)
+                    identity_rows.append({"file_id": file_id, "asset_id": asset_id})
+                    inserted_row = dict(row)
+                    inserted_row["file_id"] = file_id
+                    inserted_row["asset_id"] = asset_id
+                    inserted_rows.append(inserted_row)
 
                 conn.commit()
             except Exception:
@@ -183,6 +199,8 @@ class ControlledSQLiteWriter:
             lookup_queries=lookup_queries,
             insert_queries=insert_queries,
             transaction_ms=transaction_ms,
+            inserted_asset_ids=inserted_asset_ids,
+            identity_rows=identity_rows,
         )
 
     def _connect(self) -> sqlite3.Connection:
@@ -214,11 +232,22 @@ class ControlledSQLiteWriter:
             lower_placeholders = ",".join("?" for _ in lower_paths)
             rows = conn.execute(
                 f"""
-                SELECT file_id, path, root_name, relative_path, parent_folder, top_folder, filename, size_bytes, mtime_ns
-                FROM files
-                WHERE path IN ({exact_placeholders})
-                   OR lower(path) IN ({lower_placeholders})
-                ORDER BY file_id
+                SELECT
+                    f.file_id,
+                    ai.asset_id,
+                    f.path,
+                    f.root_name,
+                    f.relative_path,
+                    f.parent_folder,
+                    f.top_folder,
+                    f.filename,
+                    f.size_bytes,
+                    f.mtime_ns
+                FROM files AS f
+                LEFT JOIN asset_identities AS ai ON ai.file_id = f.file_id
+                WHERE f.path COLLATE BINARY IN ({exact_placeholders})
+                   OR lower(f.path) COLLATE BINARY IN ({lower_placeholders})
+                ORDER BY f.file_id
                 """,
                 (*exact_paths, *lower_paths),
             ).fetchall()
@@ -250,11 +279,26 @@ class ControlledSQLiteWriter:
             lower_placeholders = ",".join("?" for _ in lower_paths)
             rows = conn.execute(
                 f"""
-                SELECT file_id, path, root_name, relative_path, parent_folder, top_folder, filename, size_bytes, mtime_ns
-                FROM files
-                WHERE root_name = ?
-                  AND (relative_path IN ({exact_placeholders}) OR lower(relative_path) IN ({lower_placeholders}))
-                ORDER BY file_id
+                SELECT
+                    f.file_id,
+                    ai.asset_id,
+                    f.path,
+                    f.root_name,
+                    f.relative_path,
+                    f.parent_folder,
+                    f.top_folder,
+                    f.filename,
+                    f.size_bytes,
+                    f.mtime_ns
+                FROM files AS f
+                LEFT JOIN asset_identities AS ai ON ai.file_id = f.file_id
+                WHERE f.root_name COLLATE BINARY = ?
+                  AND (
+                      f.relative_path COLLATE BINARY IN ({exact_placeholders})
+                      OR lower(f.relative_path) COLLATE BINARY
+                         IN ({lower_placeholders})
+                  )
+                ORDER BY f.file_id
                 """,
                 (root_name, *exact_paths, *lower_paths),
             ).fetchall()
@@ -293,6 +337,8 @@ class ControlledSQLiteWriter:
                 payload["existing_row"] = existing
                 return {"status": "conflict", "row": payload}
             payload["existing_row"] = existing
+            payload["file_id"] = existing.get("file_id")
+            payload["asset_id"] = existing.get("asset_id")
             return {"status": "skip_existing", "row": payload}
 
         if relative_matches:
@@ -302,21 +348,75 @@ class ControlledSQLiteWriter:
                 payload["existing_row"] = existing
                 return {"status": "conflict", "row": payload}
             payload["existing_row"] = existing
+            payload["file_id"] = existing.get("file_id")
+            payload["asset_id"] = existing.get("asset_id")
             return {"status": "skip_existing", "row": payload}
 
         return {"status": "insert", "row": payload}
 
     def _insert_sql(self) -> str:
-        placeholders = ",".join("?" for _ in FILE_INSERT_COLUMNS)
-        columns = ", ".join(FILE_INSERT_COLUMNS)
+        placeholders = ",".join("?" for _ in ("file_id", *FILE_INSERT_COLUMNS))
+        columns = ", ".join(("file_id", *FILE_INSERT_COLUMNS))
         return f"INSERT INTO files ({columns}) VALUES ({placeholders})"
 
     def _registration_row_values(self, row: dict[str, Any]) -> tuple[Any, ...]:
         return tuple(row.get(column) for column in FILE_INSERT_COLUMNS)
 
+    def _next_file_id(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        requested_count: int,
+    ) -> int:
+        row = conn.execute(
+            """
+            SELECT MAX(candidate_id)
+            FROM (
+                SELECT file_id AS candidate_id
+                FROM main.files
+                UNION ALL
+                SELECT retired_file_id AS candidate_id
+                FROM main.asset_identity_retirements
+            )
+            """
+        ).fetchone()
+        maximum = int(row[0]) if row and row[0] is not None else 0
+        sequence_table_exists = (
+            conn.execute(
+                """
+                SELECT 1
+                FROM main.sqlite_schema
+                WHERE type = 'table'
+                  AND name = 'sqlite_sequence' COLLATE NOCASE
+                LIMIT 1
+                """
+            ).fetchone()
+            is not None
+        )
+        if sequence_table_exists:
+            sequence_row = conn.execute(
+                """
+                SELECT MAX(seq)
+                FROM main.sqlite_sequence
+                WHERE name = 'files' COLLATE NOCASE
+                """
+            ).fetchone()
+            if sequence_row and sequence_row[0] is not None:
+                sequence_maximum = sequence_row[0]
+                if type(sequence_maximum) is not int:
+                    raise RuntimeError(
+                        "main.sqlite_sequence contains a non-integer files high-water mark"
+                    )
+                maximum = max(maximum, sequence_maximum)
+        count = max(0, int(requested_count))
+        if maximum >= SQLITE_MAX_INTEGER or maximum + count > SQLITE_MAX_INTEGER:
+            raise OverflowError(
+                "no permanent SQLite file_id values remain for registration"
+            )
+        return maximum + 1
+
     def _restore_path_key(self, value: str) -> str:
         return value.replace("/", "\\")
-
 
 class ControlledExactHashWriter:
     def __init__(self, db_path: str | Path):

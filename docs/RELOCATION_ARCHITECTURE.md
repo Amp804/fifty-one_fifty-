@@ -12,6 +12,14 @@ Absolute paths and drive letters are operational configuration only. A future SS
 
 Changing a configured path from one drive to another does not change `root_id` or the intended `database_root_name`. A correct explicit mapping remains relocation-stable when the configured path no longer matches historical SQLite path evidence because the database name itself remains observable in SQLite. An explicit typo is not proof and blocks with `unproven_database_root`. This PR does not edit local production configuration or production rows.
 
+The immutable-identity foundation adds a separate portable `asset_id` mapping
+while preserving every numeric `file_id`. The read-only asset reconciliation
+preview reconstructs locations from current root configuration plus relative
+path, so a cached historical `files.path` on G cannot override a request-local
+or configured K root. It classifies identity, occupancy, copy/move, hash-only,
+weak, and workflow-transition evidence but never performs a remap or move.
+See `docs/ASSET_IDENTITY_AND_WORKFLOW_FOUNDATION.md`.
+
 ## Fixture Tables
 
 The synthetic fixture now includes:

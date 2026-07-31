@@ -8,6 +8,12 @@ from pathlib import Path, PureWindowsPath
 from time import perf_counter
 from typing import Any
 
+from library_manager.asset_identity import (
+    AssetIdentityCallerLocalTriggerError,
+    AssetIdentityMigrationRequiredError,
+    plan_asset_identity_backfill,
+    read_asset_identities,
+)
 from library_manager.config import AppConfig, LibraryRootConfig, load_config
 from library_manager.db.controlled_writer import (
     FILE_INSERT_COLUMNS,
@@ -38,6 +44,7 @@ from library_manager.ingestion_preflight import (
     _normalized_scope_fragment,
     _normalized_text,
 )
+from library_manager.workflow_policy import WorkflowPolicyResolver
 
 
 REGISTRATION_CONFIRMATION_TOKEN = "REGISTER_NEW_OK"
@@ -207,10 +214,18 @@ class ControlledFileRegistrationService:
         confirmation_valid = normalized.confirmation_token == REGISTRATION_CONFIRMATION_TOKEN
         proposed_rows = [row for row in retained_rows if row.get("classification") == "new"]
         proposed_insert_count = len(proposed_rows)
+        workflow_assessment = self._workflow_registration_assessment(
+            root_id=root.root_id if root else normalized.root_id,
+            rows=proposed_rows,
+            sample_limit=normalized.sample_limit,
+        )
+        preview["workflow_policy"] = workflow_assessment
         proposed_sample = self._sample_rows(proposed_rows, normalized.sample_limit)
         preflight_complete = self._preflight_complete(preview)
         warnings = list(preview.get("warnings") or [])
         blocked_reasons = list(preview.get("blocked_reasons") or [])
+        if apply_requested and not workflow_assessment["explicit_registration_allowed"]:
+            blocked_reasons.extend(workflow_assessment["blocked_reasons"])
 
         if not apply_requested:
             return self._result_payload(
@@ -282,7 +297,10 @@ class ControlledFileRegistrationService:
             )
 
         if not schema_guard["schema_compatible"]:
-            blocked_reasons.append("Registration requires a schema-compatible files table before any writes can be applied.")
+            blocked_reasons.append(
+                "Registration requires a schema-compatible files table and a fully migrated "
+                "immutable asset-identity mapping before any writes can be applied."
+            )
             if schema_guard.get("missing_required_columns"):
                 blocked_reasons.append(
                     "Missing required columns: "
@@ -291,6 +309,12 @@ class ControlledFileRegistrationService:
             if schema_guard.get("incompatible_columns"):
                 blocked_reasons.extend(
                     f"{item.get('column')}: {item.get('reason')}" for item in schema_guard.get("incompatible_columns") or []
+                )
+            if schema_guard.get("asset_identity_migration_required"):
+                blocked_reasons.append(
+                    "Asset identity write-compatibility migration required; review the "
+                    "reported schema and coverage plan. Any schema installation, parent-index "
+                    "remediation, or UUID backfill remains separately authorized."
                 )
             return self._result_payload(
                 request=normalized,
@@ -375,6 +399,7 @@ class ControlledFileRegistrationService:
             )
 
         if proposed_insert_count == 0:
+            existing_identity_rows = self._existing_identity_rows(retained_rows)
             return self._result_payload(
                 request=normalized,
                 operation_id=operation_id,
@@ -386,11 +411,11 @@ class ControlledFileRegistrationService:
                 confirmation_valid=True,
                 proposed_rows=proposed_sample,
                 inserted_rows=[],
-                skipped_rows=[],
+                skipped_rows=self._sample_rows_with_asset_ids(existing_identity_rows, normalized.sample_limit),
                 inserted_file_ids=[],
                 proposed_insert_count=0,
                 inserted_count=0,
-                skipped_existing_count=0,
+                skipped_existing_count=len(existing_identity_rows),
                 database_written=False,
                 processing_capped=bool(preview.get("scan_capped")),
                 discovery_complete=True,
@@ -407,6 +432,8 @@ class ControlledFileRegistrationService:
                 database_written_reason="no new rows to register",
                 schema_guard=schema_guard,
                 applied_noop=True,
+                inserted_asset_ids=[],
+                asset_identity_rows=existing_identity_rows,
             )
 
         root_real = Path(root.path).resolve(strict=True)
@@ -468,10 +495,76 @@ class ControlledFileRegistrationService:
             self._shape_registration_row(row, root=root, root_defaults=root_defaults, resolved_root_name=resolved_root_name)
             for row in active_rows
         ]
-        write_result = writer.apply_new_files(resolved_root_name, row_payloads)
+        try:
+            write_result = writer.apply_new_files(resolved_root_name, row_payloads)
+        except (
+            AssetIdentityCallerLocalTriggerError,
+            AssetIdentityMigrationRequiredError,
+        ) as exc:
+            caller_local_trigger_conflict = isinstance(
+                exc,
+                AssetIdentityCallerLocalTriggerError,
+            )
+            blocked_reasons.append(str(exc))
+            return self._result_payload(
+                request=normalized,
+                operation_id=operation_id,
+                status="blocked",
+                preview=preview,
+                warnings=warnings,
+                blocked_reasons=blocked_reasons,
+                apply_requested=True,
+                confirmation_valid=True,
+                proposed_rows=proposed_sample,
+                inserted_rows=[],
+                skipped_rows=[],
+                inserted_file_ids=[],
+                proposed_insert_count=proposed_insert_count,
+                inserted_count=0,
+                skipped_existing_count=0,
+                database_written=False,
+                processing_capped=bool(preview.get("scan_capped")),
+                discovery_complete=not bool(preview.get("scan_capped"))
+                and not bool(preview.get("discovered_count_is_lower_bound")),
+                transaction_ms=0.0,
+                transaction_queries=0,
+                transaction_lookup_queries=0,
+                transaction_insert_queries=0,
+                requested_root_id=normalized.root_id,
+                resolved_root_name=resolved_root_name,
+                root=root,
+                root_defaults=root_defaults,
+                started=started,
+                query_log_started=inspection["query_log_started"],
+                database_written_reason=(
+                    "caller-local TEMP trigger guard blocked registration writes"
+                    if caller_local_trigger_conflict
+                    else "asset identity migration guard blocked registration writes"
+                ),
+                schema_guard=(
+                    {
+                        **schema_guard,
+                        "caller_local_temp_trigger_conflict": True,
+                    }
+                    if caller_local_trigger_conflict
+                    else {
+                        **schema_guard,
+                        "schema_compatible": False,
+                        "asset_identity_migration_required": True,
+                    }
+                ),
+            )
         processing_gap_rows = self._processing_gap_rows(write_result.inserted_file_ids)
         inserted_row_samples = self._sample_inserted_rows(write_result.inserted_rows, write_result.inserted_file_ids, normalized.sample_limit)
         skipped_row_samples = self._sample_skipped_rows(write_result.skipped_existing_rows, normalized.sample_limit)
+        asset_identity_rows = [
+            *write_result.identity_rows,
+            *[
+                {"file_id": row.get("file_id"), "asset_id": row.get("asset_id")}
+                for row in write_result.skipped_existing_rows
+                if row.get("file_id") is not None and row.get("asset_id")
+            ],
+        ]
         registration_conflict_rows = write_result.conflict_rows
         if registration_conflict_rows:
             warnings.append(
@@ -522,6 +615,8 @@ class ControlledFileRegistrationService:
             registration_conflict_count=len(registration_conflict_rows),
             registration_conflict_rows=registration_conflict_rows,
             processing_gap_rows=processing_gap_rows,
+            inserted_asset_ids=write_result.inserted_asset_ids,
+            asset_identity_rows=asset_identity_rows,
         )
 
     def _inspect_scope(self, request: IngestionPreflightRequest) -> dict[str, Any]:
@@ -531,19 +626,108 @@ class ControlledFileRegistrationService:
     def _preflight_complete(self, preview: dict[str, Any]) -> bool:
         return not bool(preview.get("scan_capped")) and not bool(preview.get("discovered_count_is_lower_bound")) and preview.get("would_exceed_threshold") is False and bool(preview.get("missing_assessment_complete"))
 
+    def _workflow_registration_assessment(
+        self,
+        *,
+        root_id: str,
+        rows: list[dict[str, Any]],
+        sample_limit: int,
+    ) -> dict[str, Any]:
+        bounded_sample_limit = max(1, int(sample_limit))
+        resolver = WorkflowPolicyResolver(self.config)
+        if not resolver.configured:
+            return {
+                "configured": False,
+                "policy_mode": "legacy_explicit_registration",
+                "evaluated_new_row_count": len(rows),
+                "explicit_registration_allowed": True,
+                "automatic_discovery_allowed": False,
+                "blocked_count": 0,
+                "blocked_reasons": [],
+                "blocked_reason_samples": [],
+                "rows": [],
+                "sample_limit": bounded_sample_limit,
+                "samples_truncated": False,
+            }
+
+        assessments: list[dict[str, Any]] = []
+        blocked_reason_samples: list[str] = []
+        blocked_count = 0
+        automatic_allowed_count = 0
+        for row in rows:
+            resolution = resolver.resolve(root_id, str(row.get("relative_path") or ""))
+            explicit_allowed = bool(
+                resolution.matched
+                and resolution.management_policy != "excluded"
+                and resolution.registration_policy in {"explicit_promotion", "discovery"}
+            )
+            if resolution.automatic_registration_allowed:
+                automatic_allowed_count += 1
+            reason = None
+            if not explicit_allowed:
+                blocked_count += 1
+                reason = (
+                    f"Workflow policy does not allow explicit registration for "
+                    f"{row.get('relative_path')!r}: stage status={resolution.status}, "
+                    f"management={resolution.management_policy}, "
+                    f"registration={resolution.registration_policy}."
+                )
+                if len(blocked_reason_samples) < bounded_sample_limit:
+                    blocked_reason_samples.append(reason)
+            if len(assessments) < bounded_sample_limit:
+                assessments.append(
+                    {
+                        "relative_path": row.get("relative_path"),
+                        "stage": resolution.to_dict(),
+                        "explicit_registration_allowed": explicit_allowed,
+                        "reason": reason,
+                    }
+                )
+        blocked_reasons = (
+            [
+                f"Workflow policy blocked explicit registration for "
+                f"{blocked_count} proposed row(s)."
+            ]
+            if blocked_count
+            else []
+        )
+        return {
+            "configured": True,
+            "policy_mode": "configured_workflow",
+            "evaluated_new_row_count": len(rows),
+            "explicit_registration_allowed": blocked_count == 0,
+            "automatic_discovery_allowed": bool(rows)
+            and automatic_allowed_count == len(rows),
+            "automatic_discovery_allowed_count": automatic_allowed_count,
+            "blocked_count": blocked_count,
+            "blocked_reasons": blocked_reasons,
+            "blocked_reason_samples": blocked_reason_samples,
+            "rows": assessments,
+            "sample_limit": bounded_sample_limit,
+            "samples_truncated": len(rows) > len(assessments)
+            or blocked_count > len(blocked_reason_samples),
+        }
+
     def _registration_db_path(self) -> Path:
         return self.db.db_path
 
     def _schema_guard(self) -> dict[str, Any]:
         if not self.db.table_exists("files"):
+            identity_plan = plan_asset_identity_backfill(self.db)
             return {
                 "schema_compatible": False,
+                "files_schema_compatible": False,
                 "missing_required_columns": list(REGISTRATION_SCHEMA_REQUIRED_COLUMNS),
                 "incompatible_columns": [{"column": "files", "reason": "files table is missing"}],
                 "file_id_generation_supported": False,
+                "asset_identity_schema_ready": bool(identity_plan.get("schema_ready")),
+                "asset_identity_backfill_required": bool(identity_plan.get("backfill_required")),
+                "asset_identity_migration_required": True,
+                "asset_identity_plan": identity_plan,
             }
         table_row = self.db.fetch_one("SELECT sql FROM sqlite_schema WHERE type='table' AND name='files'")
         columns = self.db.fetch_all("PRAGMA table_info(files)")
+        indexes = self.db.fetch_all("PRAGMA index_list(files)")
         column_map = {str(row.get("name")): row for row in columns}
         missing_required_columns = [name for name in REGISTRATION_SCHEMA_REQUIRED_COLUMNS if name not in column_map]
         incompatible_columns: list[dict[str, Any]] = []
@@ -567,20 +751,32 @@ class ControlledFileRegistrationService:
             and str(file_id_row.get("type") or "").upper() == "INTEGER"
             and int(file_id_row.get("pk") or 0) == 1
             and "WITHOUT ROWID" not in str(table_row.get("sql") or "").upper()
+            and not any(
+                str(index.get("origin") or "").lower() == "pk"
+                for index in indexes
+            )
         )
         if not file_id_generation_supported:
             incompatible_columns.append(
                 {
                     "column": "file_id",
-                    "reason": "file_id must remain an INTEGER PRIMARY KEY rowid column with implicit generation support",
+                    "reason": "file_id must remain the sole INTEGER PRIMARY KEY true rowid alias with implicit generation support",
                 }
             )
-        schema_compatible = not missing_required_columns and not incompatible_columns
+        files_schema_compatible = not missing_required_columns and not incompatible_columns
+        identity_plan = plan_asset_identity_backfill(self.db)
+        asset_identity_migration_required = bool(identity_plan.get("backfill_required"))
+        schema_compatible = files_schema_compatible and not asset_identity_migration_required
         return {
             "schema_compatible": schema_compatible,
+            "files_schema_compatible": files_schema_compatible,
             "missing_required_columns": missing_required_columns,
             "incompatible_columns": incompatible_columns,
             "file_id_generation_supported": file_id_generation_supported,
+            "asset_identity_schema_ready": bool(identity_plan.get("schema_ready")),
+            "asset_identity_backfill_required": bool(identity_plan.get("backfill_required")),
+            "asset_identity_migration_required": asset_identity_migration_required,
+            "asset_identity_plan": identity_plan,
         }
 
     def _revalidate_filesystem_rows(
@@ -833,7 +1029,21 @@ class ControlledFileRegistrationService:
         for file_id, row in zip(inserted_file_ids, rows, strict=False):
             if len(sample) >= sample_limit:
                 break
-            sample.append({"file_id": file_id, "path": row.get("path"), "display_path": display_path(row.get("root_name"), row.get("relative_path"), row.get("path")), "relative_path": row.get("relative_path"), "filename": row.get("filename"), "size_bytes": row.get("size_bytes")})
+            sample.append(
+                {
+                    "file_id": file_id,
+                    "asset_id": row.get("asset_id"),
+                    "path": row.get("path"),
+                    "display_path": display_path(
+                        row.get("root_name"),
+                        row.get("relative_path"),
+                        row.get("path"),
+                    ),
+                    "relative_path": row.get("relative_path"),
+                    "filename": row.get("filename"),
+                    "size_bytes": row.get("size_bytes"),
+                }
+            )
         return sample
 
     def _sample_skipped_rows(self, skipped_rows: list[dict[str, Any]], sample_limit: int) -> list[dict[str, Any]]:
@@ -842,6 +1052,7 @@ class ControlledFileRegistrationService:
             sample.append(
                 {
                     "file_id": row.get("file_id"),
+                    "asset_id": row.get("asset_id"),
                     "path": row.get("path"),
                     "display_path": display_path(row.get("root_name"), row.get("relative_path"), row.get("path")),
                     "relative_path": row.get("relative_path"),
@@ -850,6 +1061,45 @@ class ControlledFileRegistrationService:
                 }
             )
         return sample
+
+    def _existing_identity_rows(self, retained_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        existing_rows = [
+            row
+            for row in retained_rows
+            if row.get("existing_file_id") is not None
+            and row.get("classification") == "unchanged"
+        ]
+        identities = read_asset_identities(
+            self.db,
+            [int(row["existing_file_id"]) for row in existing_rows],
+        )
+        result: list[dict[str, Any]] = []
+        for row in sorted(existing_rows, key=lambda item: int(item["existing_file_id"])):
+            file_id = int(row["existing_file_id"])
+            asset_id = identities.get(file_id)
+            if asset_id is None:
+                continue
+            result.append(
+                {
+                    "file_id": file_id,
+                    "asset_id": asset_id,
+                    "path": row.get("path"),
+                    "display_path": row.get("display_path"),
+                    "relative_path": row.get("relative_path"),
+                    "filename": row.get("filename"),
+                    "size_bytes": row.get("size_bytes"),
+                    "classification": row.get("classification"),
+                    "reason": row.get("reason"),
+                }
+            )
+        return result
+
+    def _sample_rows_with_asset_ids(
+        self,
+        rows: list[dict[str, Any]],
+        sample_limit: int,
+    ) -> list[dict[str, Any]]:
+        return [dict(row) for row in rows[:sample_limit]]
 
     def _result_payload(
         self,
@@ -895,6 +1145,8 @@ class ControlledFileRegistrationService:
         registration_conflict_count: int = 0,
         registration_conflict_rows: list[dict[str, Any]] | None = None,
         processing_gap_rows: list[dict[str, Any]] | None = None,
+        inserted_asset_ids: list[str] | None = None,
+        asset_identity_rows: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         result = dict(preview)
         result.update(
@@ -927,6 +1179,10 @@ class ControlledFileRegistrationService:
                 "inserted_count": inserted_count,
                 "skipped_existing_count": skipped_existing_count,
                 "inserted_file_ids": inserted_file_ids,
+                "inserted_asset_ids": inserted_asset_ids or [],
+                "asset_identity_rows": asset_identity_rows or [],
+                "asset_identity_assignment_count": len(inserted_asset_ids or []),
+                "legacy_file_ids_preserved": True,
                 "proposed_rows": proposed_rows,
                 "inserted_rows": inserted_rows,
                 "skipped_rows": skipped_rows,
@@ -969,6 +1225,30 @@ class ControlledFileRegistrationService:
                 "missing_required_columns": [] if schema_guard is None else schema_guard.get("missing_required_columns", []),
                 "incompatible_columns": [] if schema_guard is None else schema_guard.get("incompatible_columns", []),
                 "file_id_generation_supported": None if schema_guard is None else schema_guard.get("file_id_generation_supported"),
+                "files_schema_compatible": None
+                if schema_guard is None
+                else schema_guard.get("files_schema_compatible"),
+                "asset_identity_schema_ready": None
+                if schema_guard is None
+                else schema_guard.get("asset_identity_schema_ready"),
+                "asset_identity_backfill_required": None
+                if schema_guard is None
+                else schema_guard.get("asset_identity_backfill_required"),
+                "asset_identity_migration_required": None
+                if schema_guard is None
+                else schema_guard.get("asset_identity_migration_required"),
+                "caller_local_temp_trigger_conflict": False
+                if schema_guard is None
+                else bool(
+                    schema_guard.get(
+                        "caller_local_temp_trigger_conflict",
+                        False,
+                    )
+                ),
+                "asset_identity_schema_label": "asset_identity.v1",
+                "asset_identity_plan": None
+                if schema_guard is None
+                else schema_guard.get("asset_identity_plan"),
                 "filesystem_skipped_changed_count": filesystem_skipped_changed_count,
                 "filesystem_skipped_missing_count": filesystem_skipped_missing_count,
                 "filesystem_conflict_count": filesystem_conflict_count,

@@ -16,6 +16,10 @@ from unittest import mock
 from fastapi.testclient import TestClient
 
 from library_manager.api.writer_app import ACKNOWLEDGEMENT_ENV_VAR, ACKNOWLEDGEMENT_VALUE, create_app
+from library_manager.asset_identity import (
+    insert_asset_identity,
+    install_asset_identity_schema,
+)
 from library_manager.config import AppConfig
 from library_manager.db.controlled_writer import ControlledExactHashWriter, ControlledSQLiteWriter
 from library_manager.db.readonly import ReadOnlySQLite
@@ -40,6 +44,7 @@ class IngestionHashPersistenceTests(unittest.TestCase):
         self.many_root.mkdir(parents=True)
         self.db_path = self.repo_root / "fixture.sqlite"
         shutil.copy2(FIXTURE, self.db_path)
+        self._install_and_backfill_asset_identities()
         self.config_path = self.repo_root / "config.json"
         self.previous_config = os.environ.get("LIBRARY_MANAGER_CONFIG")
         self.previous_root = os.environ.get("LIBRARY_MANAGER_SCRIPTS_ROOT")
@@ -806,6 +811,34 @@ class IngestionHashPersistenceTests(unittest.TestCase):
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_asset_hashes_lookup ON asset_hashes(hash_algorithm, content_hash, status)"
             )
+            conn.commit()
+
+    def _install_and_backfill_asset_identities(self) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS "
+                "uq_test_files_path_binary ON files(path COLLATE BINARY)"
+            )
+            install_asset_identity_schema(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            file_ids = [
+                int(row[0])
+                for row in conn.execute(
+                    """
+                    SELECT f.file_id
+                    FROM files AS f
+                    LEFT JOIN asset_identities AS ai ON ai.file_id = f.file_id
+                    WHERE ai.file_id IS NULL
+                    ORDER BY f.file_id
+                    """
+                ).fetchall()
+            ]
+            for file_id in file_ids:
+                insert_asset_identity(
+                    conn,
+                    file_id,
+                    assignment_source="synthetic_hash_test_backfill",
+                )
             conn.commit()
 
     def _insert_hash_row(self, file_id: int, content_hash: str, *, status: str) -> None:
