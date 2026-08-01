@@ -30,7 +30,7 @@ from tools.preflight_relocation import main as preflight_cli
 class RelocationPreflightTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.repo_root = Path(self.tmp.name)
+        self.repo_root = Path(self.tmp.name).resolve()
         self.library_root = self.repo_root / "library"
         self.library_root.mkdir()
         self.working_sets = self.library_root

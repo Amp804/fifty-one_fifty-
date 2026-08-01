@@ -17,6 +17,13 @@ from library_manager.asset_identity import (
     require_asset_identity_write_ready,
 )
 from library_manager.image_io.formats import is_image_extension
+from library_manager.path_identity import (
+    PathIdentityError,
+    canonical_absolute_path_key,
+    canonicalize_relative_path,
+    join_root_relative,
+    path_is_equal_or_beneath,
+)
 
 
 WRITE_RECHECK_BATCH_SIZE = 300
@@ -478,10 +485,6 @@ class ControlledExactHashWriter:
                         payload["reason"] = "The stored legacy path changed between preview and transaction."
                         conflict_rows.append(payload)
                         continue
-                    if self._normalize_path(existing_file.get("relative_path")) != self._normalize_path(payload.get("hashed_relative_path")):
-                        payload["reason"] = "The file-relative path changed between preview and transaction."
-                        conflict_rows.append(payload)
-                        continue
                     if not self._relative_path_in_scope(existing_file.get("relative_path"), scope):
                         payload["reason"] = "The file is outside the requested root-relative scope."
                         conflict_rows.append(payload)
@@ -490,13 +493,21 @@ class ControlledExactHashWriter:
                         payload["reason"] = "The registered file row is not stable enough for exact hash persistence."
                         conflict_rows.append(payload)
                         continue
-                    current_path = Path(str(payload.get("hashed_path") or ""))
-                    snapshot_root = Path(str(payload["resolved_filesystem_root"]))
+                    try:
+                        current_path = self._authoritative_current_path(
+                            Path(root_real),
+                            existing_file,
+                            payload,
+                        )
+                    except (OSError, RuntimeError, ValueError, PathIdentityError):
+                        payload["reason"] = "Preview current-location evidence disagrees with the authoritative transaction location."
+                        conflict_rows.append(payload)
+                        continue
                     if not self._revalidate_current_file(
                         current_path,
                         existing_file,
                         payload,
-                        root_real=snapshot_root,
+                        root_real=Path(root_real),
                     ):
                         payload["reason"] = "The file changed or became unavailable during hash persistence recheck."
                         conflict_rows.append(payload)
@@ -656,6 +667,31 @@ class ControlledExactHashWriter:
             return False
         return True
 
+    def _authoritative_current_path(
+        self,
+        root_real: Path,
+        row: dict[str, Any],
+        snapshot: dict[str, Any],
+    ) -> Path:
+        if not root_real.is_absolute():
+            raise ValueError("The authoritative root must be absolute.")
+        stored_relative = canonicalize_relative_path(row.get("relative_path"))
+        preview_relative = canonicalize_relative_path(snapshot.get("hashed_relative_path"))
+        if stored_relative.identity_key != preview_relative.identity_key:
+            raise ValueError("The preview relative path changed before the transaction.")
+
+        expected_path = join_root_relative(root_real, stored_relative.canonical_path)
+        if not path_is_equal_or_beneath(expected_path, root_real):
+            raise ValueError("The transaction-derived path escapes the authoritative root.")
+
+        preview_root = Path(str(snapshot.get("resolved_filesystem_root") or ""))
+        preview_path = Path(str(snapshot.get("hashed_path") or ""))
+        if canonical_absolute_path_key(preview_root) != canonical_absolute_path_key(root_real):
+            raise ValueError("The preview root is not the authoritative root.")
+        if canonical_absolute_path_key(preview_path) != canonical_absolute_path_key(expected_path):
+            raise ValueError("The preview path is not the transaction-derived path.")
+        return expected_path
+
     def _revalidate_current_file(
         self,
         path: Path,
@@ -665,29 +701,40 @@ class ControlledExactHashWriter:
         root_real: Path | None = None,
     ) -> bool:
         try:
-            if not path.exists() or path.is_symlink():
+            if root_real is None or not root_real.is_absolute():
                 return False
-            if not path.is_file():
+            root_before = os.lstat(root_real)
+            if _is_reparse_stat(root_before) or not stat.S_ISDIR(root_before.st_mode):
                 return False
-            if root_real is not None:
-                root_details = os.lstat(root_real)
-                if _is_reparse_stat(root_details) or not stat.S_ISDIR(root_details.st_mode):
+            resolved_root = root_real.resolve(strict=True)
+            if canonical_absolute_path_key(resolved_root) != canonical_absolute_path_key(root_real):
+                return False
+            if not path_is_equal_or_beneath(path, root_real):
+                return False
+            relative_parts = path.relative_to(root_real).parts
+            current = root_real
+            file_before = root_before
+            for index, part in enumerate(relative_parts):
+                current = current / part
+                file_before = os.lstat(current)
+                if _is_reparse_stat(file_before):
                     return False
-                try:
-                    path.resolve(strict=True).relative_to(root_real)
-                except (OSError, ValueError):
+                if index < len(relative_parts) - 1 and not stat.S_ISDIR(file_before.st_mode):
                     return False
-                relative_parts = path.relative_to(root_real).parts
-                current = root_real
-                for index, part in enumerate(relative_parts):
-                    current = current / part
-                    details = os.lstat(current)
-                    if _is_reparse_stat(details):
-                        return False
-                    if index < len(relative_parts) - 1 and not stat.S_ISDIR(details.st_mode):
-                        return False
-            current_stat = path.stat()
-        except OSError:
+            if not stat.S_ISREG(file_before.st_mode):
+                return False
+            resolved_path = path.resolve(strict=True)
+            if not path_is_equal_or_beneath(resolved_path, root_real):
+                return False
+            if canonical_absolute_path_key(resolved_path) != canonical_absolute_path_key(path):
+                return False
+            root_after = os.lstat(root_real)
+            current_stat = os.lstat(path)
+            if _is_reparse_stat(root_after) or not _same_stat(root_before, root_after):
+                return False
+            if _is_reparse_stat(current_stat) or not _same_stat(file_before, current_stat):
+                return False
+        except (OSError, RuntimeError, ValueError, PathIdentityError):
             return False
         expected_size = snapshot.get("hashed_size_bytes", row.get("size_bytes"))
         expected_mtime = snapshot.get("hashed_mtime_ns", row.get("mtime_ns"))
@@ -723,3 +770,19 @@ def _is_reparse_stat(details: os.stat_result) -> bool:
     attributes = int(getattr(details, "st_file_attributes", 0) or 0)
     reparse_flag = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400) or 0x400)
     return bool(attributes & reparse_flag)
+
+
+def _same_stat(first: os.stat_result, second: os.stat_result) -> bool:
+    return (
+        int(first.st_dev),
+        int(first.st_ino),
+        int(first.st_mode),
+        int(first.st_size),
+        int(first.st_mtime_ns),
+    ) == (
+        int(second.st_dev),
+        int(second.st_ino),
+        int(second.st_mode),
+        int(second.st_size),
+        int(second.st_mtime_ns),
+    )

@@ -28,7 +28,7 @@ FIXTURE = Path(__file__).resolve().parent / "fixtures" / "synthetic_library_fixt
 class LLMSearchPreviewTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.temp_root = Path(self.tmp.name)
+        self.temp_root = Path(self.tmp.name).resolve()
         self.db_path = self.temp_root / "fixture.sqlite"
         shutil.copy2(FIXTURE, self.db_path)
         self.reports_root = self.temp_root / "reports"

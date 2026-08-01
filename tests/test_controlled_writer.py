@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import closing
 import hashlib
+import os
 import shutil
 import sqlite3
 import tempfile
@@ -53,7 +54,7 @@ def _install_and_backfill_test_identities(db_path: Path) -> None:
 class ControlledSQLiteWriterTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.repo_root = Path(self.tmp.name)
+        self.repo_root = Path(self.tmp.name).resolve()
         self.root = self.repo_root / "writer_root"
         self.root.mkdir()
         self.db_path = self.repo_root / "fixture.sqlite"
@@ -394,7 +395,7 @@ class ControlledSQLiteWriterTests(unittest.TestCase):
 class ControlledExactHashWriterTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.repo_root = Path(self.tmp.name)
+        self.repo_root = Path(self.tmp.name).resolve()
         self.root = self.repo_root / "writer_root"
         self.batch_root = self.root / "batch"
         self.batch_root.mkdir(parents=True)
@@ -429,6 +430,44 @@ class ControlledExactHashWriterTests(unittest.TestCase):
         self.assertGreaterEqual(first.lookup_ms, 0.0)
         self.assertGreaterEqual(first.insert_ms, 0.0)
         self.assertGreater(first.transaction_ms, 0.0)
+
+    def test_decoy_root_preview_cannot_select_transaction_file(self) -> None:
+        file_path = self.batch_root / "authoritative.jpg"
+        file_path.write_bytes(b"AAAA")
+        file_id = self._insert_registered_file(
+            file_path,
+            relative_path="batch\\authoritative.jpg",
+        )
+        authoritative_stat = file_path.stat()
+        decoy_root = self.repo_root / "attacker_root"
+        decoy_path = decoy_root / "batch" / "authoritative.jpg"
+        decoy_path.parent.mkdir(parents=True)
+        decoy_path.write_bytes(b"BBBB")
+        os.utime(
+            decoy_path,
+            ns=(authoritative_stat.st_atime_ns, authoritative_stat.st_mtime_ns),
+        )
+        payload = self._hash_payload(
+            file_id,
+            decoy_path,
+            hashlib.sha256(decoy_path.read_bytes()).hexdigest(),
+            relative_path="batch\\authoritative.jpg",
+        )
+        payload["path"] = str(file_path)
+        payload["legacy_path"] = str(file_path)
+        payload["resolved_filesystem_root"] = str(decoy_root)
+
+        result = ControlledExactHashWriter(self.db_path).apply_sha256_hashes(
+            "writer_root",
+            "batch",
+            self.root.resolve(),
+            [payload],
+        )
+
+        self.assertEqual(result.inserted_count, 0)
+        self.assertEqual(result.conflict_count, 1)
+        self.assertIn("authoritative transaction location", result.conflict_rows[0]["reason"])
+        self.assertEqual(self._hash_row_count(file_id), 0)
 
     def test_conflicting_existing_hash_blocks_the_transaction(self) -> None:
         file_path = self.batch_root / "conflict.jpg"

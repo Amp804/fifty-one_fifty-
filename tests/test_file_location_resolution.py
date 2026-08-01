@@ -1,10 +1,10 @@
 from __future__ import annotations
 
+import ast
 from contextlib import closing
 import hashlib
 import os
 from pathlib import Path
-import re
 import sqlite3
 import tempfile
 import unittest
@@ -32,7 +32,7 @@ from library_manager.search_export import SearchThumbnailOptions, attach_search_
 class CurrentFileLocationResolverTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.base = Path(self.tmp.name)
+        self.base = Path(self.tmp.name).resolve()
         self.legacy_root = self.base / "legacy_G_equivalent"
         self.current_root = self.base / "configured_K_equivalent"
         self.relative = Path("folder") / "nested" / "image.png"
@@ -174,6 +174,92 @@ class CurrentFileLocationResolverTests(unittest.TestCase):
             CurrentFileLocationResolver(ReadOnlySQLite(self.db_path), self.config).resolve_file_id(1)
         self.assertEqual(caught.exception.code, "ambiguous_relative_path")
 
+    def test_all_accepted_separator_and_dot_aliases_fail_for_either_row(self) -> None:
+        aliases = (
+            r"folder\nested\image.png",
+            r"folder\\nested\image.png",
+            r"folder/nested\image.png",
+            r"folder\.\nested\image.png",
+            r".\folder///nested\\image.png",
+            r"folder\/\.//nested\\\image.png",
+        )
+        for alias in aliases[1:]:
+            with self.subTest(alias=alias):
+                with closing(sqlite3.connect(self.db_path)) as conn:
+                    conn.execute("DELETE FROM files WHERE file_id=2")
+                    conn.execute(
+                        "UPDATE files SET relative_path=? WHERE file_id=1",
+                        (aliases[0],),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO files(file_id, path, root_name, relative_path, filename, extension)
+                        VALUES (2, ?, 'ig', ?, 'image.png', '.png')
+                        """,
+                        (str(self.legacy_root / f"alias-{len(alias)}.png"), alias),
+                    )
+                    conn.commit()
+                for file_id in (1, 2):
+                    with self.subTest(alias=alias, file_id=file_id):
+                        with self.assertRaises(CurrentFileLocationError) as caught:
+                            CurrentFileLocationResolver(
+                                ReadOnlySQLite(self.db_path),
+                                self.config,
+                            ).resolve_file_id(file_id)
+                        self.assertEqual(caught.exception.code, "ambiguous_relative_path")
+
+    def test_root_collision_index_scans_each_root_once_and_file_lookup_uses_primary_key(self) -> None:
+        resolver = CurrentFileLocationResolver(self.db, self.config)
+        resolver.resolve_file_id(1)
+        resolver.resolve_file_id(1)
+        root_scans = [
+            entry
+            for entry in self.db.query_log
+            if "SELECT file_id, relative_path" in entry.sql
+            and "WHERE root_name = ?" in entry.sql
+        ]
+        self.assertEqual(len(root_scans), 1)
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            plan = conn.execute(
+                "EXPLAIN QUERY PLAN SELECT file_id, root_name, relative_path FROM files WHERE file_id = ?",
+                (1,),
+            ).fetchall()
+            root_plan = conn.execute(
+                "EXPLAIN QUERY PLAN SELECT file_id, relative_path FROM files WHERE root_name = ?",
+                ("ig",),
+            ).fetchall()
+        self.assertTrue(any("INTEGER PRIMARY KEY" in str(row).upper() for row in plan))
+        self.assertTrue(any("SCAN FILES" in str(row).upper() for row in root_plan))
+
+    @unittest.skipUnless(os.name == "nt", "Windows 8.3 aliases are Windows-specific")
+    def test_windows_short_name_root_alias_remains_blocked(self) -> None:
+        import ctypes
+
+        buffer = ctypes.create_unicode_buffer(32768)
+        length = ctypes.windll.kernel32.GetShortPathNameW(
+            str(self.current_root),
+            buffer,
+            len(buffer),
+        )
+        if not length or length >= len(buffer):
+            self.skipTest("A Windows short-name spelling is unavailable")
+        short_root = Path(buffer.value)
+        if os.path.normcase(str(short_root)) == os.path.normcase(str(self.current_root)):
+            self.skipTest("The fixture volume did not produce a distinct 8.3 spelling")
+        short_config = self._config(
+            [
+                LibraryRootConfig(
+                    root_id="ig-current",
+                    root_name="Instagram current",
+                    database_root_name="ig",
+                    path=short_root,
+                )
+            ]
+        )
+        with self.assertRaises(CurrentFileLocationError) as caught:
+            CurrentFileLocationResolver(self.db, short_config).resolve_file_id(1)
+        self.assertEqual(caught.exception.code, "filesystem_root_alias")
+
     def test_missing_and_ambiguous_root_identity_fail_closed(self) -> None:
         with self.assertRaises(CurrentFileLocationError) as missing:
             CurrentFileLocationResolver(
@@ -309,39 +395,70 @@ class LegacyPathReadBoundaryGuardTests(unittest.TestCase):
             "src/library_manager/image_io/broken_files.py": "location_resolver.resolve",
             "src/library_manager/relocation_preflight.py": "file_location_resolver.resolve",
             "src/library_manager/ingestion_hash_persistence.py": "file_location_resolver.resolve",
-            "src/library_manager/db/controlled_writer.py": 'payload.get("hashed_path")',
+            "src/library_manager/db/controlled_writer.py": "current_path = self._authoritative_current_path(",
         }
         for relative, marker in required_markers.items():
             with self.subTest(relative=relative):
                 source = (repo / relative).read_text(encoding="utf-8")
                 self.assertIn(marker, source)
 
-        direct_legacy_read_patterns = (
-            re.compile(r"Path\(str\([^\n]*(?:get\([\"'](?:path|absolute_path)[\"']|\[[\"'](?:path|absolute_path)[\"'])"),
-            re.compile(r"Image\.open\([^\n]*(?:get\([\"'](?:path|absolute_path)[\"']|\[[\"'](?:path|absolute_path)[\"'])"),
-            re.compile(r"classify_file\([^\n]*(?:get\([\"'](?:path|absolute_path)[\"']|\[[\"'](?:path|absolute_path)[\"'])"),
-        )
-        reviewed_non_legacy_path_uses = {
-            # Operational configuration parsing; this is not a files.path row.
-            "src/library_manager/config.py",
-            # Pre-registration discovery candidates, not registered database rows.
-            "src/library_manager/ingestion_preflight.py",
-            "src/library_manager/ingestion_registration.py",
-            # A newly generated report thumbnail path, not a source-image path.
-            "src/library_manager/llm_search_preview.py",
+        reviewed_non_legacy_expressions = {
+            ("src/library_manager/config.py", 'Path(str(item["path"]))'),
+            ("src/library_manager/ingestion_preflight.py", 'Path(row["path"])'),
+            ("src/library_manager/ingestion_preflight.py", 'Path(str(row["path"]))'),
+            ("src/library_manager/ingestion_registration.py", 'Path(str(row.get("path") or ""))'),
+            ("src/library_manager/llm_search_preview.py", 'Path(str(thumbnail["path"]))'),
         }
         violations: list[str] = []
-        for path in sorted((repo / "src" / "library_manager").rglob("*.py")):
-            source = path.read_text(encoding="utf-8")
-            if any(pattern.search(source) for pattern in direct_legacy_read_patterns):
+        observed_reviewed: set[tuple[str, str]] = set()
+        source_roots = (repo / "src" / "library_manager", repo / "tools")
+        for source_root in source_roots:
+            for path in sorted(source_root.rglob("*.py")):
                 relative = path.relative_to(repo).as_posix()
-                if relative not in reviewed_non_legacy_path_uses:
-                    violations.append(relative)
+                source = path.read_text(encoding="utf-8")
+                tree = ast.parse(source, filename=str(path))
+                for node in ast.walk(tree):
+                    if not isinstance(node, ast.Call) or not _legacy_path_call(node):
+                        continue
+                    expression = ast.get_source_segment(source, node) or ""
+                    reviewed = (relative, expression)
+                    if reviewed in reviewed_non_legacy_expressions:
+                        observed_reviewed.add(reviewed)
+                    else:
+                        violations.append(f"{relative}:{node.lineno}: {expression}")
+        self.assertEqual(
+            observed_reviewed,
+            reviewed_non_legacy_expressions,
+            "The expression-level allowlist must remain exact and fully exercised.",
+        )
         self.assertEqual(violations, [], "Direct legacy-path filesystem reads require reviewed allowlisting")
+
+        writer_source = (repo / "src/library_manager/db/controlled_writer.py").read_text(encoding="utf-8")
+        self.assertIn(
+            "join_root_relative(root_real, stored_relative.canonical_path)",
+            writer_source,
+        )
+        self.assertNotIn('current_path = Path(str(payload.get("hashed_path")', writer_source)
+        self.assertNotIn('root_real=Path(str(payload.get("resolved_filesystem_root")', writer_source)
 
 
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _legacy_path_call(node: ast.Call) -> bool:
+    if isinstance(node.func, ast.Name):
+        call_name = node.func.id
+    elif isinstance(node.func, ast.Attribute):
+        call_name = node.func.attr
+    else:
+        return False
+    if call_name not in {"Path", "open", "classify_file"}:
+        return False
+    for descendant in ast.walk(node):
+        if isinstance(descendant, ast.Constant) and descendant.value in {"path", "absolute_path"}:
+            return True
+    return False
 
 
 if __name__ == "__main__":

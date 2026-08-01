@@ -49,15 +49,16 @@ FIXTURE = Path(__file__).resolve().parent / "fixtures" / "synthetic_library_fixt
 class SearchExecutionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.db_path = Path(self.tmp.name) / "fixture.sqlite"
+        self.temp_root = Path(self.tmp.name).resolve()
+        self.db_path = self.temp_root / "fixture.sqlite"
         shutil.copy2(FIXTURE, self.db_path)
         self.configured_roots = {
-            root_id: Path(self.tmp.name) / "configured_roots" / root_id
+            root_id: self.temp_root / "configured_roots" / root_id
             for root_id in ("ig", "decided", "erome2", "erome_new", "big_dataset_good_Copy")
         }
         for root_path in self.configured_roots.values():
             root_path.mkdir(parents=True)
-        self.config_path = Path(self.tmp.name) / "config.json"
+        self.config_path = self.temp_root / "config.json"
         self.config_path.write_text(
             json.dumps(
                 {
@@ -65,7 +66,7 @@ class SearchExecutionTests(unittest.TestCase):
                         "production_path": str(self.db_path),
                         "fixture_path": str(self.db_path),
                     },
-                    "paths": {"reports_dir": str(Path(self.tmp.name) / "reports")},
+                    "paths": {"reports_dir": str(self.temp_root / "reports")},
                     "library_roots": [
                         {
                             "root_id": root_id,

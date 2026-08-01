@@ -15,7 +15,6 @@ from library_manager.path_identity import (
     canonicalize_relative_path,
     join_root_relative,
     path_is_equal_or_beneath,
-    relative_path_query_variants,
 )
 from library_manager.relocation_compare import inspect_comparison_root
 from library_manager.root_resolution import (
@@ -54,6 +53,7 @@ class CurrentFileLocationResolver:
         self.db = db
         self.config = config
         self.root_resolver = LibraryRootResolver(db, config)
+        self._root_identity_indexes: dict[str, dict[str, tuple[int, int]]] = {}
 
     def resolve_file_id(self, file_id: int) -> ResolvedCurrentFileLocation:
         row = self.db.fetch_one(
@@ -203,46 +203,47 @@ class CurrentFileLocationResolver:
         *,
         expected_file_id: int,
     ) -> None:
-        variants = relative_path_query_variants(identity.canonical_path)
-        lengths = sorted({len(value) for value in variants})
-        variant_placeholders = ",".join("?" for _ in variants)
-        length_placeholders = ",".join("?" for _ in lengths)
-        rows = self.db.fetch_all(
-            f"""
+        first_file_id, count = self._root_identity_index(database_root_name).get(
+            identity.identity_key,
+            (expected_file_id, 0),
+        )
+        if count > 1 or (count == 1 and first_file_id != expected_file_id):
+            raise CurrentFileLocationError(
+                "ambiguous_relative_path",
+                "More than one registered file row has the same canonical root-relative identity.",
+            )
+
+    def _root_identity_index(
+        self,
+        database_root_name: str,
+    ) -> dict[str, tuple[int, int]]:
+        cached = self._root_identity_indexes.get(database_root_name)
+        if cached is not None:
+            return cached
+
+        identities: dict[str, tuple[int, int]] = {}
+        rows = self.db.iter_all(
+            """
             SELECT file_id, relative_path
             FROM files
             WHERE root_name = ?
-              AND (
-                    relative_path IN ({variant_placeholders})
-                    OR lower(relative_path) IN ({variant_placeholders})
-                    OR (
-                        length(relative_path) IN ({length_placeholders})
-                        AND relative_path GLOB '*[^ -~]*'
-                    )
-                  )
             ORDER BY file_id
             """,
-            (
-                database_root_name,
-                *variants,
-                *(variant.lower() for variant in variants),
-                *lengths,
-            ),
+            (database_root_name,),
         )
-        conflicting_ids: list[int] = []
         for row in rows:
             try:
                 candidate = canonicalize_relative_path(row.get("relative_path"))
             except PathIdentityError:
                 continue
             candidate_file_id = _file_id(row.get("file_id"))
-            if candidate.identity_key == identity.identity_key and candidate_file_id != expected_file_id:
-                conflicting_ids.append(candidate_file_id)
-        if conflicting_ids:
-            raise CurrentFileLocationError(
-                "ambiguous_relative_path",
-                "More than one registered file row has the same canonical root-relative identity.",
+            first_file_id, count = identities.get(
+                candidate.identity_key,
+                (candidate_file_id, 0),
             )
+            identities[candidate.identity_key] = (first_file_id, count + 1)
+        self._root_identity_indexes[database_root_name] = identities
+        return identities
 
     def _regular_file_details(
         self,

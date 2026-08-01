@@ -36,7 +36,7 @@ FIXTURE = Path(__file__).resolve().parent / "fixtures" / "synthetic_library_fixt
 class IngestionHashPersistenceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.repo_root = Path(self.tmp.name)
+        self.repo_root = Path(self.tmp.name).resolve()
         self.root = self.repo_root / "hash_root"
         self.batch_root = self.root / "batch"
         self.many_root = self.root / "many"
