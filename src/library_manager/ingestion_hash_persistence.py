@@ -13,6 +13,10 @@ from library_manager.db.controlled_writer import ControlledExactHashWriter
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.db.repositories import display_path
 from library_manager.db.sql_scope import literal_relative_scope_query_values
+from library_manager.file_location import (
+    CurrentFileLocationError,
+    CurrentFileLocationResolver,
+)
 from library_manager.ingestion_preflight import (
     DEFAULT_LARGE_SCAN_THRESHOLD,
     _clamp_int,
@@ -84,6 +88,7 @@ class ExactHashPersistenceService:
         self.db = db
         self.config = config or load_config()
         self.root_resolver = LibraryRootResolver(db, self.config)
+        self.file_location_resolver = CurrentFileLocationResolver(db, self.config)
 
     def persist(self, request: IngestionHashPersistenceRequest) -> dict[str, Any]:
         started = perf_counter()
@@ -1050,8 +1055,22 @@ class ExactHashPersistenceService:
                 payload["reason"] = "The registered file is not a supported image type."
                 conflict_rows.append(payload)
                 continue
-            path = Path(str(payload.get("path") or ""))
-            if not self._path_still_valid(path, root_real, payload):
+            try:
+                current_location = self.file_location_resolver.resolve_row(payload)
+            except CurrentFileLocationError as exc:
+                payload["location_resolution_error"] = exc.operator_dict()
+                if exc.code == "missing_file":
+                    payload["status"] = "missing"
+                    payload["reason"] = str(exc)
+                    missing_rows.append(payload)
+                else:
+                    payload["status"] = "unstable"
+                    payload["reason"] = str(exc)
+                    unstable_rows.append(payload)
+                continue
+            path = current_location.path
+            current_root = current_location.filesystem_root
+            if not self._path_still_valid(path, current_root, payload):
                 payload["status"] = "unstable"
                 payload["reason"] = "The file changed, disappeared, or escaped containment during validation."
                 unstable_rows.append(payload)
@@ -1068,8 +1087,10 @@ class ExactHashPersistenceService:
             hashed_count += 1
             bytes_hashed += int(current_stat.st_size)
             payload["hashed_path"] = str(path)
+            payload["legacy_path"] = payload.get("path")
             payload["hashed_relative_path"] = self._normalize_scope(str(payload.get("relative_path") or ""))
             payload["hashed_root_name"] = resolved_root_name
+            payload["resolved_filesystem_root"] = str(current_root)
             payload["hashed_size_bytes"] = int(current_stat.st_size)
             payload["hashed_mtime_ns"] = int(current_stat.st_mtime_ns)
             payload["size_bytes"] = int(current_stat.st_size)

@@ -3,8 +3,10 @@ from __future__ import annotations
 from contextlib import closing
 from datetime import datetime, timezone
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import sqlite3
+import stat
 from time import perf_counter
 from typing import Any, Callable, Sequence
 
@@ -465,8 +467,15 @@ class ControlledExactHashWriter:
                         payload["reason"] = "The file is registered under a different root."
                         conflict_rows.append(payload)
                         continue
-                    if self._normalize_path(existing_file.get("path")) != self._normalize_path(payload.get("hashed_path")):
-                        payload["reason"] = "The file path changed between preview and transaction."
+                    if not all(
+                        str(payload.get(field) or "").strip()
+                        for field in ("legacy_path", "hashed_path", "resolved_filesystem_root")
+                    ):
+                        payload["reason"] = "Current-location hash evidence is incomplete."
+                        conflict_rows.append(payload)
+                        continue
+                    if self._normalize_path(existing_file.get("path")) != self._normalize_path(payload.get("legacy_path")):
+                        payload["reason"] = "The stored legacy path changed between preview and transaction."
                         conflict_rows.append(payload)
                         continue
                     if self._normalize_path(existing_file.get("relative_path")) != self._normalize_path(payload.get("hashed_relative_path")):
@@ -481,8 +490,14 @@ class ControlledExactHashWriter:
                         payload["reason"] = "The registered file row is not stable enough for exact hash persistence."
                         conflict_rows.append(payload)
                         continue
-                    current_path = Path(str(existing_file.get("path") or ""))
-                    if not self._revalidate_current_file(current_path, existing_file, payload, root_real=root_real):
+                    current_path = Path(str(payload.get("hashed_path") or ""))
+                    snapshot_root = Path(str(payload["resolved_filesystem_root"]))
+                    if not self._revalidate_current_file(
+                        current_path,
+                        existing_file,
+                        payload,
+                        root_real=snapshot_root,
+                    ):
                         payload["reason"] = "The file changed or became unavailable during hash persistence recheck."
                         conflict_rows.append(payload)
                         continue
@@ -655,10 +670,22 @@ class ControlledExactHashWriter:
             if not path.is_file():
                 return False
             if root_real is not None:
+                root_details = os.lstat(root_real)
+                if _is_reparse_stat(root_details) or not stat.S_ISDIR(root_details.st_mode):
+                    return False
                 try:
                     path.resolve(strict=True).relative_to(root_real)
                 except (OSError, ValueError):
                     return False
+                relative_parts = path.relative_to(root_real).parts
+                current = root_real
+                for index, part in enumerate(relative_parts):
+                    current = current / part
+                    details = os.lstat(current)
+                    if _is_reparse_stat(details):
+                        return False
+                    if index < len(relative_parts) - 1 and not stat.S_ISDIR(details.st_mode):
+                        return False
             current_stat = path.stat()
         except OSError:
             return False
@@ -688,3 +715,11 @@ def _identity_query_variants(value: str) -> list[str]:
     ]
     variants.extend(variant.casefold() for variant in list(variants))
     return list(dict.fromkeys(variants))
+
+
+def _is_reparse_stat(details: os.stat_result) -> bool:
+    if stat.S_ISLNK(details.st_mode):
+        return True
+    attributes = int(getattr(details, "st_file_attributes", 0) or 0)
+    reparse_flag = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400) or 0x400)
+    return bool(attributes & reparse_flag)

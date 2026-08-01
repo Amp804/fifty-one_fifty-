@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from PIL import Image
@@ -68,7 +70,14 @@ class ReviewArtifactTests(unittest.TestCase):
                 "candidates_scanned": 1,
                 "candidates_returned": 1,
             }
-            enriched = attach_review_artifacts(result, root / "review")
+            location_resolver = mock.Mock()
+            location_resolver.resolve_row.return_value = SimpleNamespace(path=image_path)
+            enriched = attach_review_artifacts(
+                result,
+                root / "review",
+                location_resolver=location_resolver,
+            )
+            self.assertEqual(location_resolver.resolve_row.call_count, 2)
             self.assertTrue(Path(enriched["anchor"]["review_artifacts"]["thumbnail_path"]).exists())
             self.assertTrue(Path(enriched["candidates"][0]["review_artifacts"]["face_crop_path"]).exists())
             html = face_search_result_to_html(enriched)

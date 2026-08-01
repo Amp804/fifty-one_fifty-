@@ -10,6 +10,10 @@ from typing import Any
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from library_manager.db.readonly import ReadOnlySQLite
+from library_manager.file_location import (
+    CurrentFileLocationError,
+    CurrentFileLocationResolver,
+)
 from library_manager.image_io.decode_report import list_decode_failures
 
 
@@ -122,12 +126,34 @@ def signature_name(first: bytes) -> str:
     return "unknown"
 
 
-def classify_decode_failure_rows(rows: list[dict[str, Any]], *, limit: int | None = None) -> list[dict[str, Any]]:
+def classify_decode_failure_rows(
+    rows: list[dict[str, Any]],
+    *,
+    location_resolver: CurrentFileLocationResolver,
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
     out = []
     for row in rows[: limit or len(rows)]:
-        classification = classify_file(row.get("absolute_path") or row.get("path") or "", row.get("extension"))
         payload = dict(row)
-        payload["broken_file_classification"] = classification.to_dict()
+        try:
+            current = location_resolver.resolve_row(row)
+        except CurrentFileLocationError as exc:
+            payload["broken_file_classification"] = {
+                "path": None,
+                "extension": str(row.get("extension") or "").lower(),
+                "size_bytes": None,
+                "category": "current_location_unavailable",
+                "signature": "unknown",
+                "first_bytes_hex": "",
+                "pillow_ok": False,
+                "pillow_error": str(exc),
+                "opencv_ok": None,
+                "opencv_error": None,
+                "notes": [f"Current location resolution failed: {exc.code}."],
+            }
+        else:
+            classification = classify_file(current.path, row.get("extension"))
+            payload["broken_file_classification"] = classification.to_dict()
         out.append(payload)
     return out
 
@@ -144,12 +170,27 @@ def split_shared_and_face_only(rows: list[dict[str, Any]]) -> dict[str, list[dic
     return {"shared_all_core": shared, "face_only": face_only}
 
 
-def write_broken_file_report(db: ReadOnlySQLite, output_dir: Path, *, max_shared: int = 740, max_face_only: int = 10) -> dict[str, Path]:
+def write_broken_file_report(
+    db: ReadOnlySQLite,
+    output_dir: Path,
+    *,
+    location_resolver: CurrentFileLocationResolver,
+    max_shared: int = 740,
+    max_face_only: int = 10,
+) -> dict[str, Path]:
     output_dir.mkdir(parents=True, exist_ok=True)
     rows = list_decode_failures(db)
     split = split_shared_and_face_only(rows)
-    shared = classify_decode_failure_rows(split["shared_all_core"], limit=max_shared)
-    face_only = classify_decode_failure_rows(split["face_only"], limit=max_face_only)
+    shared = classify_decode_failure_rows(
+        split["shared_all_core"],
+        location_resolver=location_resolver,
+        limit=max_shared,
+    )
+    face_only = classify_decode_failure_rows(
+        split["face_only"],
+        location_resolver=location_resolver,
+        limit=max_face_only,
+    )
     summary = summarize_classifications(shared, face_only)
     json_path = output_dir / "broken_file_classification.json"
     md_path = output_dir / "broken_file_classification.md"

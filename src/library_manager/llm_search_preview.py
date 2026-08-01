@@ -15,7 +15,9 @@ import time
 from typing import Any, Callable, Mapping
 from urllib.parse import urlparse
 
+from library_manager.config import AppConfig, load_config
 from library_manager.db.readonly import ReadOnlySQLite
+from library_manager.file_location import CurrentFileLocationResolver
 from library_manager.search_export import (
     SearchThumbnailOptions,
     attach_search_thumbnails,
@@ -99,6 +101,7 @@ class SearchPreviewStore:
         raw_result: Mapping[str, Any],
         projected_result: Mapping[str, Any],
         base_url: str,
+        config: AppConfig | None = None,
     ) -> dict[str, Any]:
         base = validate_loopback_base_url(base_url)
         self.cleanup_expired()
@@ -142,7 +145,8 @@ class SearchPreviewStore:
         raw_file_ids = [_validated_file_id(row) for row in raw_rows]
         if raw_file_ids != resolved_ids:
             return response
-        source_paths = _source_paths_by_file_id(db, resolved_ids)
+        source_rows = _source_rows_by_file_id(db, resolved_ids)
+        location_resolver = CurrentFileLocationResolver(db, config or load_config())
 
         preview_id = secrets.token_hex(24)
         preview_dir = self.preview_root / preview_id
@@ -153,7 +157,8 @@ class SearchPreviewStore:
                 projected_result=projected_result,
                 projected_rows=projected_rows,
                 resolved_ids=resolved_ids,
-                source_paths=source_paths,
+                source_rows=source_rows,
+                location_resolver=location_resolver,
             )
         except Exception:
             self._cleanup_directory(preview_dir)
@@ -215,14 +220,16 @@ class SearchPreviewStore:
         projected_result: Mapping[str, Any],
         projected_rows: list[dict[str, Any]],
         resolved_ids: list[int],
-        source_paths: Mapping[int, str],
+        source_rows: Mapping[int, Mapping[str, Any]],
+        location_resolver: CurrentFileLocationResolver,
     ) -> tuple[Path, list[Path | None], int]:
         thumbnail_dir = preview_dir / "thumbnails"
         report_path = preview_dir / "review.html"
         thumbnail_rows = [
             {
                 "file_id": file_id,
-                "path": source_paths.get(file_id),
+                "root_name": (source_rows.get(file_id) or {}).get("root_name"),
+                "relative_path": (source_rows.get(file_id) or {}).get("relative_path"),
                 "metadata": dict(row.get("metadata") or {}),
             }
             for row, file_id in zip(projected_rows, resolved_ids, strict=True)
@@ -243,6 +250,7 @@ class SearchPreviewStore:
             thumbnail_manifest,
             report_path=report_path,
             options=SearchThumbnailOptions(thumbnail_dir=thumbnail_dir),
+            location_resolver=location_resolver,
         )
 
         sanitized_rows: list[dict[str, Any]] = []
@@ -393,20 +401,23 @@ def _validated_file_id(row: Any) -> int | None:
     return value
 
 
-def _source_paths_by_file_id(db: ReadOnlySQLite, file_ids: list[int]) -> dict[int, str]:
+def _source_rows_by_file_id(
+    db: ReadOnlySQLite,
+    file_ids: list[int],
+) -> dict[int, dict[str, Any]]:
     unique_ids = list(dict.fromkeys(file_ids))[:MAX_PREVIEW_RESULTS]
     if not unique_ids:
         return {}
     placeholders = ",".join("?" for _ in unique_ids)
     rows = db.fetch_all(
-        f"SELECT file_id, path FROM files WHERE file_id IN ({placeholders})",
+        f"SELECT file_id, root_name, relative_path FROM files WHERE file_id IN ({placeholders})",
         unique_ids,
         limit=MAX_PREVIEW_RESULTS,
     )
     return {
-        int(row["file_id"]): str(row["path"])
+        int(row["file_id"]): dict(row)
         for row in rows
-        if row.get("file_id") is not None and row.get("path")
+        if row.get("file_id") is not None
     }
 
 

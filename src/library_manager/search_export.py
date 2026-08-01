@@ -12,6 +12,11 @@ from typing import Any
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+from library_manager.file_location import (
+    CurrentFileLocationError,
+    CurrentFileLocationResolver,
+)
+
 
 SEARCH_EXPORT_FORMATS = frozenset({"json", "csv", "html"})
 DEFAULT_THUMBNAIL_SIZE = 256
@@ -176,6 +181,7 @@ def write_search_export(
     include_review_controls: bool = False,
     include_annotation_controls: bool = False,
     review_export_name: str | None = None,
+    location_resolver: CurrentFileLocationResolver | None = None,
 ) -> Path:
     """Write a read-only search export to the explicit output path."""
     normalized_format = output_format.lower()
@@ -200,7 +206,12 @@ def write_search_export(
         _write_csv(path, manifest)
     else:
         if thumbnail_options is not None:
-            manifest = attach_search_thumbnails(manifest, report_path=path, options=thumbnail_options)
+            manifest = attach_search_thumbnails(
+                manifest,
+                report_path=path,
+                options=thumbnail_options,
+                location_resolver=location_resolver,
+            )
         path.write_text(
             search_manifest_to_html(
                 manifest,
@@ -358,6 +369,7 @@ def attach_search_thumbnails(
     *,
     report_path: str | Path,
     options: SearchThumbnailOptions,
+    location_resolver: CurrentFileLocationResolver | None = None,
 ) -> dict[str, Any]:
     """Generate local derivative thumbnails for a manifest and attach relative report links."""
     opts = options.normalized()
@@ -385,7 +397,14 @@ def attach_search_thumbnails(
     results = []
     for index, item in enumerate(enriched.get("results") or [], start=1):
         result_item = dict(item)
-        result_item["thumbnail"] = _thumbnail_for_item(result_item, index, report, thumbnail_dir, opts.size)
+        result_item["thumbnail"] = _thumbnail_for_item(
+            result_item,
+            index,
+            report,
+            thumbnail_dir,
+            opts.size,
+            location_resolver=location_resolver,
+        )
         results.append(result_item)
     enriched["results"] = results
     return enriched
@@ -575,8 +594,9 @@ def _thumbnail_for_item(
     report_path: Path,
     thumbnail_dir: Path,
     size: int,
+    *,
+    location_resolver: CurrentFileLocationResolver | None,
 ) -> dict[str, Any]:
-    source_path = item.get("path")
     thumbnail: dict[str, Any] = {
         "generated": False,
         "source_readonly": True,
@@ -586,13 +606,22 @@ def _thumbnail_for_item(
         "fallback_reason": None,
         "error": None,
     }
-    if not source_path:
-        thumbnail["error"] = "No source path is available for thumbnail generation."
+    if location_resolver is None:
+        thumbnail["error"] = "Current file-location resolution is unavailable."
+        return thumbnail
+
+    try:
+        if item.get("root_name") and item.get("relative_path"):
+            source_path = location_resolver.resolve_row(item).path
+        else:
+            source_path = location_resolver.resolve_file_id(int(item.get("file_id"))).path
+    except (CurrentFileLocationError, TypeError, ValueError) as exc:
+        thumbnail["error"] = f"Current source location is unavailable: {exc}"
         return thumbnail
 
     destination = thumbnail_dir / _thumbnail_filename(item, index)
     try:
-        with Image.open(Path(str(source_path))) as image:
+        with Image.open(source_path) as image:
             image = ImageOps.exif_transpose(image)
             crop, kind, fallback_reason = _thumbnail_source_image(image, item.get("metadata") or {})
             thumb = crop.convert("RGB")

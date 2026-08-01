@@ -211,6 +211,48 @@ class IngestionHashPersistenceTests(unittest.TestCase):
         self.assertEqual(len(result["inserted_hash_ids"]), 1)
         self.assertNotEqual(result["inserted_file_ids"][0], result["inserted_hash_ids"][0])
 
+    def test_legacy_stored_path_is_never_hashed_or_revalidated(self) -> None:
+        file_id = self.file_ids[0]
+        current_path = self.batch_root / "keep.jpg"
+        legacy_path = self.repo_root / "legacy_G_equivalent" / "batch" / "keep.jpg"
+        legacy_path.parent.mkdir(parents=True)
+        legacy_path.write_bytes(b"old!-bytes")
+        self.assertEqual(legacy_path.stat().st_size, current_path.stat().st_size)
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                "UPDATE files SET path = ? WHERE file_id = ?",
+                (str(legacy_path), file_id),
+            )
+            conn.commit()
+
+        opened: list[Path] = []
+        real_open = Path.open
+
+        def recording_open(path: Path, *args, **kwargs):
+            opened.append(Path(path))
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", recording_open):
+            result = self._service().persist(
+                IngestionHashPersistenceRequest(
+                    profile="fixture",
+                    root_id="hash_root",
+                    relative_path="batch",
+                    file_ids=[file_id],
+                    apply=True,
+                    confirmation_token=self.ct,
+                    operation_id="hash-current-location-only",
+                )
+            )
+
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["inserted_count"], 1)
+        self.assertIn(current_path, opened)
+        self.assertNotIn(legacy_path, opened)
+        expected = hashlib.sha256(current_path.read_bytes()).hexdigest()
+        self.assertEqual(self._fetch_hash_row(file_id)["content_hash"], expected)
+        self.assertNotEqual(expected, hashlib.sha256(legacy_path.read_bytes()).hexdigest())
+
     def test_duplicate_content_is_reported_but_permitted(self) -> None:
         first = self._service().persist(
             IngestionHashPersistenceRequest(
