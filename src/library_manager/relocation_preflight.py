@@ -987,14 +987,27 @@ class RelocationService:
             if len(rows) > row_limit:
                 processing_capped = True
                 rows = rows[:row_limit]
+            location_batch = self.file_location_resolver.resolve_file_ids_with_errors(
+                [int(row["file_id"]) for row in rows]
+            )
             for row in rows:
                 filesystem_path: Path | None = None
                 resolution_error: dict[str, str] | None = None
+                file_id = int(row["file_id"])
+                current = location_batch.locations.get(file_id)
+                current_error = location_batch.errors.get(file_id)
                 try:
-                    current = self.file_location_resolver.resolve_row(row)
+                    if current_error is not None:
+                        raise current_error
+                    if current is None:
+                        raise CurrentFileLocationError(
+                            "unknown_file_id",
+                            f"No registered file exists for file_id {file_id}.",
+                        )
                     filesystem_path = current.path
+                    with self.file_location_resolver.open_resolved(current):
+                        readable = bool(os.access(filesystem_path, os.R_OK))
                     exists = True
-                    readable = bool(os.access(filesystem_path, os.R_OK))
                 except CurrentFileLocationError as exc:
                     exists = False
                     readable = False

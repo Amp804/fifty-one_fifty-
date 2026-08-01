@@ -5,6 +5,7 @@ import hashlib
 import os
 import shutil
 import sqlite3
+import stat as stat_module
 import tempfile
 import unittest
 from pathlib import Path
@@ -17,6 +18,7 @@ from library_manager.asset_identity import (
     is_valid_asset_id,
 )
 from library_manager.db.controlled_writer import ControlledExactHashWriter, ControlledSQLiteWriter
+from library_manager.file_location import CurrentFileLocationError
 
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "synthetic_library_fixture.sqlite"
@@ -490,18 +492,115 @@ class ControlledExactHashWriterTests(unittest.TestCase):
         file_id = self._insert_registered_file(file_path, relative_path="batch\\recheck.jpg")
         content_hash = hashlib.sha256(file_path.read_bytes()).hexdigest()
         row = self._hash_payload(file_id, file_path, content_hash, relative_path="batch\\recheck.jpg")
-        original = ControlledExactHashWriter._revalidate_current_file
+        mutated = False
 
-        def mutate_then_recheck(self, path, existing_row, snapshot, *, root_real=None):
-            if path == file_path:
+        def mutate_before_insert(self, stage, requested_file_id, path):
+            nonlocal mutated
+            if stage == "before_transaction_insert" and requested_file_id == file_id and not mutated:
+                mutated = True
                 path.write_bytes(b"recheck-hash-bytes-mutated")
-            return original(self, path, existing_row, snapshot, root_real=root_real)
 
         writer = ControlledExactHashWriter(self.db_path)
-        with mock.patch.object(ControlledExactHashWriter, "_revalidate_current_file", new=mutate_then_recheck):
+        with mock.patch.object(ControlledExactHashWriter, "_verified_read_hook", new=mutate_before_insert):
             result = writer.apply_sha256_hashes("writer_root", "batch", self.root.resolve(), [row])
         self.assertEqual(result.conflict_count, 1)
         self.assertEqual(result.inserted_count, 0)
+        self.assertEqual(self._hash_row_count(file_id), 0)
+
+    def test_same_size_same_mtime_replacement_before_transaction_persists_no_hash(self) -> None:
+        file_path = self.batch_root / "replaced-before.jpg"
+        file_path.write_bytes(b"AAAA")
+        file_id = self._insert_registered_file(file_path, relative_path="batch\\replaced-before.jpg")
+        payload = self._hash_payload(
+            file_id,
+            file_path,
+            hashlib.sha256(b"AAAA").hexdigest(),
+            relative_path="batch\\replaced-before.jpg",
+        )
+        before = file_path.stat()
+        replacement = file_path.with_suffix(".replacement")
+        replacement.write_bytes(b"BBBB")
+        os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+        os.replace(replacement, file_path)
+
+        result = ControlledExactHashWriter(self.db_path).apply_sha256_hashes(
+            "writer_root",
+            "batch",
+            self.root.resolve(),
+            [payload],
+        )
+
+        self.assertEqual(result.inserted_count, 0)
+        self.assertEqual(result.conflict_count, 1)
+        self.assertEqual(self._hash_row_count(file_id), 0)
+
+    def test_replacement_between_transaction_hash_and_insert_rolls_back(self) -> None:
+        file_path = self.batch_root / "replaced-before-insert.jpg"
+        file_path.write_bytes(b"AAAA")
+        file_id = self._insert_registered_file(file_path, relative_path="batch\\replaced-before-insert.jpg")
+        payload = self._hash_payload(
+            file_id,
+            file_path,
+            hashlib.sha256(b"AAAA").hexdigest(),
+            relative_path="batch\\replaced-before-insert.jpg",
+        )
+        replaced = False
+
+        def replace_before_insert(self, stage, requested_file_id, path):
+            nonlocal replaced
+            if stage != "before_transaction_insert" or requested_file_id != file_id or replaced:
+                return
+            replaced = True
+            before = path.stat()
+            replacement = path.with_suffix(".replacement")
+            replacement.write_bytes(b"BBBB")
+            os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+            try:
+                os.replace(replacement, path)
+            except OSError as exc:
+                replacement.unlink(missing_ok=True)
+                raise CurrentFileLocationError(
+                    "replacement_blocked_by_platform",
+                    "The platform denied replacement while the verified descriptor was open.",
+                ) from exc
+
+        with mock.patch.object(ControlledExactHashWriter, "_verified_read_hook", new=replace_before_insert):
+            result = ControlledExactHashWriter(self.db_path).apply_sha256_hashes(
+                "writer_root",
+                "batch",
+                self.root.resolve(),
+                [payload],
+            )
+
+        self.assertEqual(result.inserted_count, 0)
+        self.assertEqual(result.conflict_count, 1)
+        self.assertEqual(self._hash_row_count(file_id), 0)
+
+    def test_verified_read_coordination_failure_rolls_back_without_hash_row(self) -> None:
+        file_path = self.batch_root / "coordination.jpg"
+        file_path.write_bytes(b"coordination")
+        file_id = self._insert_registered_file(file_path, relative_path="batch\\coordination.jpg")
+        payload = self._hash_payload(
+            file_id,
+            file_path,
+            hashlib.sha256(file_path.read_bytes()).hexdigest(),
+            relative_path="batch\\coordination.jpg",
+        )
+
+        def fail_coordination(self, stage, requested_file_id, path):
+            if stage == "before_transaction_insert":
+                raise RuntimeError("fixture coordination failure")
+
+        with mock.patch.object(ControlledExactHashWriter, "_verified_read_hook", new=fail_coordination):
+            result = ControlledExactHashWriter(self.db_path).apply_sha256_hashes(
+                "writer_root",
+                "batch",
+                self.root.resolve(),
+                [payload],
+            )
+
+        self.assertEqual(result.inserted_count, 0)
+        self.assertEqual(result.conflict_count, 1)
         self.assertEqual(self._hash_row_count(file_id), 0)
 
     def test_literal_scope_recheck_rejects_wildcard_prefix_sibling(self) -> None:
@@ -585,6 +684,11 @@ class ControlledExactHashWriterTests(unittest.TestCase):
             "resolved_filesystem_root": str(self.root.resolve()),
             "hashed_size_bytes": stat.st_size,
             "hashed_mtime_ns": stat.st_mtime_ns,
+            "_verified_file_identity": (
+                int(stat.st_dev),
+                int(stat.st_ino),
+                int(stat_module.S_IFMT(stat.st_mode)),
+            ),
             "processed_at": "2026-07-13T00:00:00Z",
             "hash_algorithm": "sha256",
             "content_hash": content_hash,

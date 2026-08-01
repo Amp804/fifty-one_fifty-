@@ -8,6 +8,7 @@ import html
 import json
 import os
 from pathlib import Path
+import tempfile
 from typing import Any
 
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -15,6 +16,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from library_manager.file_location import (
     CurrentFileLocationError,
     CurrentFileLocationResolver,
+    ResolvedCurrentFileLocation,
 )
 
 
@@ -394,6 +396,19 @@ def attach_search_thumbnails(
     )
     enriched["export_safety"] = safety
 
+    locations: dict[int, ResolvedCurrentFileLocation] = {}
+    location_errors: dict[int, CurrentFileLocationError] = {}
+    if location_resolver is not None:
+        file_ids: list[int] = []
+        for item in enriched.get("results") or []:
+            try:
+                file_ids.append(int(item.get("file_id")))
+            except (TypeError, ValueError):
+                continue
+        batch = location_resolver.resolve_file_ids_with_errors(file_ids)
+        locations = dict(batch.locations)
+        location_errors = dict(batch.errors)
+
     results = []
     for index, item in enumerate(enriched.get("results") or [], start=1):
         result_item = dict(item)
@@ -404,6 +419,8 @@ def attach_search_thumbnails(
             thumbnail_dir,
             opts.size,
             location_resolver=location_resolver,
+            resolved_location=locations.get(_optional_file_id(result_item.get("file_id"))),
+            resolution_error=location_errors.get(_optional_file_id(result_item.get("file_id"))),
         )
         results.append(result_item)
     enriched["results"] = results
@@ -596,6 +613,8 @@ def _thumbnail_for_item(
     size: int,
     *,
     location_resolver: CurrentFileLocationResolver | None,
+    resolved_location: ResolvedCurrentFileLocation | None,
+    resolution_error: CurrentFileLocationError | None,
 ) -> dict[str, Any]:
     thumbnail: dict[str, Any] = {
         "generated": False,
@@ -610,23 +629,35 @@ def _thumbnail_for_item(
         thumbnail["error"] = "Current file-location resolution is unavailable."
         return thumbnail
 
-    try:
-        if item.get("root_name") and item.get("relative_path"):
-            source_path = location_resolver.resolve_row(item).path
-        else:
-            source_path = location_resolver.resolve_file_id(int(item.get("file_id"))).path
-    except (CurrentFileLocationError, TypeError, ValueError) as exc:
-        thumbnail["error"] = f"Current source location is unavailable: {exc}"
+    if resolution_error is not None:
+        thumbnail["error"] = f"Current source location is unavailable: {resolution_error}"
+        return thumbnail
+    if resolved_location is None:
+        thumbnail["error"] = "Current source location is unavailable: a valid file_id is required."
         return thumbnail
 
     destination = thumbnail_dir / _thumbnail_filename(item, index)
+    temporary_path: Path | None = None
     try:
-        with Image.open(source_path) as image:
-            image = ImageOps.exif_transpose(image)
-            crop, kind, fallback_reason = _thumbnail_source_image(image, item.get("metadata") or {})
-            thumb = crop.convert("RGB")
-            thumb.thumbnail((size, size))
-            thumb.save(destination, "JPEG", quality=85)
+        with tempfile.NamedTemporaryFile(
+            prefix=f".{destination.name}.",
+            suffix=".tmp",
+            dir=destination.parent,
+            delete=False,
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+        with location_resolver.open_resolved(resolved_location) as verified:
+            with Image.open(verified.handle) as image:
+                image = ImageOps.exif_transpose(image)
+                crop, kind, fallback_reason = _thumbnail_source_image(image, item.get("metadata") or {})
+                thumb = crop.convert("RGB")
+                thumb.thumbnail((size, size))
+                thumb.save(temporary_path, "JPEG", quality=85)
+        os.replace(temporary_path, destination)
+        temporary_path = None
+    except CurrentFileLocationError as exc:
+        thumbnail["error"] = f"Current source location is unavailable: {exc}"
+        return thumbnail
     except FileNotFoundError:
         thumbnail["error"] = "Source image not found; source was not modified."
         return thumbnail
@@ -636,6 +667,12 @@ def _thumbnail_for_item(
     except OSError as exc:
         thumbnail["error"] = f"Source image read failed: {exc}"
         return thumbnail
+    finally:
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     thumbnail.update(
         {
@@ -647,6 +684,16 @@ def _thumbnail_for_item(
         }
     )
     return thumbnail
+
+
+def _optional_file_id(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        normalized = int(value)
+    except (TypeError, ValueError):
+        return None
+    return normalized if normalized >= 0 else None
 
 
 def _thumbnail_source_image(image: Image.Image, metadata: dict[str, Any]) -> tuple[Image.Image, str, str | None]:

@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+from contextlib import closing
+import sqlite3
 import tempfile
-from types import SimpleNamespace
 import unittest
-from unittest import mock
 from pathlib import Path
 
 from PIL import Image
 
+from library_manager.config import AppConfig, DatabaseConfig, LibraryRootConfig, PathsConfig
+from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.face_search.artifacts import attach_review_artifacts
+from library_manager.file_location import CurrentFileLocationResolver
 from library_manager.face_search.review_html import face_search_result_to_html
 from library_manager.image_io.broken_files import classify_file
 from library_manager.image_io.policy import compare_decoders
@@ -48,8 +51,39 @@ class ReviewArtifactTests(unittest.TestCase):
     def test_thumbnail_and_face_crop_generation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            image_path = root / "source.jpg"
+            image_root = root / "images"
+            image_root.mkdir()
+            image_path = image_root / "source.jpg"
+            candidate_path = image_root / "candidate.jpg"
             Image.new("RGB", (100, 80), "blue").save(image_path)
+            Image.new("RGB", (100, 80), "green").save(candidate_path)
+            db_path = root / "fixture.sqlite"
+            with closing(sqlite3.connect(db_path)) as conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE roots(root_name TEXT PRIMARY KEY, path TEXT NOT NULL, role TEXT, enabled INTEGER);
+                    CREATE TABLE files(file_id INTEGER PRIMARY KEY, path TEXT UNIQUE, root_name TEXT, relative_path TEXT);
+                    """
+                )
+                conn.execute("INSERT INTO roots VALUES ('fixture', ?, 'library', 1)", (str(image_root),))
+                conn.executemany(
+                    "INSERT INTO files(file_id, path, root_name, relative_path) VALUES (?, ?, 'fixture', ?)",
+                    ((1, str(image_path), "source.jpg"), (2, str(candidate_path), "candidate.jpg")),
+                )
+                conn.commit()
+            config = AppConfig(
+                database=DatabaseConfig(production_path=db_path, fixture_path=db_path),
+                paths=PathsConfig(reports_dir=root / "reports"),
+                library_roots=[
+                    LibraryRootConfig(
+                        root_id="fixture",
+                        root_name="fixture",
+                        database_root_name="fixture",
+                        path=image_root,
+                    )
+                ],
+                config_path=root / "config.json",
+            )
             result = {
                 "anchor": {
                     "file_id": 1,
@@ -70,14 +104,12 @@ class ReviewArtifactTests(unittest.TestCase):
                 "candidates_scanned": 1,
                 "candidates_returned": 1,
             }
-            location_resolver = mock.Mock()
-            location_resolver.resolve_row.return_value = SimpleNamespace(path=image_path)
+            location_resolver = CurrentFileLocationResolver(ReadOnlySQLite(db_path), config)
             enriched = attach_review_artifacts(
                 result,
                 root / "review",
                 location_resolver=location_resolver,
             )
-            self.assertEqual(location_resolver.resolve_row.call_count, 2)
             self.assertTrue(Path(enriched["anchor"]["review_artifacts"]["thumbnail_path"]).exists())
             self.assertTrue(Path(enriched["candidates"][0]["review_artifacts"]["face_crop_path"]).exists())
             html = face_search_result_to_html(enriched)

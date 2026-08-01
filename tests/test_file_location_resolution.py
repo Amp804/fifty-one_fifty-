@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import hashlib
 import os
 from pathlib import Path
 import sqlite3
 import tempfile
+import time
+import tracemalloc
 import unittest
 from unittest import mock
 
@@ -18,7 +21,7 @@ from library_manager.config import (
     LibraryRootConfig,
     PathsConfig,
 )
-from library_manager.db.readonly import ReadOnlySQLite
+from library_manager.db.readonly import QueryTimeoutError, ReadOnlySQLite
 from library_manager.face_search.artifacts import attach_review_artifacts
 from library_manager.file_location import (
     CurrentFileLocationError,
@@ -109,11 +112,13 @@ class CurrentFileLocationResolverTests(unittest.TestCase):
     def test_resolves_only_configured_current_location_without_writes(self) -> None:
         database_before = _sha256(self.db_path)
         config_before = self.config.to_dict()
-        current = CurrentFileLocationResolver(self.db, self.config).resolve_file_id(1)
+        resolver = CurrentFileLocationResolver(self.db, self.config)
+        current = resolver.resolve_file_id(1)
         self.assertEqual(current.path, self.current_file.absolute())
         self.assertNotEqual(current.path, self.legacy_file.absolute())
-        with Image.open(current.path) as image:
-            self.assertEqual(image.getpixel((0, 0)), (15, 220, 15))
+        with resolver.open_resolved(current) as verified:
+            with Image.open(verified.handle) as image:
+                self.assertEqual(image.getpixel((0, 0)), (15, 220, 15))
         self.assertEqual(_sha256(self.db_path), database_before)
         self.assertEqual(self.config.to_dict(), config_before)
 
@@ -138,6 +143,35 @@ class CurrentFileLocationResolverTests(unittest.TestCase):
                 ).resolve_file_id(1)
                 self.assertEqual(resolved.path, self.current_file.absolute())
                 self.assertEqual(_sha256(self.db_path), database_before)
+
+    def test_unicode_and_long_current_paths_open_through_verified_descriptor(self) -> None:
+        relative_paths = [
+            "unicodé/图像.png",
+            "/".join(["long-segment-" + ("x" * 35)] * 6) + "/image.png",
+        ]
+        for relative_path in relative_paths:
+            with self.subTest(relative_path=relative_path):
+                target = self.current_root.joinpath(*relative_path.split("/"))
+                try:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    Image.new("RGB", (12, 12), (4, 5, 6)).save(target, "PNG")
+                except OSError:
+                    if len(str(target)) > 260:
+                        self.skipTest("The fixture volume does not support this long-path spelling")
+                    raise
+                details = target.stat()
+                with closing(sqlite3.connect(self.db_path)) as conn:
+                    conn.execute(
+                        "UPDATE files SET relative_path=?, filename=?, size_bytes=?, mtime_ns=? WHERE file_id=1",
+                        (relative_path, target.name, details.st_size, details.st_mtime_ns),
+                    )
+                    conn.commit()
+                resolver = CurrentFileLocationResolver(ReadOnlySQLite(self.db_path), self.config)
+                location = resolver.resolve_file_id(1)
+                with resolver.open_resolved(location) as verified:
+                    with Image.open(verified.handle) as image:
+                        image.load()
+                        self.assertEqual(image.size, (12, 12))
 
     def test_traversal_absolute_and_containment_escapes_fail_closed(self) -> None:
         for unsafe in (r"..\outside.png", r"G:\outside.png", r"\server\share\outside.png"):
@@ -210,8 +244,7 @@ class CurrentFileLocationResolverTests(unittest.TestCase):
 
     def test_root_collision_index_scans_each_root_once_and_file_lookup_uses_primary_key(self) -> None:
         resolver = CurrentFileLocationResolver(self.db, self.config)
-        resolver.resolve_file_id(1)
-        resolver.resolve_file_id(1)
+        resolver.resolve_file_ids([1, 1])
         root_scans = [
             entry
             for entry in self.db.query_log
@@ -296,12 +329,12 @@ class CurrentFileLocationResolverTests(unittest.TestCase):
     def test_track_a_thumbnail_and_face_artifacts_never_open_legacy_path(self) -> None:
         resolver = CurrentFileLocationResolver(self.db, self.config)
         opened: list[Path] = []
-        real_open = Image.open
+        real_os_open = os.open
 
         def recording_open(path, *args, **kwargs):
             if isinstance(path, (str, os.PathLike)):
                 opened.append(Path(path))
-            return real_open(path, *args, **kwargs)
+            return real_os_open(path, *args, **kwargs)
 
         manifest = {
             "export_safety": {},
@@ -315,7 +348,7 @@ class CurrentFileLocationResolverTests(unittest.TestCase):
                 }
             ],
         }
-        with mock.patch("library_manager.search_export.Image.open", side_effect=recording_open):
+        with mock.patch("library_manager.file_location.os.open", side_effect=recording_open):
             enriched = attach_search_thumbnails(
                 manifest,
                 report_path=self.base / "search.html",
@@ -323,7 +356,7 @@ class CurrentFileLocationResolverTests(unittest.TestCase):
                 location_resolver=resolver,
             )
         self.assertTrue(enriched["results"][0]["thumbnail"]["generated"])
-        self.assertEqual(opened, [self.current_file.absolute()])
+        self.assertIn(self.current_file.absolute(), opened)
         self.assertNotIn(self.legacy_file.absolute(), opened)
 
         face_result = {
@@ -336,13 +369,14 @@ class CurrentFileLocationResolverTests(unittest.TestCase):
             "candidates": [],
         }
         opened.clear()
-        with mock.patch("library_manager.face_search.artifacts.Image.open", side_effect=recording_open):
+        with mock.patch("library_manager.file_location.os.open", side_effect=recording_open):
             attach_review_artifacts(
                 face_result,
                 self.base / "face_review",
                 location_resolver=resolver,
             )
-        self.assertEqual(opened, [self.current_file.absolute()])
+        self.assertIn(self.current_file.absolute(), opened)
+        self.assertNotIn(self.legacy_file.absolute(), opened)
 
     def test_broken_file_and_relocation_source_checks_use_current_location(self) -> None:
         resolver = CurrentFileLocationResolver(self.db, self.config)
@@ -373,6 +407,255 @@ class CurrentFileLocationResolverTests(unittest.TestCase):
         self.assertTrue(row["exists"])
         self.assertTrue(row["readable"])
 
+    def test_replacement_between_resolution_and_thumbnail_read_leaves_no_artifact(self) -> None:
+        replaced = False
+
+        def replace_after_precheck(stage: str, file_id: int, path: Path) -> None:
+            nonlocal replaced
+            if stage == "after_pre_open_validation" and not replaced:
+                replaced = True
+                self._replace_current_file_preserving_metadata()
+
+        resolver = CurrentFileLocationResolver(
+            self.db,
+            self.config,
+            verification_hook=replace_after_precheck,
+        )
+        thumbnail_dir = self.base / "replacement_thumbnails"
+        enriched = attach_search_thumbnails(
+            {
+                "export_safety": {},
+                "results": [{"file_id": 1, "metadata": {}}],
+            },
+            report_path=self.base / "replacement.html",
+            options=SearchThumbnailOptions(thumbnail_dir, size=32),
+            location_resolver=resolver,
+        )
+        self.assertFalse(enriched["results"][0]["thumbnail"]["generated"])
+        self.assertEqual(list(thumbnail_dir.iterdir()), [])
+
+    def test_root_and_parent_replacement_seams_fail_closed(self) -> None:
+        for component in ("root", "parent"):
+            with self.subTest(component=component):
+                replaced = False
+
+                def replace_component(stage: str, file_id: int, path: Path) -> None:
+                    nonlocal replaced
+                    if stage != "after_pre_open_validation" or replaced:
+                        return
+                    replaced = True
+                    if component == "root":
+                        original = self.current_root
+                        displaced = self.base / "displaced_root"
+                        os.replace(original, displaced)
+                        self.current_file.parent.mkdir(parents=True)
+                    else:
+                        original = self.current_file.parent
+                        displaced = original.with_name("displaced_parent")
+                        os.replace(original, displaced)
+                        self.current_file.parent.mkdir(parents=True)
+                    Image.new("RGB", (64, 64), (15, 220, 15)).save(
+                        self.current_file,
+                        "PNG",
+                        compress_level=0,
+                    )
+
+                resolver = CurrentFileLocationResolver(
+                    ReadOnlySQLite(self.db_path),
+                    self.config,
+                    verification_hook=replace_component,
+                )
+                location = resolver.resolve_file_id(1)
+                with self.assertRaises(CurrentFileLocationError) as caught:
+                    resolver.open_resolved(location)
+                self.assertEqual(caught.exception.code, "filesystem_identity_changed")
+                details = self.current_file.stat()
+                with closing(sqlite3.connect(self.db_path)) as conn:
+                    conn.execute(
+                        "UPDATE files SET size_bytes=?, mtime_ns=? WHERE file_id=1",
+                        (details.st_size, details.st_mtime_ns),
+                    )
+                    conn.commit()
+
+    def test_replacement_blocks_face_artifacts_and_broken_file_inspection(self) -> None:
+        for consumer in ("face", "broken"):
+            with self.subTest(consumer=consumer):
+                if not self.current_file.exists():
+                    self.current_file.parent.mkdir(parents=True, exist_ok=True)
+                    Image.new("RGB", (64, 64), (15, 220, 15)).save(
+                        self.current_file,
+                        "PNG",
+                        compress_level=0,
+                    )
+                details = self.current_file.stat()
+                with closing(sqlite3.connect(self.db_path)) as conn:
+                    conn.execute(
+                        "UPDATE files SET size_bytes=?, mtime_ns=? WHERE file_id=1",
+                        (details.st_size, details.st_mtime_ns),
+                    )
+                    conn.commit()
+                replaced = False
+
+                def replace_after_precheck(stage: str, file_id: int, path: Path) -> None:
+                    nonlocal replaced
+                    if stage == "after_pre_open_validation" and not replaced:
+                        replaced = True
+                        self._replace_current_file_preserving_metadata()
+
+                resolver = CurrentFileLocationResolver(
+                    ReadOnlySQLite(self.db_path),
+                    self.config,
+                    verification_hook=replace_after_precheck,
+                )
+                if consumer == "face":
+                    output = self.base / "replacement_face"
+                    result = attach_review_artifacts(
+                        {"anchor": {"file_id": 1}, "candidates": []},
+                        output,
+                        location_resolver=resolver,
+                    )
+                    self.assertIsNone(result["anchor"]["review_artifacts"]["thumbnail_path"])
+                    self.assertEqual(list((output / "images").iterdir()), [])
+                else:
+                    result = classify_decode_failure_rows(
+                        [{"file_id": 1, "extension": ".png"}],
+                        location_resolver=resolver,
+                    )
+                    self.assertEqual(
+                        result[0]["broken_file_classification"]["category"],
+                        "current_location_unavailable",
+                    )
+
+    def test_relocation_source_replacement_is_reported_unavailable(self) -> None:
+        replaced = False
+
+        def replace_after_precheck(stage: str, file_id: int, path: Path) -> None:
+            nonlocal replaced
+            if stage == "after_pre_open_validation" and not replaced:
+                replaced = True
+                self._replace_current_file_preserving_metadata()
+
+        resolver = CurrentFileLocationResolver(
+            self.db,
+            self.config,
+            verification_hook=replace_after_precheck,
+        )
+        service = RelocationService(self.db, self.config)
+        service.file_location_resolver = resolver
+        checked = service._source_checks(
+            [{"root_id": "ig-current", "database_root_name": "ig"}],
+            filesystem_check_limit=5,
+        )
+        row = checked["sample_rows"]["global"][0]
+        self.assertFalse(row["exists"])
+        self.assertFalse(row["readable"])
+        self.assertEqual(row["location_resolution_error"]["code"], "filesystem_identity_changed")
+
+    def test_unicode_casefold_collision_blocks_both_ids_in_either_order(self) -> None:
+        target = self.current_root / "folder" / "Straße.png"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (8, 8), (2, 3, 4)).save(target, "PNG")
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                "UPDATE files SET relative_path=?, filename=? WHERE file_id=1",
+                ("folder/Straße.png", "Straße.png"),
+            )
+            conn.execute(
+                """
+                INSERT INTO files(file_id, path, root_name, relative_path, filename, extension)
+                VALUES (2, ?, 'ig', ?, 'STRASSE.png', '.png')
+                """,
+                (str(self.legacy_root / "casefold.png"), "FOLDER\\STRASSE.png"),
+            )
+            conn.commit()
+        for order in ([1, 2], [2, 1]):
+            with self.subTest(order=order):
+                db = ReadOnlySQLite(self.db_path)
+                batch = CurrentFileLocationResolver(db, self.config).resolve_file_ids_with_errors(order)
+                self.assertEqual(set(batch.errors), {1, 2})
+                self.assertTrue(all(error.code == "ambiguous_relative_path" for error in batch.errors.values()))
+                root_scans = [
+                    entry
+                    for entry in db.query_log
+                    if "SELECT file_id, relative_path" in entry.sql and "WHERE root_name = ?" in entry.sql
+                ]
+                self.assertEqual(len(root_scans), 1)
+
+    def test_large_root_retained_memory_scales_with_requested_ids(self) -> None:
+        row_count = 715_259
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.executemany(
+                """
+                INSERT INTO files(file_id, path, root_name, relative_path, filename, extension)
+                VALUES (?, ?, 'ig', ?, ?, '.jpg')
+                """,
+                (
+                    (file_id, f"legacy/{file_id}.jpg", f"bulk/{file_id}.jpg", f"{file_id}.jpg")
+                    for file_id in range(2, row_count + 1)
+                ),
+            )
+            conn.commit()
+        db = ReadOnlySQLite(self.db_path, query_timeout_ms=120_000)
+        resolver = CurrentFileLocationResolver(db, self.config)
+        tracemalloc.start()
+        started = time.perf_counter()
+        resolved = resolver.resolve_file_ids([1])
+        elapsed = time.perf_counter() - started
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        self.assertEqual(resolved[1].path, self.current_file.absolute())
+        self.assertLess(peak, 32 * 1024 * 1024)
+        self.assertLess(elapsed, 120.0)
+        root_scans = [
+            entry
+            for entry in db.query_log
+            if "SELECT file_id, relative_path" in entry.sql and "WHERE root_name = ?" in entry.sql
+        ]
+        self.assertEqual(len(root_scans), 1)
+        self.assertEqual(root_scans[0].row_count, row_count)
+        self.assertFalse(hasattr(resolver, "_root_identity_indexes"))
+
+    def test_concurrent_batch_resolvers_keep_only_requested_collision_state(self) -> None:
+        def resolve() -> tuple[Path, int]:
+            db = ReadOnlySQLite(self.db_path)
+            resolver = CurrentFileLocationResolver(db, self.config)
+            path = resolver.resolve_file_ids([1])[1].path
+            scans = sum(
+                1
+                for entry in db.query_log
+                if "SELECT file_id, relative_path" in entry.sql and "WHERE root_name = ?" in entry.sql
+            )
+            self.assertFalse(hasattr(resolver, "_root_identity_indexes"))
+            return path, scans
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda _: resolve(), range(4)))
+        self.assertEqual(results, [(self.current_file.absolute(), 1)] * 4)
+
+    def test_collision_scan_failure_is_controlled_and_fail_closed(self) -> None:
+        for failure in (
+            sqlite3.OperationalError("fixture database failure"),
+            QueryTimeoutError("fixture timeout/cancellation"),
+            RuntimeError("fixture coordination failure"),
+        ):
+            with self.subTest(failure=type(failure).__name__):
+                db = ReadOnlySQLite(self.db_path)
+                resolver = CurrentFileLocationResolver(db, self.config)
+                with mock.patch.object(db, "iter_all", side_effect=failure):
+                    batch = resolver.resolve_file_ids_with_errors([1])
+                self.assertEqual(batch.locations, {})
+                self.assertEqual(batch.errors[1].code, "collision_check_failed")
+
+    def _replace_current_file_preserving_metadata(self) -> None:
+        before = self.current_file.stat()
+        replacement = self.current_file.with_name(f"{self.current_file.name}.replacement")
+        replacement.write_bytes(self.current_file.read_bytes())
+        os.utime(
+            replacement,
+            ns=(before.st_atime_ns, before.st_mtime_ns),
+        )
+        os.replace(replacement, self.current_file)
+
     def _config(self, roots: list[LibraryRootConfig]) -> AppConfig:
         return AppConfig(
             database=DatabaseConfig(
@@ -389,13 +672,13 @@ class LegacyPathReadBoundaryGuardTests(unittest.TestCase):
     def test_known_filesystem_read_boundaries_require_current_location_resolution(self) -> None:
         repo = Path(__file__).resolve().parents[1]
         required_markers = {
-            "src/library_manager/search_export.py": "location_resolver.resolve",
+            "src/library_manager/search_export.py": "Image.open(verified.handle)",
             "src/library_manager/llm_search_preview.py": "CurrentFileLocationResolver",
-            "src/library_manager/face_search/artifacts.py": "location_resolver.resolve",
-            "src/library_manager/image_io/broken_files.py": "location_resolver.resolve",
-            "src/library_manager/relocation_preflight.py": "file_location_resolver.resolve",
-            "src/library_manager/ingestion_hash_persistence.py": "file_location_resolver.resolve",
-            "src/library_manager/db/controlled_writer.py": "current_path = self._authoritative_current_path(",
+            "src/library_manager/face_search/artifacts.py": "Image.open(verified.handle)",
+            "src/library_manager/image_io/broken_files.py": "classify_verified_file(verified",
+            "src/library_manager/relocation_preflight.py": "file_location_resolver.open_resolved(current)",
+            "src/library_manager/ingestion_hash_persistence.py": "_sha256_verified_read(verified)",
+            "src/library_manager/db/controlled_writer.py": "open_verified_root_relative(",
         }
         for relative, marker in required_markers.items():
             with self.subTest(relative=relative):
@@ -440,6 +723,37 @@ class LegacyPathReadBoundaryGuardTests(unittest.TestCase):
         )
         self.assertNotIn('current_path = Path(str(payload.get("hashed_path")', writer_source)
         self.assertNotIn('root_real=Path(str(payload.get("resolved_filesystem_root")', writer_source)
+        forbidden_consumer_reads = {
+            "src/library_manager/search_export.py": ("Image.open(source_path)",),
+            "src/library_manager/face_search/artifacts.py": ("Image.open(path)",),
+            "src/library_manager/image_io/broken_files.py": ("classify_file(current.path",),
+            "src/library_manager/ingestion_hash_persistence.py": ("content_hash = _sha256_file(path)",),
+        }
+        for relative, expressions in forbidden_consumer_reads.items():
+            source = (repo / relative).read_text(encoding="utf-8")
+            for expression in expressions:
+                self.assertNotIn(expression, source)
+
+        # This AST guard is intentionally a syntax-level regression backstop, not
+        # whole-program taint analysis; deterministic replacement tests remain authoritative.
+        verified_function_calls = {
+            ("src/library_manager/search_export.py", "_thumbnail_for_item"): "Image.open(verified.handle)",
+            ("src/library_manager/face_search/artifacts.py", "_artifacts_for_item"): "Image.open(verified.handle)",
+            ("src/library_manager/image_io/broken_files.py", "classify_decode_failure_rows"): "classify_verified_file(verified, row.get(\"extension\"))",
+            ("src/library_manager/relocation_preflight.py", "_source_checks"): "self.file_location_resolver.open_resolved(current)",
+            ("src/library_manager/ingestion_hash_persistence.py", "_validate_and_hash_rows"): "_sha256_verified_read(verified)",
+            ("src/library_manager/db/controlled_writer.py", "apply_sha256_hashes"): "open_verified_root_relative(",
+        }
+        for (relative, function_name), required_expression in verified_function_calls.items():
+            source = (repo / relative).read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=relative)
+            function = _named_function(tree, function_name)
+            function_source = ast.get_source_segment(source, function) or ""
+            self.assertIn(
+                required_expression,
+                function_source,
+                f"{relative}:{function_name} must retain its verified-open read boundary.",
+            )
 
 
 def _sha256(path: Path) -> str:
@@ -459,6 +773,13 @@ def _legacy_path_call(node: ast.Call) -> bool:
         if isinstance(descendant, ast.Constant) and descendant.value in {"path", "absolute_path"}:
             return True
     return False
+
+
+def _named_function(tree: ast.AST, name: str) -> ast.FunctionDef:
+    matches = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == name]
+    if len(matches) != 1:
+        raise AssertionError(f"Expected exactly one function named {name!r}; found {len(matches)}")
+    return matches[0]
 
 
 if __name__ == "__main__":
