@@ -22,6 +22,7 @@ from library_manager.config import (
     PathsConfig,
 )
 from library_manager.db.readonly import QueryTimeoutError, ReadOnlySQLite
+from library_manager.face_search import artifacts as face_artifacts
 from library_manager.face_search.artifacts import attach_review_artifacts
 from library_manager.file_location import (
     CurrentFileLocationError,
@@ -525,6 +526,121 @@ class CurrentFileLocationResolverTests(unittest.TestCase):
                         result[0]["broken_file_classification"]["category"],
                         "current_location_unavailable",
                     )
+
+    def test_replacement_during_face_consumption_publishes_no_artifact(self) -> None:
+        replaced = False
+        replacement_error: OSError | None = None
+        original_crop_bbox = face_artifacts._crop_bbox
+
+        def replace_during_crop(image: Image.Image, bbox: list[float]) -> Image.Image:
+            nonlocal replaced, replacement_error
+            if not replaced:
+                replaced = True
+                try:
+                    self._replace_current_file_preserving_metadata()
+                except OSError as exc:
+                    replacement_error = exc
+                    raise
+            return original_crop_bbox(image, bbox)
+
+        output = self.base / "replacement_during_face_consumption"
+        with mock.patch.object(
+            face_artifacts,
+            "_crop_bbox",
+            side_effect=replace_during_crop,
+        ):
+            result = attach_review_artifacts(
+                {
+                    "anchor": {
+                        "file_id": 1,
+                        "face_bounding_box": [4, 4, 48, 48],
+                    },
+                    "candidates": [],
+                },
+                output,
+                location_resolver=CurrentFileLocationResolver(self.db, self.config),
+            )
+        artifacts = result["anchor"]["review_artifacts"]
+        self.assertTrue(replaced)
+        self.assertIsNone(artifacts["thumbnail_path"])
+        self.assertIsNone(artifacts["face_crop_path"])
+        if replacement_error is None:
+            self.assertIn("changed", str(artifacts["error"]).lower())
+        else:
+            self.assertIn("source image read failed", str(artifacts["error"]).lower())
+        self.assertEqual(list((output / "images").iterdir()), [])
+
+    def test_final_identity_failure_publishes_no_artifact_and_removes_temporaries(self) -> None:
+        final_checks = 0
+
+        def fail_second_final_check(stage: str, file_id: int, path: Path) -> None:
+            nonlocal final_checks
+            if stage != "before_final_identity_check":
+                return
+            final_checks += 1
+            if final_checks == 2:
+                raise CurrentFileLocationError(
+                    "fixture_final_identity_failure",
+                    "Fixture final identity verification failed.",
+                )
+
+        output = self.base / "final_identity_failure"
+        result = attach_review_artifacts(
+            {
+                "anchor": {
+                    "file_id": 1,
+                    "face_bounding_box": [4, 4, 48, 48],
+                },
+                "candidates": [],
+            },
+            output,
+            location_resolver=CurrentFileLocationResolver(
+                self.db,
+                self.config,
+                verification_hook=fail_second_final_check,
+            ),
+        )
+        artifacts = result["anchor"]["review_artifacts"]
+        self.assertEqual(final_checks, 2)
+        self.assertIsNone(artifacts["thumbnail_path"])
+        self.assertIsNone(artifacts["face_crop_path"])
+        self.assertIn("final identity verification failed", str(artifacts["error"]).lower())
+        self.assertEqual(list((output / "images").iterdir()), [])
+
+    def test_partial_face_artifact_publication_failure_cleans_every_output(self) -> None:
+        replacements = 0
+        real_replace = os.replace
+
+        def fail_second_publication(source, destination):
+            nonlocal replacements
+            replacements += 1
+            if replacements == 2:
+                raise PermissionError("fixture publication failure")
+            return real_replace(source, destination)
+
+        output = self.base / "partial_face_publication_failure"
+        with mock.patch.object(
+            face_artifacts.os,
+            "replace",
+            side_effect=fail_second_publication,
+        ):
+            result = attach_review_artifacts(
+                {
+                    "anchor": {
+                        "file_id": 1,
+                        "face_bounding_box": [4, 4, 48, 48],
+                    },
+                    "candidates": [],
+                },
+                output,
+                location_resolver=CurrentFileLocationResolver(self.db, self.config),
+            )
+        artifacts = result["anchor"]["review_artifacts"]
+        self.assertEqual(replacements, 2)
+        self.assertIsNone(artifacts["thumbnail_path"])
+        self.assertIsNone(artifacts["face_crop_path"])
+        self.assertIn("fixture publication failure", str(artifacts["error"]).lower())
+        self.assertEqual(list((output / "images").iterdir()), [])
 
     def test_relocation_source_replacement_is_reported_unavailable(self) -> None:
         replaced = False

@@ -50,11 +50,15 @@ class BrokenFileClassificationTests(unittest.TestCase):
 class ReviewArtifactTests(unittest.TestCase):
     def test_thumbnail_and_face_crop_generation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            # GitHub Actions can expose its temporary directory through the
+            # RUNNER~1 short-name alias.  This is a valid-generation fixture,
+            # so give the resolver the ordinary resolved spelling; the
+            # dedicated alias tests retain the required fail-closed behavior.
+            root = Path(tmp).resolve()
             image_root = root / "images"
             image_root.mkdir()
             image_path = image_root / "source.jpg"
-            candidate_path = image_root / "candidate.jpg"
+            candidate_path = image_root / "candidaté.jpg"
             Image.new("RGB", (100, 80), "blue").save(image_path)
             Image.new("RGB", (100, 80), "green").save(candidate_path)
             db_path = root / "fixture.sqlite"
@@ -68,7 +72,7 @@ class ReviewArtifactTests(unittest.TestCase):
                 conn.execute("INSERT INTO roots VALUES ('fixture', ?, 'library', 1)", (str(image_root),))
                 conn.executemany(
                     "INSERT INTO files(file_id, path, root_name, relative_path) VALUES (?, ?, 'fixture', ?)",
-                    ((1, str(image_path), "source.jpg"), (2, str(candidate_path), "candidate.jpg")),
+                    ((1, str(image_path), image_path.name), (2, str(candidate_path), candidate_path.name)),
                 )
                 conn.commit()
             config = AppConfig(
@@ -94,8 +98,8 @@ class ReviewArtifactTests(unittest.TestCase):
                 "candidates": [
                     {
                         "file_id": 2,
-                        "absolute_path": str(image_path),
-                        "display_path": "fixture:candidate.jpg",
+                        "absolute_path": str(candidate_path),
+                        "display_path": f"fixture:{candidate_path.name}",
                         "face_bounding_box": [20, 20, 80, 75],
                         "similarity": 0.99,
                     }
@@ -110,8 +114,19 @@ class ReviewArtifactTests(unittest.TestCase):
                 root / "review",
                 location_resolver=location_resolver,
             )
-            self.assertTrue(Path(enriched["anchor"]["review_artifacts"]["thumbnail_path"]).exists())
-            self.assertTrue(Path(enriched["candidates"][0]["review_artifacts"]["face_crop_path"]).exists())
+            for label, item in (
+                ("ordinary anchor", enriched["anchor"]),
+                ("Unicode candidate", enriched["candidates"][0]),
+            ):
+                artifacts = item["review_artifacts"]
+                self.assertIsNone(artifacts["error"], f"{label}: {artifacts['error']}")
+                for artifact_name in ("thumbnail_path", "face_crop_path"):
+                    rendered_path = artifacts[artifact_name]
+                    self.assertIsNotNone(rendered_path, f"{label}: {artifact_name}")
+                    artifact_path = Path(rendered_path)
+                    self.assertTrue(artifact_path.exists(), f"{label}: {artifact_path}")
+                    with Image.open(artifact_path) as generated:
+                        generated.verify()
             html = face_search_result_to_html(enriched)
             self.assertIn("file:///", html)
             self.assertIn("Find more like this face", html)
