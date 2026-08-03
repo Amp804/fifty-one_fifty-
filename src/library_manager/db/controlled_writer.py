@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, ExitStack
 from datetime import datetime, timezone
 from dataclasses import dataclass
+import hashlib
 from pathlib import Path
 import sqlite3
 from time import perf_counter
@@ -15,6 +16,18 @@ from library_manager.asset_identity import (
     require_asset_identity_write_ready,
 )
 from library_manager.image_io.formats import is_image_extension
+from library_manager.file_location import (
+    CurrentFileLocationError,
+    VerifiedCurrentFileRead,
+    open_verified_root_relative,
+)
+from library_manager.path_identity import (
+    PathIdentityError,
+    canonical_absolute_path_key,
+    canonicalize_relative_path,
+    join_root_relative,
+    path_is_equal_or_beneath,
+)
 
 
 WRITE_RECHECK_BATCH_SIZE = 300
@@ -99,6 +112,7 @@ class ControlledSQLiteWriter:
         skipped_existing_rows: list[dict[str, Any]] = []
         conflict_rows: list[dict[str, Any]] = []
 
+        lookup_ms = 0.0
         with closing(self._connect()) as conn:
             try:
                 conn.execute("BEGIN IMMEDIATE")
@@ -442,7 +456,7 @@ class ControlledExactHashWriter:
         already_present_count = 0
         planned_inserts: list[dict[str, Any]] = []
 
-        with closing(self._connect()) as conn:
+        with closing(self._connect()) as conn, ExitStack() as verified_stack:
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 lookup_start = perf_counter()
@@ -452,7 +466,10 @@ class ControlledExactHashWriter:
                     [int(row["file_id"]) for row in rows],
                 )
                 lookup_queries += file_lookup_queries + hash_lookup_queries
+                transaction_collisions = self._transaction_identity_conflicts(conn, existing_files)
+                lookup_queries += len({str(row.get("root_name") or "") for row in existing_files.values()})
                 lookup_ms = round((perf_counter() - lookup_start) * 1000.0, 3)
+                verified_reads: dict[int, VerifiedCurrentFileRead] = {}
                 for row in rows:
                     payload = dict(row)
                     file_id = int(payload["file_id"])
@@ -465,12 +482,15 @@ class ControlledExactHashWriter:
                         payload["reason"] = "The file is registered under a different root."
                         conflict_rows.append(payload)
                         continue
-                    if self._normalize_path(existing_file.get("path")) != self._normalize_path(payload.get("hashed_path")):
-                        payload["reason"] = "The file path changed between preview and transaction."
+                    if not all(
+                        str(payload.get(field) or "").strip()
+                        for field in ("legacy_path", "hashed_path", "resolved_filesystem_root")
+                    ):
+                        payload["reason"] = "Current-location hash evidence is incomplete."
                         conflict_rows.append(payload)
                         continue
-                    if self._normalize_path(existing_file.get("relative_path")) != self._normalize_path(payload.get("hashed_relative_path")):
-                        payload["reason"] = "The file-relative path changed between preview and transaction."
+                    if self._normalize_path(existing_file.get("path")) != self._normalize_path(payload.get("legacy_path")):
+                        payload["reason"] = "The stored legacy path changed between preview and transaction."
                         conflict_rows.append(payload)
                         continue
                     if not self._relative_path_in_scope(existing_file.get("relative_path"), scope):
@@ -481,11 +501,67 @@ class ControlledExactHashWriter:
                         payload["reason"] = "The registered file row is not stable enough for exact hash persistence."
                         conflict_rows.append(payload)
                         continue
-                    current_path = Path(str(existing_file.get("path") or ""))
-                    if not self._revalidate_current_file(current_path, existing_file, payload, root_real=root_real):
-                        payload["reason"] = "The file changed or became unavailable during hash persistence recheck."
+                    if file_id in transaction_collisions:
+                        payload["reason"] = "The transaction found a canonical root-relative path collision."
                         conflict_rows.append(payload)
                         continue
+                    try:
+                        current_path = self._authoritative_current_path(
+                            Path(root_real),
+                            existing_file,
+                            payload,
+                        )
+                    except (OSError, RuntimeError, ValueError, PathIdentityError):
+                        payload["reason"] = "Preview current-location evidence disagrees with the authoritative transaction location."
+                        conflict_rows.append(payload)
+                        continue
+                    try:
+                        verified = open_verified_root_relative(
+                            Path(root_real),
+                            existing_file.get("relative_path"),
+                            file_id=file_id,
+                            database_root_name=root_name,
+                            verification_hook=self._verified_read_hook,
+                        )
+                        verified_stack.callback(verified.close, verify=False)
+                    except CurrentFileLocationError as exc:
+                        payload["reason"] = f"The authoritative transaction file could not be verified: {exc}"
+                        conflict_rows.append(payload)
+                        continue
+                    preview_identity = payload.get("_verified_file_identity")
+                    try:
+                        preview_identity_tuple = tuple(int(value) for value in preview_identity)
+                    except (TypeError, ValueError):
+                        preview_identity_tuple = ()
+                    if (
+                        canonical_absolute_path_key(verified.location.path)
+                        != canonical_absolute_path_key(current_path)
+                        or verified.identity_token != preview_identity_tuple
+                        or verified.size_bytes != int(payload.get("hashed_size_bytes") or -1)
+                        or verified.mtime_ns != int(payload.get("hashed_mtime_ns") or -1)
+                        or verified.size_bytes != int(existing_file.get("size_bytes") or -1)
+                        or verified.mtime_ns != int(existing_file.get("mtime_ns") or -1)
+                    ):
+                        payload["reason"] = "Preview descriptor identity disagrees with the authoritative transaction descriptor."
+                        conflict_rows.append(payload)
+                        continue
+                    self._run_verified_read_hook(
+                        "before_transaction_hash",
+                        file_id,
+                        verified.location.path,
+                    )
+                    transaction_hash = self._sha256_verified_read(verified)
+                    if transaction_hash != str(payload.get("content_hash") or "").lower():
+                        payload["reason"] = "The authoritative transaction descriptor content disagrees with the preview digest."
+                        conflict_rows.append(payload)
+                        continue
+                    try:
+                        verified.verify_current_identity()
+                    except CurrentFileLocationError as exc:
+                        payload["reason"] = f"The file changed while transaction hashing: {exc}"
+                        conflict_rows.append(payload)
+                        continue
+                    verified_reads[file_id] = verified
                     existing_hash = existing_hashes.get(file_id)
                     current_hash = str(payload.get("content_hash") or "").lower()
                     if existing_hash:
@@ -525,6 +601,14 @@ class ControlledExactHashWriter:
 
                 insert_start = perf_counter()
                 for row in planned_inserts:
+                    file_id = int(row["file_id"])
+                    verified = verified_reads[file_id]
+                    self._run_verified_read_hook(
+                        "before_transaction_insert",
+                        file_id,
+                        verified.location.path,
+                    )
+                    verified.verify_current_identity()
                     cursor = conn.execute(self._insert_sql(), self._row_values(row))
                     insert_queries += 1
                     if cursor.lastrowid is not None:
@@ -534,7 +618,32 @@ class ControlledExactHashWriter:
                     inserted_row["inserted_hash_id"] = int(cursor.lastrowid) if cursor.lastrowid is not None else None
                     inserted_row["inserted_file_id"] = int(row["file_id"])
                     inserted_rows.append(inserted_row)
+                for file_id, verified in verified_reads.items():
+                    self._run_verified_read_hook(
+                        "before_transaction_commit",
+                        file_id,
+                        verified.location.path,
+                    )
+                    verified.verify_current_identity()
                 conn.commit()
+            except CurrentFileLocationError as exc:
+                conn.rollback()
+                conflict = dict(rows[0]) if rows else {}
+                conflict["reason"] = f"Verified transaction read failed closed: {exc}"
+                return ControlledHashWriteResult(
+                    inserted_file_ids=[],
+                    inserted_hash_ids=[],
+                    inserted_rows=[],
+                    inserted_count=0,
+                    already_present_count=already_present_count,
+                    conflict_count=1,
+                    conflict_rows=[conflict],
+                    lookup_queries=lookup_queries,
+                    insert_queries=0,
+                    lookup_ms=lookup_ms,
+                    insert_ms=0.0,
+                    transaction_ms=round((perf_counter() - start) * 1000.0, 3),
+                )
             except Exception:
                 conn.rollback()
                 raise
@@ -614,6 +723,51 @@ class ControlledExactHashWriter:
                 result[int(row["file_id"])] = dict(row)
         return result, query_count
 
+    def _transaction_identity_conflicts(
+        self,
+        conn: sqlite3.Connection,
+        requested_rows: dict[int, dict[str, Any]],
+    ) -> set[int]:
+        requested_by_root: dict[str, dict[str, set[int]]] = {}
+        for file_id, row in requested_rows.items():
+            root_name = str(row.get("root_name") or "")
+            try:
+                identity = canonicalize_relative_path(row.get("relative_path"))
+            except PathIdentityError:
+                return set(requested_rows)
+            requested_by_root.setdefault(root_name, {}).setdefault(identity.identity_key, set()).add(file_id)
+
+        conflicts: set[int] = set()
+        for root_name, requested_keys in requested_by_root.items():
+            counts = {key: 0 for key in requested_keys}
+            seen_ids = {key: set() for key in requested_keys}
+            cursor = conn.execute(
+                """
+                SELECT file_id, relative_path
+                FROM files
+                WHERE root_name = ?
+                ORDER BY file_id
+                """,
+                (root_name,),
+            )
+            while True:
+                batch = cursor.fetchmany(2048)
+                if not batch:
+                    break
+                for row in batch:
+                    try:
+                        identity = canonicalize_relative_path(row["relative_path"])
+                    except PathIdentityError:
+                        continue
+                    if identity.identity_key not in requested_keys:
+                        continue
+                    counts[identity.identity_key] += 1
+                    seen_ids[identity.identity_key].add(int(row["file_id"]))
+            for identity_key, requested_ids in requested_keys.items():
+                if counts[identity_key] != 1 or seen_ids[identity_key] != requested_ids:
+                    conflicts.update(requested_ids)
+        return conflicts
+
     def _normalize_path(self, value: Any) -> str:
         return str(value or "").replace("/", "\\").casefold()
 
@@ -641,38 +795,62 @@ class ControlledExactHashWriter:
             return False
         return True
 
-    def _revalidate_current_file(
+    def _authoritative_current_path(
         self,
-        path: Path,
+        root_real: Path,
         row: dict[str, Any],
         snapshot: dict[str, Any],
-        *,
-        root_real: Path | None = None,
-    ) -> bool:
-        try:
-            if not path.exists() or path.is_symlink():
-                return False
-            if not path.is_file():
-                return False
-            if root_real is not None:
-                try:
-                    path.resolve(strict=True).relative_to(root_real)
-                except (OSError, ValueError):
-                    return False
-            current_stat = path.stat()
-        except OSError:
-            return False
-        expected_size = snapshot.get("hashed_size_bytes", row.get("size_bytes"))
-        expected_mtime = snapshot.get("hashed_mtime_ns", row.get("mtime_ns"))
-        if int(current_stat.st_size) != int(expected_size) or int(current_stat.st_mtime_ns) != int(expected_mtime):
-            return False
-        return int(current_stat.st_size) == int(row.get("size_bytes") or 0) and int(current_stat.st_mtime_ns) == int(row.get("mtime_ns") or 0)
+    ) -> Path:
+        if not root_real.is_absolute():
+            raise ValueError("The authoritative root must be absolute.")
+        stored_relative = canonicalize_relative_path(row.get("relative_path"))
+        preview_relative = canonicalize_relative_path(snapshot.get("hashed_relative_path"))
+        if stored_relative.identity_key != preview_relative.identity_key:
+            raise ValueError("The preview relative path changed before the transaction.")
+
+        expected_path = join_root_relative(root_real, stored_relative.canonical_path)
+        if not path_is_equal_or_beneath(expected_path, root_real):
+            raise ValueError("The transaction-derived path escapes the authoritative root.")
+
+        preview_root = Path(str(snapshot.get("resolved_filesystem_root") or ""))
+        preview_path = Path(str(snapshot.get("hashed_path") or ""))
+        if canonical_absolute_path_key(preview_root) != canonical_absolute_path_key(root_real):
+            raise ValueError("The preview root is not the authoritative root.")
+        if canonical_absolute_path_key(preview_path) != canonical_absolute_path_key(expected_path):
+            raise ValueError("The preview path is not the transaction-derived path.")
+        return expected_path
 
     def _is_valid_sha256(self, content_hash: str) -> bool:
         return len(content_hash) == 64 and all(char in "0123456789abcdef" for char in content_hash.lower())
 
     def _is_acceptable_hash(self, algorithm: Any, content_hash: str, status: str) -> bool:
         return str(algorithm or "").lower() == "sha256" and self._is_valid_sha256(content_hash) and status in {"ok", "ready", "verified"}
+
+    def _sha256_verified_read(self, verified: VerifiedCurrentFileRead) -> str:
+        digest = hashlib.sha256()
+        verified.handle.seek(0)
+        while True:
+            chunk = verified.handle.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+        return digest.hexdigest()
+
+    def _verified_read_hook(self, stage: str, file_id: int, path: Path) -> None:
+        """Deterministic race-injection seam; production behavior is intentionally empty."""
+
+        return None
+
+    def _run_verified_read_hook(self, stage: str, file_id: int, path: Path) -> None:
+        try:
+            self._verified_read_hook(stage, file_id, path)
+        except CurrentFileLocationError:
+            raise
+        except Exception as exc:
+            raise CurrentFileLocationError(
+                "verification_hook_failed",
+                "Verified transaction-read coordination failed closed.",
+            ) from exc
 
 
 def _normalize_identity_key(value: Any) -> str:

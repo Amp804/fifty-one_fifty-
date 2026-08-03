@@ -13,6 +13,10 @@ from library_manager.db.controlled_writer import ControlledExactHashWriter
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.db.repositories import display_path
 from library_manager.db.sql_scope import literal_relative_scope_query_values
+from library_manager.file_location import (
+    CurrentFileLocationError,
+    CurrentFileLocationResolver,
+)
 from library_manager.ingestion_preflight import (
     DEFAULT_LARGE_SCAN_THRESHOLD,
     _clamp_int,
@@ -84,6 +88,7 @@ class ExactHashPersistenceService:
         self.db = db
         self.config = config or load_config()
         self.root_resolver = LibraryRootResolver(db, self.config)
+        self.file_location_resolver = CurrentFileLocationResolver(db, self.config)
 
     def persist(self, request: IngestionHashPersistenceRequest) -> dict[str, Any]:
         started = perf_counter()
@@ -1017,6 +1022,9 @@ class ExactHashPersistenceService:
         existing_hash_lookup_started = perf_counter()
         existing_hash_rows, hash_lookup_queries = self._lookup_existing_hash_rows([int(row["file_id"]) for row in rows])
         existing_hash_lookup_ms = round((perf_counter() - existing_hash_lookup_started) * 1000.0, 3)
+        location_batch = self.file_location_resolver.resolve_file_ids_with_errors(
+            [int(row["file_id"]) for row in rows]
+        )
         hashing_started = perf_counter()
         candidate_rows: list[dict[str, Any]] = []
         candidate_hashes: list[str] = []
@@ -1050,42 +1058,63 @@ class ExactHashPersistenceService:
                 payload["reason"] = "The registered file is not a supported image type."
                 conflict_rows.append(payload)
                 continue
-            path = Path(str(payload.get("path") or ""))
-            if not self._path_still_valid(path, root_real, payload):
-                payload["status"] = "unstable"
-                payload["reason"] = "The file changed, disappeared, or escaped containment during validation."
-                unstable_rows.append(payload)
+            current_location = location_batch.locations.get(payload["file_id"])
+            location_error = location_batch.errors.get(payload["file_id"])
+            if location_error is not None or current_location is None:
+                exc = location_error or CurrentFileLocationError(
+                    "unknown_file_id",
+                    f"No registered file exists for file_id {payload['file_id']}.",
+                )
+                payload["location_resolution_error"] = exc.operator_dict()
+                if exc.code == "missing_file":
+                    payload["status"] = "missing"
+                    payload["reason"] = str(exc)
+                    missing_rows.append(payload)
+                elif exc.code in {"unreadable_file", "verified_descriptor_unavailable"}:
+                    payload["status"] = "unreadable"
+                    payload["reason"] = str(exc)
+                    unreadable_rows.append(payload)
+                else:
+                    payload["status"] = "unstable"
+                    payload["reason"] = str(exc)
+                    unstable_rows.append(payload)
                 continue
+            path = current_location.path
+            current_root = current_location.filesystem_root
             try:
-                current_stat = path.stat()
-                content_hash = _sha256_file(path)
-                post_stat = path.stat()
+                with self.file_location_resolver.open_resolved(current_location) as verified:
+                    content_hash = _sha256_verified_read(verified)
+                    verified_identity = verified.identity_token
+                    verified_size = verified.size_bytes
+                    verified_mtime_ns = verified.mtime_ns
+            except CurrentFileLocationError as exc:
+                payload["location_resolution_error"] = exc.operator_dict()
+                payload["reason"] = str(exc)
+                if exc.code in {"unreadable_file", "verified_descriptor_unavailable"}:
+                    payload["status"] = "unreadable"
+                    unreadable_rows.append(payload)
+                else:
+                    payload["status"] = "unstable"
+                    unstable_rows.append(payload)
+                continue
             except OSError as exc:
                 payload["status"] = "unreadable"
                 payload["reason"] = f"Unable to hash file: {exc}"
                 unreadable_rows.append(payload)
                 continue
             hashed_count += 1
-            bytes_hashed += int(current_stat.st_size)
+            bytes_hashed += int(verified_size)
             payload["hashed_path"] = str(path)
+            payload["legacy_path"] = payload.get("path")
             payload["hashed_relative_path"] = self._normalize_scope(str(payload.get("relative_path") or ""))
             payload["hashed_root_name"] = resolved_root_name
-            payload["hashed_size_bytes"] = int(current_stat.st_size)
-            payload["hashed_mtime_ns"] = int(current_stat.st_mtime_ns)
-            payload["size_bytes"] = int(current_stat.st_size)
-            payload["source_mtime_ns"] = int(current_stat.st_mtime_ns)
+            payload["resolved_filesystem_root"] = str(current_root)
+            payload["hashed_size_bytes"] = int(verified_size)
+            payload["hashed_mtime_ns"] = int(verified_mtime_ns)
+            payload["_verified_file_identity"] = tuple(int(value) for value in verified_identity)
+            payload["size_bytes"] = int(verified_size)
+            payload["source_mtime_ns"] = int(verified_mtime_ns)
             payload["processed_at"] = datetime.now(timezone.utc).isoformat()
-            if (
-                int(post_stat.st_size) != int(current_stat.st_size)
-                or int(post_stat.st_mtime_ns) != int(current_stat.st_mtime_ns)
-                or int(post_stat.st_size) != int(payload.get("size_bytes") or 0)
-                or int(post_stat.st_mtime_ns) != int(payload.get("source_mtime_ns") or 0)
-            ):
-                payload["status"] = "unstable"
-                payload["reason"] = "The file changed while hashing."
-                payload["content_hash"] = content_hash
-                unstable_rows.append(payload)
-                continue
             payload["hash_algorithm"] = "sha256"
             payload["content_hash"] = content_hash
             existing_hash = existing_hash_rows.get(payload["file_id"])
@@ -1299,6 +1328,17 @@ def _sha256_file(path: Path) -> str:
             if not chunk:
                 break
             digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _sha256_verified_read(verified: Any) -> str:
+    digest = hashlib.sha256()
+    verified.handle.seek(0)
+    while True:
+        chunk = verified.handle.read(1024 * 1024)
+        if not chunk:
+            break
+        digest.update(chunk)
     return digest.hexdigest()
 
 

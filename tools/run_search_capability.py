@@ -14,6 +14,7 @@ if str(SRC_ROOT) not in sys.path:
 
 from library_manager.config import load_config
 from library_manager.db.readonly import ReadOnlySQLite
+from library_manager.file_location import CurrentFileLocationResolver
 from library_manager.search_export import (
     DEFAULT_THUMBNAIL_SIZE,
     SearchThumbnailOptions,
@@ -135,7 +136,8 @@ def main(argv: list[str] | None = None) -> int:
         large_search_threshold=args.large_search_threshold,
         allow_large_search=args.allow_large_search,
     )
-    result = execute_search(ReadOnlySQLite(db_path, query_timeout_ms=120_000), options)
+    db = ReadOnlySQLite(db_path, query_timeout_ms=120_000)
+    result = execute_search(db, options)
     if args.output and not result.get("validation_errors"):
         thumbnail_options = None
         if args.include_thumbnails:
@@ -151,6 +153,11 @@ def main(argv: list[str] | None = None) -> int:
             include_review_controls=args.include_review_controls,
             include_annotation_controls=args.include_annotation_controls,
             review_export_name=args.review_export_name,
+            location_resolver=(
+                CurrentFileLocationResolver(db, config)
+                if args.include_thumbnails
+                else None
+            ),
         )
         if args.open_report:
             webbrowser.open(output_path.resolve().as_uri())

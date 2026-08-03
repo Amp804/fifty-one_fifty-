@@ -13,6 +13,10 @@ from typing import Any, Iterable, Mapping, Sequence
 from library_manager.config import AppConfig, LibraryRootConfig, load_config
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.db.repositories import LibraryRepository, display_path
+from library_manager.file_location import (
+    CurrentFileLocationError,
+    CurrentFileLocationResolver,
+)
 from library_manager.root_config import normalize_path_key
 from library_manager.root_inventory import RootInventoryService
 from library_manager.root_resolution import LibraryRootResolutionError, LibraryRootResolver
@@ -52,6 +56,7 @@ class RelocationService:
         self.repo = LibraryRepository(db)
         self.root_inventory = RootInventoryService(self.repo, self.config)
         self.root_resolver = LibraryRootResolver(db, self.config)
+        self.file_location_resolver = CurrentFileLocationResolver(db, self.config)
 
     def root_locations(self, root_id: str) -> dict[str, Any]:
         try:
@@ -982,13 +987,34 @@ class RelocationService:
             if len(rows) > row_limit:
                 processing_capped = True
                 rows = rows[:row_limit]
+            location_batch = self.file_location_resolver.resolve_file_ids_with_errors(
+                [int(row["file_id"]) for row in rows]
+            )
             for row in rows:
-                absolute_path = Path(str(row.get("absolute_path") or ""))
-                exists = absolute_path.exists()
-                readable = exists and os.access(absolute_path, os.R_OK)
-                if not exists:
+                filesystem_path: Path | None = None
+                resolution_error: dict[str, str] | None = None
+                file_id = int(row["file_id"])
+                current = location_batch.locations.get(file_id)
+                current_error = location_batch.errors.get(file_id)
+                try:
+                    if current_error is not None:
+                        raise current_error
+                    if current is None:
+                        raise CurrentFileLocationError(
+                            "unknown_file_id",
+                            f"No registered file exists for file_id {file_id}.",
+                        )
+                    filesystem_path = current.path
+                    with self.file_location_resolver.open_resolved(current):
+                        readable = bool(os.access(filesystem_path, os.R_OK))
+                    exists = True
+                except CurrentFileLocationError as exc:
+                    exists = False
+                    readable = False
+                    resolution_error = exc.operator_dict()
+                if resolution_error and resolution_error["code"] == "missing_file":
                     source_missing_count += 1
-                if exists and not readable:
+                elif resolution_error or not readable:
                     source_unreadable_count += 1
                 source_check_count += 1
                 per_root_counts[root_id]["source_check_count"] += 1
@@ -999,7 +1025,9 @@ class RelocationService:
                     "database_root_name": database_root_name,
                     "root_name": row.get("root_name") or database_root_name,
                     "relative_path": row.get("relative_path"),
-                    "absolute_path": str(absolute_path),
+                    "absolute_path": row.get("absolute_path"),
+                    "filesystem_checked_path": str(filesystem_path) if filesystem_path else None,
+                    "location_resolution_error": resolution_error,
                     "exists": exists,
                     "readable": readable,
                     "display_path": display_path(row.get("root_name"), row.get("relative_path"), row.get("absolute_path")),

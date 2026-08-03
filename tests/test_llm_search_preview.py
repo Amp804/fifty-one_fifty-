@@ -28,7 +28,7 @@ FIXTURE = Path(__file__).resolve().parent / "fixtures" / "synthetic_library_fixt
 class LLMSearchPreviewTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.temp_root = Path(self.tmp.name)
+        self.temp_root = Path(self.tmp.name).resolve()
         self.db_path = self.temp_root / "fixture.sqlite"
         shutil.copy2(FIXTURE, self.db_path)
         self.reports_root = self.temp_root / "reports"
@@ -132,6 +132,33 @@ class LLMSearchPreviewTests(unittest.TestCase):
         self.assertEqual(data["preview_status"], "generated")
         self.assertEqual(client.get(data["review_url"] + "thumbnail/1").status_code, 200)
         self.assertNotIn("caller-controlled", client.get(data["review_url"]).text)
+
+    def test_replacement_between_batch_resolution_and_thumbnail_open_creates_no_thumbnail(self) -> None:
+        original_open = preview_module.CurrentFileLocationResolver.open_resolved
+        replaced = False
+
+        def replace_then_open(resolver, location):
+            nonlocal replaced
+            if location.file_id == 101 and not replaced:
+                replaced = True
+                before = self.image_101.stat()
+                replacement = self.image_101.with_suffix(".replacement")
+                replacement.write_bytes(self.image_101.read_bytes())
+                os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+                os.replace(replacement, self.image_101)
+            return original_open(resolver, location)
+
+        with mock.patch.object(
+            preview_module.CurrentFileLocationResolver,
+            "open_resolved",
+            new=replace_then_open,
+        ):
+            response, _ = self._execute(preview=True, rows=self._rows(101))
+        data = response.json()["data"]
+        self.assertEqual(data["preview_status"], "partially_available")
+        self.assertEqual(data["preview_thumbnail_count"], 0)
+        self.assertEqual(list(self.preview_root.rglob("*.jpg")), [])
+        self.assertEqual(list(self.preview_root.rglob("*.tmp")), [])
 
     def test_missing_source_is_safe_and_does_not_change_search_counts(self) -> None:
         response, client = self._execute(preview=True, rows=self._rows(101, 104))

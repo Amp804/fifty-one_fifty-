@@ -10,6 +10,11 @@ from typing import Any
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from library_manager.db.readonly import ReadOnlySQLite
+from library_manager.file_location import (
+    CurrentFileLocationError,
+    CurrentFileLocationResolver,
+    VerifiedCurrentFileRead,
+)
 from library_manager.image_io.decode_report import list_decode_failures
 
 
@@ -75,6 +80,40 @@ def classify_file(path: str | Path, extension: str | None = None) -> BrokenFileC
     )
 
 
+def classify_verified_file(
+    verified: VerifiedCurrentFileRead,
+    extension: str | None = None,
+) -> BrokenFileClassification:
+    path = verified.location.path
+    ext = (extension or path.suffix or "").lower()
+    notes: list[str] = []
+    size = verified.size_bytes
+    first = _first_bytes_handle(verified)
+    signature = signature_name(first)
+    pillow_ok, pillow_error = _pillow_decode_handle(verified)
+    opencv_ok, opencv_error = _opencv_decode_handle(verified)
+    category = category_from_evidence(ext, size, first, signature, pillow_ok, opencv_ok)
+    if ext and signature != "unknown" and not _extension_matches_signature(ext, signature):
+        notes.append("Extension does not match detected signature.")
+    if pillow_ok is False and opencv_ok is True:
+        notes.append("OpenCV decoded but Pillow did not.")
+    if pillow_ok is True and opencv_ok is False:
+        notes.append("Pillow decoded but OpenCV did not.")
+    return BrokenFileClassification(
+        path=str(path),
+        extension=ext,
+        size_bytes=size,
+        category=category,
+        signature=signature,
+        first_bytes_hex=first.hex(),
+        pillow_ok=pillow_ok,
+        pillow_error=pillow_error,
+        opencv_ok=opencv_ok,
+        opencv_error=opencv_error,
+        notes=notes,
+    )
+
+
 def category_from_evidence(
     extension: str,
     size: int | None,
@@ -122,12 +161,62 @@ def signature_name(first: bytes) -> str:
     return "unknown"
 
 
-def classify_decode_failure_rows(rows: list[dict[str, Any]], *, limit: int | None = None) -> list[dict[str, Any]]:
+def classify_decode_failure_rows(
+    rows: list[dict[str, Any]],
+    *,
+    location_resolver: CurrentFileLocationResolver,
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
     out = []
-    for row in rows[: limit or len(rows)]:
-        classification = classify_file(row.get("absolute_path") or row.get("path") or "", row.get("extension"))
+    selected_rows = rows[: limit or len(rows)]
+    file_ids = [
+        int(row["file_id"])
+        for row in selected_rows
+        if not isinstance(row.get("file_id"), bool) and str(row.get("file_id") or "").isdigit()
+    ]
+    batch = location_resolver.resolve_file_ids_with_errors(file_ids)
+    for row in selected_rows:
         payload = dict(row)
-        payload["broken_file_classification"] = classification.to_dict()
+        try:
+            file_id = int(row.get("file_id"))
+        except (TypeError, ValueError):
+            file_id = -1
+        error = batch.errors.get(file_id)
+        current = batch.locations.get(file_id)
+        if error is not None or current is None:
+            exc = error or CurrentFileLocationError("invalid_file_id", "A valid integer file_id is required.")
+            payload["broken_file_classification"] = {
+                "path": None,
+                "extension": str(row.get("extension") or "").lower(),
+                "size_bytes": None,
+                "category": "current_location_unavailable",
+                "signature": "unknown",
+                "first_bytes_hex": "",
+                "pillow_ok": False,
+                "pillow_error": str(exc),
+                "opencv_ok": None,
+                "opencv_error": None,
+                "notes": [f"Current location resolution failed: {exc.code}."],
+            }
+        else:
+            try:
+                with location_resolver.open_resolved(current) as verified:
+                    classification = classify_verified_file(verified, row.get("extension"))
+                payload["broken_file_classification"] = classification.to_dict()
+            except CurrentFileLocationError as exc:
+                payload["broken_file_classification"] = {
+                    "path": None,
+                    "extension": str(row.get("extension") or "").lower(),
+                    "size_bytes": None,
+                    "category": "current_location_unavailable",
+                    "signature": "unknown",
+                    "first_bytes_hex": "",
+                    "pillow_ok": False,
+                    "pillow_error": str(exc),
+                    "opencv_ok": None,
+                    "opencv_error": None,
+                    "notes": [f"Verified read failed: {exc.code}."],
+                }
         out.append(payload)
     return out
 
@@ -144,12 +233,27 @@ def split_shared_and_face_only(rows: list[dict[str, Any]]) -> dict[str, list[dic
     return {"shared_all_core": shared, "face_only": face_only}
 
 
-def write_broken_file_report(db: ReadOnlySQLite, output_dir: Path, *, max_shared: int = 740, max_face_only: int = 10) -> dict[str, Path]:
+def write_broken_file_report(
+    db: ReadOnlySQLite,
+    output_dir: Path,
+    *,
+    location_resolver: CurrentFileLocationResolver,
+    max_shared: int = 740,
+    max_face_only: int = 10,
+) -> dict[str, Path]:
     output_dir.mkdir(parents=True, exist_ok=True)
     rows = list_decode_failures(db)
     split = split_shared_and_face_only(rows)
-    shared = classify_decode_failure_rows(split["shared_all_core"], limit=max_shared)
-    face_only = classify_decode_failure_rows(split["face_only"], limit=max_face_only)
+    shared = classify_decode_failure_rows(
+        split["shared_all_core"],
+        location_resolver=location_resolver,
+        limit=max_shared,
+    )
+    face_only = classify_decode_failure_rows(
+        split["face_only"],
+        location_resolver=location_resolver,
+        limit=max_face_only,
+    )
     summary = summarize_classifications(shared, face_only)
     json_path = output_dir / "broken_file_classification.json"
     md_path = output_dir / "broken_file_classification.md"
@@ -225,6 +329,43 @@ def _opencv_decode(path: Path) -> tuple[bool | None, str | None]:
         return None, "OpenCV or NumPy is not installed."
     try:
         data = np.fromfile(str(path), dtype=np.uint8)
+        if data.size == 0:
+            return False, "OpenCV input buffer is empty."
+        image = cv2.imdecode(data, cv2.IMREAD_UNCHANGED)
+        return image is not None, None if image is not None else "cv2.imdecode returned None."
+    except Exception as exc:  # pragma: no cover - defensive optional dependency path
+        return False, f"{type(exc).__name__}: {exc}"[:500]
+
+
+def _first_bytes_handle(verified: VerifiedCurrentFileRead, length: int = 64) -> bytes:
+    try:
+        verified.handle.seek(0)
+        return verified.handle.read(length)
+    except (OSError, ValueError):
+        return b""
+
+
+def _pillow_decode_handle(verified: VerifiedCurrentFileRead) -> tuple[bool, str | None]:
+    try:
+        verified.handle.seek(0)
+        with Image.open(verified.handle) as image:
+            ImageOps.exif_transpose(image).load()
+        return True, None
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        return False, f"{type(exc).__name__}: {exc}"[:500]
+
+
+def _opencv_decode_handle(verified: VerifiedCurrentFileRead) -> tuple[bool | None, str | None]:
+    if os.environ.get("LIBRARY_MANAGER_ENABLE_OPENCV_PROBE") != "1":
+        return None, "OpenCV probe disabled; set LIBRARY_MANAGER_ENABLE_OPENCV_PROBE=1 to enable."
+    try:
+        import cv2  # type: ignore
+        import numpy as np  # type: ignore
+    except Exception:
+        return None, "OpenCV or NumPy is not installed."
+    try:
+        verified.handle.seek(0)
+        data = np.frombuffer(verified.handle.read(), dtype=np.uint8)
         if data.size == 0:
             return False, "OpenCV input buffer is empty."
         image = cv2.imdecode(data, cv2.IMREAD_UNCHANGED)

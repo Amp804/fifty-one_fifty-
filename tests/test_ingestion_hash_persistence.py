@@ -23,6 +23,7 @@ from library_manager.asset_identity import (
 from library_manager.config import AppConfig
 from library_manager.db.controlled_writer import ControlledExactHashWriter, ControlledSQLiteWriter
 from library_manager.db.readonly import ReadOnlySQLite
+from library_manager.file_location import CurrentFileLocationError
 from library_manager.ingestion_hash_persistence import (
     HASH_PERSISTENCE_CONFIRMATION_TOKEN,
     ExactHashPersistenceService,
@@ -36,7 +37,7 @@ FIXTURE = Path(__file__).resolve().parent / "fixtures" / "synthetic_library_fixt
 class IngestionHashPersistenceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.repo_root = Path(self.tmp.name)
+        self.repo_root = Path(self.tmp.name).resolve()
         self.root = self.repo_root / "hash_root"
         self.batch_root = self.root / "batch"
         self.many_root = self.root / "many"
@@ -210,6 +211,49 @@ class IngestionHashPersistenceTests(unittest.TestCase):
         self.assertEqual(result["inserted_file_ids"], [file_id])
         self.assertEqual(len(result["inserted_hash_ids"]), 1)
         self.assertNotEqual(result["inserted_file_ids"][0], result["inserted_hash_ids"][0])
+
+    def test_legacy_stored_path_is_never_hashed_or_revalidated(self) -> None:
+        file_id = self.file_ids[0]
+        current_path = self.batch_root / "keep.jpg"
+        legacy_path = self.repo_root / "legacy_G_equivalent" / "batch" / "keep.jpg"
+        legacy_path.parent.mkdir(parents=True)
+        legacy_path.write_bytes(b"old!-bytes")
+        self.assertEqual(legacy_path.stat().st_size, current_path.stat().st_size)
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                "UPDATE files SET path = ? WHERE file_id = ?",
+                (str(legacy_path), file_id),
+            )
+            conn.commit()
+
+        opened: list[Path] = []
+        real_open = os.open
+
+        def recording_open(path, *args, **kwargs):
+            if isinstance(path, (str, os.PathLike)):
+                opened.append(Path(path))
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch("library_manager.file_location.os.open", side_effect=recording_open):
+            result = self._service().persist(
+                IngestionHashPersistenceRequest(
+                    profile="fixture",
+                    root_id="hash_root",
+                    relative_path="batch",
+                    file_ids=[file_id],
+                    apply=True,
+                    confirmation_token=self.ct,
+                    operation_id="hash-current-location-only",
+                )
+            )
+
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["inserted_count"], 1)
+        self.assertIn(current_path, opened)
+        self.assertNotIn(legacy_path, opened)
+        expected = hashlib.sha256(current_path.read_bytes()).hexdigest()
+        self.assertEqual(self._fetch_hash_row(file_id)["content_hash"], expected)
+        self.assertNotEqual(expected, hashlib.sha256(legacy_path.read_bytes()).hexdigest())
 
     def test_duplicate_content_is_reported_but_permitted(self) -> None:
         first = self._service().persist(
@@ -401,8 +445,14 @@ class IngestionHashPersistenceTests(unittest.TestCase):
     def test_missing_and_unreadable_files_block_apply(self) -> None:
         self._mark_file_missing(self.file_ids[4])
 
-        with mock.patch("library_manager.ingestion_hash_persistence._sha256_file", side_effect=OSError("unreadable")):
-            unreadable = self._service().persist(
+        unreadable_service = self._service()
+
+        def reject_open(stage, file_id, path):
+            if stage == "after_pre_open_validation":
+                raise CurrentFileLocationError("unreadable_file", "fixture unreadable")
+
+        unreadable_service.file_location_resolver.verification_hook = reject_open
+        unreadable = unreadable_service.persist(
                 IngestionHashPersistenceRequest(
                     profile="fixture",
                     root_id="hash_root",
@@ -433,13 +483,17 @@ class IngestionHashPersistenceTests(unittest.TestCase):
     def test_changed_during_hash_blocks_apply(self) -> None:
         target = self.batch_root / "changed.jpg"
 
-        def mutate_then_hash(path: Path) -> str:
-            if path == target:
-                path.write_bytes(b"changed-during-hash")
-            return hashlib.sha256(path.read_bytes()).hexdigest()
+        mutated = False
 
-        with mock.patch("library_manager.ingestion_hash_persistence._sha256_file", side_effect=mutate_then_hash):
-            result = self._service().persist(
+        def mutate_after_open(stage, file_id, path):
+            nonlocal mutated
+            if stage == "after_descriptor_open" and path == target and not mutated:
+                mutated = True
+                path.write_bytes(b"changed-during-hash")
+
+        service = self._service()
+        service.file_location_resolver.verification_hook = mutate_after_open
+        result = service.persist(
                 IngestionHashPersistenceRequest(
                     profile="fixture",
                     root_id="hash_root",
@@ -452,6 +506,51 @@ class IngestionHashPersistenceTests(unittest.TestCase):
             )
         self.assertEqual(result["status"], "blocked")
         self.assertGreaterEqual(result["unstable_count"], 1)
+
+    def test_same_size_same_mtime_replacement_during_verified_hash_persists_no_row(self) -> None:
+        target = self.batch_root / "keep.jpg"
+        before = target.stat()
+        replacement_bytes = b"Z" * before.st_size
+        replaced = False
+
+        def replace_after_descriptor_open(stage, file_id, path):
+            nonlocal replaced
+            if stage != "after_descriptor_open" or path != target or replaced:
+                return
+            replaced = True
+            replacement = path.with_suffix(".replacement")
+            replacement.write_bytes(replacement_bytes)
+            os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+            try:
+                os.replace(replacement, path)
+            except OSError as exc:
+                replacement.unlink(missing_ok=True)
+                raise CurrentFileLocationError(
+                    "replacement_blocked_by_platform",
+                    "The platform denied replacement while the verified descriptor was open.",
+                ) from exc
+
+        service = self._service()
+        service.file_location_resolver.verification_hook = replace_after_descriptor_open
+        result = service.persist(
+            IngestionHashPersistenceRequest(
+                profile="fixture",
+                root_id="hash_root",
+                relative_path="batch",
+                file_ids=[self.file_ids[0]],
+                apply=True,
+                confirmation_token=self.ct,
+                operation_id="hash-same-metadata-replacement",
+            )
+        )
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["inserted_count"], 0)
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM asset_hashes WHERE file_id=? AND hash_algorithm='sha256'",
+                (self.file_ids[0],),
+            ).fetchone()[0]
+        self.assertEqual(count, 0)
 
     def test_query_counts_are_chunk_bounded(self) -> None:
         result = self._service().persist(

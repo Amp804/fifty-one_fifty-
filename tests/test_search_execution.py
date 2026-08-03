@@ -19,7 +19,9 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from library_manager.api.app import create_app
+from library_manager.config import load_config
 from library_manager.db.readonly import ReadOnlySQLite
+from library_manager.file_location import CurrentFileLocationResolver
 from library_manager.person_identity_evidence import PersonEvidenceAvailability, is_authoritative_person_link
 from library_manager.search_export import (
     ANNOTATION_FIELDS,
@@ -47,9 +49,16 @@ FIXTURE = Path(__file__).resolve().parent / "fixtures" / "synthetic_library_fixt
 class SearchExecutionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.db_path = Path(self.tmp.name) / "fixture.sqlite"
+        self.temp_root = Path(self.tmp.name).resolve()
+        self.db_path = self.temp_root / "fixture.sqlite"
         shutil.copy2(FIXTURE, self.db_path)
-        self.config_path = Path(self.tmp.name) / "config.json"
+        self.configured_roots = {
+            root_id: self.temp_root / "configured_roots" / root_id
+            for root_id in ("ig", "decided", "erome2", "erome_new", "big_dataset_good_Copy")
+        }
+        for root_path in self.configured_roots.values():
+            root_path.mkdir(parents=True)
+        self.config_path = self.temp_root / "config.json"
         self.config_path.write_text(
             json.dumps(
                 {
@@ -57,13 +66,13 @@ class SearchExecutionTests(unittest.TestCase):
                         "production_path": str(self.db_path),
                         "fixture_path": str(self.db_path),
                     },
-                    "paths": {"reports_dir": str(Path(self.tmp.name) / "reports")},
+                    "paths": {"reports_dir": str(self.temp_root / "reports")},
                     "library_roots": [
                         {
                             "root_id": root_id,
                             "name": root_id,
                             "database_root_name": root_id,
-                            "path": f"G:\\fixture\\{root_id}",
+                            "path": str(self.configured_roots[root_id]),
                             "enabled": True,
                             "order": index,
                         }
@@ -78,6 +87,10 @@ class SearchExecutionTests(unittest.TestCase):
         self.previous_config = os.environ.get("LIBRARY_MANAGER_CONFIG")
         os.environ["LIBRARY_MANAGER_CONFIG"] = str(self.config_path)
         self._add_synthetic_image_embeddings()
+        self.location_resolver = CurrentFileLocationResolver(
+            ReadOnlySQLite(self.db_path),
+            load_config(),
+        )
 
     def tearDown(self) -> None:
         if self.previous_config is None:
@@ -2291,6 +2304,7 @@ class SearchExecutionTests(unittest.TestCase):
             "html",
             generated_at="2026-07-11T00:00:00Z",
             thumbnail_options=SearchThumbnailOptions(thumbnail_dir=thumbnail_dir, size=64),
+            location_resolver=self.location_resolver,
         )
         thumb_path = thumbnail_dir / "file_101_region_1_row_0001.jpg"
         self.assertTrue(thumb_path.exists())
@@ -2733,7 +2747,7 @@ class SearchExecutionTests(unittest.TestCase):
         )
 
     def _create_test_image(self, name: str, *, size: tuple[int, int]) -> Path:
-        path = Path(self.tmp.name) / "source_images" / name
+        path = self.configured_roots["ig"] / "source_images" / name
         path.parent.mkdir(parents=True, exist_ok=True)
         image = Image.new("RGB", size, color=(20, 80, 140))
         image.save(path, "JPEG")
@@ -2741,13 +2755,20 @@ class SearchExecutionTests(unittest.TestCase):
 
     def _point_file_to_image(self, file_id: int, path: Path, *, width: int, height: int) -> None:
         with closing(sqlite3.connect(self.db_path)) as conn:
+            root_name = str(
+                conn.execute(
+                    "SELECT root_name FROM files WHERE file_id = ?",
+                    (file_id,),
+                ).fetchone()[0]
+            )
+            relative_path = path.relative_to(self.configured_roots[root_name]).as_posix()
             conn.execute(
                 """
                 UPDATE files
-                SET path = ?, width = ?, height = ?, missing = 0
+                SET path = ?, relative_path = ?, width = ?, height = ?, missing = 0
                 WHERE file_id = ?
                 """,
-                (str(path), width, height, file_id),
+                (str(path), relative_path, width, height, file_id),
             )
             conn.commit()
 

@@ -14,6 +14,7 @@ from library_manager.face_search.artifacts import attach_review_artifacts
 from library_manager.face_search.repository import FaceSearchRepository
 from library_manager.face_search.review_html import face_search_result_to_html
 from library_manager.face_search.schemas import CompatibleFaceRequest, SimilarFaceRequest
+from library_manager.file_location import CurrentFileLocationResolver
 
 from .deps import get_db
 from .envelope import envelope
@@ -52,12 +53,17 @@ def similar_faces_review_html(
     include_images: bool = Query(False),
 ):
     try:
-        result = FaceSearchRepository(get_db(profile)).find_similar(request)
+        db = get_db(profile)
+        result = FaceSearchRepository(db).find_similar(request)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if include_images and result.get("status") in {"ok", "partial"}:
         output_dir = load_config().paths.reports_dir / "face_search_review" / f"anchor_{request.anchor_file_id or 'path'}"
-        result = attach_review_artifacts(result, output_dir)
+        result = attach_review_artifacts(
+            result,
+            output_dir,
+            location_resolver=CurrentFileLocationResolver(db, load_config()),
+        )
     return face_search_result_to_html(result)
 
 
@@ -68,12 +74,17 @@ def compatible_faces_review_html(
     include_images: bool = Query(False),
 ):
     try:
-        result = FaceSearchRepository(get_db(profile)).find_compatible(request)
+        db = get_db(profile)
+        result = FaceSearchRepository(db).find_compatible(request)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if include_images and result.get("status") in {"ok", "partial"}:
         output_dir = load_config().paths.reports_dir / "face_search_review" / f"compatible_anchor_{request.anchor_file_id or 'path'}"
-        result = attach_review_artifacts(result, output_dir)
+        result = attach_review_artifacts(
+            result,
+            output_dir,
+            location_resolver=CurrentFileLocationResolver(db, load_config()),
+        )
     return face_search_result_to_html(result)
 
 

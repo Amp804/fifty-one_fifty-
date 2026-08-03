@@ -30,7 +30,7 @@ from tools.preflight_relocation import main as preflight_cli
 class RelocationPreflightTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.repo_root = Path(self.tmp.name)
+        self.repo_root = Path(self.tmp.name).resolve()
         self.library_root = self.repo_root / "library"
         self.library_root.mkdir()
         self.working_sets = self.library_root
@@ -93,8 +93,8 @@ class RelocationPreflightTests(unittest.TestCase):
         self.assertEqual(inventory["exact_hash_invalid_count"], 3)
         self.assertEqual(inventory["orphan_hash_rows"], 1)
         self.assertEqual(inventory["relative_path_missing_count"], 1)
-        self.assertEqual(inventory["source_missing_count"], 1)
-        self.assertEqual(inventory["source_unreadable_count"], 1)
+        self.assertEqual(inventory["source_missing_count"], 0)
+        self.assertEqual(inventory["source_unreadable_count"], 2)
         self.assertTrue(inventory["overlapping_root_relationships"])
         self.assertTrue(
             any(
