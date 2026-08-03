@@ -77,7 +77,10 @@ class ProviderTests(unittest.TestCase):
 class RelocationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.config_path = Path(self.tmp.name) / "config.json"
+        self.temp_root = Path(self.tmp.name).resolve()
+        self.config_path = self.temp_root / "config.json"
+        self.current_root = self.temp_root / "configured_K_equivalent" / "ig"
+        self.current_root.mkdir(parents=True)
         config_payload = {
             "database": {"production_path": str(FIXTURE), "fixture_path": str(FIXTURE)},
             "library_roots": [
@@ -85,7 +88,7 @@ class RelocationTests(unittest.TestCase):
                     "root_id": "ig",
                     "name": "ig",
                     "database_root_name": "ig",
-                    "path": r"G:\photo_data\working_sets\ig",
+                    "path": str(self.current_root),
                     "role": "library",
                     "enabled": True,
                 }
@@ -106,9 +109,27 @@ class RelocationTests(unittest.TestCase):
     def test_root_locations_and_readiness(self) -> None:
         locations = self.service.root_locations("ig")
         self.assertGreaterEqual(len(locations["locations"]), 2)
+        self.assertEqual(locations["current_path"], str(self.current_root))
+        self.assertEqual(locations["current_filesystem_root"], str(self.current_root))
+        self.assertEqual(locations["current_path_source"], "configuration")
+        self.assertTrue(locations["current_path_authoritative"])
+        self.assertEqual(locations["database_root_path_evidence"], r"G:\photo_data\working_sets\ig")
+        self.assertEqual(locations["database_path_evidence_role"], "legacy_root_identity_evidence")
+        self.assertFalse(locations["database_root_evidence"]["authoritative_current"])
+        self.assertFalse(locations["database_path_matches_configured_current"])
+        self.assertTrue(locations["root_identity_proven"])
+        self.assertTrue(locations["current_resolution_available"])
+        self.assertTrue(all(not row["authoritative_current"] for row in locations["locations"]))
+        self.assertTrue(
+            any(row["recorded_location_status"] == "current" for row in locations["locations"])
+        )
         readiness = self.service.relocation_readiness("ig")
         self.assertFalse(readiness["ready_for_apply"])
         self.assertTrue(readiness["stable_id_checks"]["file_ids_preserved"])
+        self.assertEqual(readiness["current_path"], str(self.current_root))
+        self.assertEqual(readiness["database_root_path_evidence"], r"G:\photo_data\working_sets\ig")
+        self.assertTrue(readiness["root_identity_proven"])
+        self.assertTrue(readiness["current_resolution_available"])
 
     def test_relocation_preview_preserves_stable_evidence(self) -> None:
         preview = self.service.relocation_preview(
@@ -133,9 +154,21 @@ class RelocationTests(unittest.TestCase):
 
     def test_relocation_api_routes(self) -> None:
         client = TestClient(create_app())
+        locations = client.get("/roots/ig/locations?profile=fixture")
+        self.assertEqual(locations.status_code, 200)
+        location_data = locations.json()["data"]
+        self.assertEqual(location_data["current_filesystem_root"], str(self.current_root))
+        self.assertEqual(location_data["database_root_path_evidence"], r"G:\photo_data\working_sets\ig")
+        self.assertTrue(location_data["root_identity_proven"])
+        self.assertTrue(location_data["current_resolution_available"])
         response = client.get("/roots/ig/relocation-readiness?profile=fixture")
         self.assertEqual(response.status_code, 200)
-        self.assertTrue(response.json()["data"]["exists"])
+        readiness_data = response.json()["data"]
+        self.assertTrue(readiness_data["exists"])
+        self.assertEqual(readiness_data["current_path"], str(self.current_root))
+        self.assertEqual(readiness_data["current_path_source"], "configuration")
+        self.assertTrue(readiness_data["current_path_authoritative"])
+        self.assertFalse(readiness_data["database_path_matches_configured_current"])
         preview = client.post(
             "/roots/ig/relocation/preview?profile=fixture",
             json={"new_base_path": r"H:\image_library\ig", "max_samples": 2},

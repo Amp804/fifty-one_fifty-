@@ -12,6 +12,8 @@ Absolute paths and drive letters are operational configuration only. A future SS
 
 Changing a configured path from one drive to another does not change `root_id` or the intended `database_root_name`. A correct explicit mapping remains relocation-stable when the configured path no longer matches historical SQLite path evidence because the database name itself remains observable in SQLite. An explicit typo is not proof and blocks with `unproven_database_root`. This PR does not edit local production configuration or production rows.
 
+`GET /roots/{root_id}/locations` and `GET /roots/{root_id}/relocation-readiness` keep three facts separate: the proven database root name, SQLite root-path evidence, and the configured current physical root. Recorded `root_locations.location_status` values are retained as recorded relocation history/candidate evidence and are never authoritative current-path claims. The compatibility field `current_path`, when present, is configuration-derived and is accompanied by `current_path_source=configuration`; it is `null` when root identity cannot be proven. Missing, duplicated, conflicting, ambiguous, or unproven mappings return a blocked response without a current path.
+
 The immutable-identity foundation adds a separate portable `asset_id` mapping
 while preserving every numeric `file_id`. The read-only asset reconciliation
 preview reconstructs locations from current root configuration plus relative

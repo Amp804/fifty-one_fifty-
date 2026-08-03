@@ -60,18 +60,10 @@ class RelocationService:
 
     def root_locations(self, root_id: str) -> dict[str, Any]:
         try:
-            resolved = self.root_resolver.resolve(root_id, require_database=False, require_enabled=False)
+            location_contract = self._root_location_contract(root_id)
         except LibraryRootResolutionError as exc:
-            return {
-                "root_id": root_id,
-                "logical_root_id": None,
-                "locations": [],
-                "status": "blocked",
-                "blocked_reasons": [str(exc)],
-                "validation_errors": [exc.operator_dict()],
-                "authoritative": False,
-            }
-        logical_root_id = resolved.logical_root_id
+            return self._blocked_root_location_contract(root_id, exc, locations=[])
+        logical_root_id = str(location_contract["logical_root_id"])
         if self.db.table_exists("root_locations"):
             rows = self.db.fetch_all(
                 """
@@ -85,53 +77,46 @@ class RelocationService:
             )
         else:
             rows = []
-        if not rows:
-            root = self._root_row(logical_root_id)
-            if root:
-                rows = [
-                    {
-                        "root_location_id": None,
-                        "root_id": logical_root_id,
-                        "path": root.get("path"),
-                        "location_status": "current",
-                        "first_seen": root.get("last_config_seen"),
-                        "last_seen": root.get("last_config_seen"),
-                        "notes": "Derived from current root table; no location history table exists.",
-                    }
-                ]
+        recorded_locations = [
+            {
+                **row,
+                "recorded_location_status": row.get("location_status"),
+                "path_role": "recorded_relocation_evidence",
+                "authoritative_current": False,
+            }
+            for row in rows
+        ]
         return {
-            "root_id": logical_root_id,
-            "logical_root_id": logical_root_id,
-            "database_root_name": resolved.database_root_name,
-            "display_name": resolved.display_name,
-            "locations": rows,
+            **location_contract,
+            "locations": recorded_locations,
             "authoritative": False,
-            "note": "Phase 2 read-only root-location view; production relocation is not implemented.",
+            "note": (
+                "Recorded location rows and SQLite root paths are legacy, candidate, or diagnostic evidence. "
+                "Only the proven configured root supplies the current physical path; production relocation is not implemented."
+            ),
         }
 
     def relocation_readiness(self, root_id: str) -> dict[str, Any]:
         try:
-            resolved = self.root_resolver.resolve(root_id, require_database=True, require_enabled=False)
+            location_contract = self._root_location_contract(root_id)
         except LibraryRootResolutionError as exc:
+            return self._blocked_root_location_contract(root_id, exc, exists=False)
+        logical_root_id = str(location_contract["logical_root_id"])
+        database_root_name = str(location_contract["database_root_name"])
+        root = self._inventory_root(logical_root_id)
+        if root is None:
             return {
-                "root_id": root_id,
+                **location_contract,
                 "exists": False,
                 "status": "blocked",
-                "blocked_reasons": [str(exc)],
-                "validation_errors": [exc.operator_dict()],
+                "ready_for_preview": False,
+                "ready_for_apply": False,
+                "blocked_reasons": ["Resolved root inventory evidence is unavailable."],
             }
-        root = self._inventory_root(resolved.logical_root_id)
-        if root is None:
-            return {"root_id": root_id, "exists": False}
-        current = self._root_row(resolved.logical_root_id)
-        stable_checks = self._stable_id_checks(str(resolved.database_root_name))
+        stable_checks = self._stable_id_checks(database_root_name)
         return {
-            "root_id": resolved.logical_root_id,
-            "logical_root_id": resolved.logical_root_id,
-            "database_root_name": resolved.database_root_name,
-            "display_name": resolved.display_name,
+            **location_contract,
             "exists": True,
-            "current_path": current.get("path") if current else root.get("configured_path") or root.get("sqlite_path"),
             "file_counts": {
                 "file_count": int(root.get("registered_file_count") or 0),
                 "missing_count": int(root.get("relative_path_missing_count") or 0),
@@ -141,9 +126,108 @@ class RelocationService:
             "ready_for_preview": True,
             "ready_for_apply": False,
             "notes": [
-                "Preview can regenerate absolute paths from root + relative_path.",
+                "Preview resolves current paths from proven configuration + database root identity + relative_path.",
+                "SQLite root paths and recorded location statuses remain non-authoritative evidence.",
                 "Apply, rollback, production path updates, and filesystem moves are intentionally unavailable.",
             ],
+        }
+
+    def _root_location_contract(self, root_id: str) -> dict[str, Any]:
+        resolved = self.root_resolver.resolve(
+            root_id,
+            require_database=True,
+            require_enabled=False,
+        )
+        database_root_name = str(resolved.database_root_name or "")
+        observed = next(
+            (
+                row
+                for row in self.root_resolver.observed_database_roots()
+                if str(row.get("database_root_name") or "") == database_root_name
+            ),
+            None,
+        )
+        configured_current_path = str(resolved.filesystem_root)
+        database_root_path_evidence = (
+            str(observed.get("path") or "").strip() or None
+            if observed is not None
+            else None
+        )
+        database_path_matches_configured_current = (
+            normalize_path_key(database_root_path_evidence) == normalize_path_key(configured_current_path)
+            if database_root_path_evidence is not None
+            else None
+        )
+        warnings = list(resolved.warnings)
+        if database_path_matches_configured_current is False:
+            warnings.append(
+                "SQLite root path evidence differs from the configured current physical root; "
+                "the configured path remains authoritative after root-name identity proof."
+            )
+        return {
+            "root_id": resolved.logical_root_id,
+            "logical_root_id": resolved.logical_root_id,
+            "display_name": resolved.display_name,
+            "configured_database_root_name": resolved.configured_database_root_name,
+            "database_root_name": resolved.database_root_name,
+            "root_identity_proven": bool(resolved.database_mapping_proven),
+            "database_mapping_proven": bool(resolved.database_mapping_proven),
+            "current_resolution_available": True,
+            "configured_current_path": configured_current_path,
+            "current_filesystem_root": configured_current_path,
+            "current_path": configured_current_path,
+            "current_path_source": "configuration",
+            "current_path_authoritative": True,
+            "database_root_path_evidence": database_root_path_evidence,
+            "database_path_evidence_role": "legacy_root_identity_evidence",
+            "database_path_matches_configured_current": database_path_matches_configured_current,
+            "database_root_evidence": (
+                {
+                    **dict(observed),
+                    "path_role": "legacy_root_identity_evidence",
+                    "authoritative_current": False,
+                }
+                if observed is not None
+                else None
+            ),
+            "resolution_source": resolved.resolution_source,
+            "status": "ok",
+            "blocked_reasons": [],
+            "validation_errors": [],
+            "warnings": warnings,
+        }
+
+    def _blocked_root_location_contract(
+        self,
+        root_id: str,
+        exc: LibraryRootResolutionError,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        return {
+            "root_id": root_id,
+            "logical_root_id": None,
+            "display_name": None,
+            "configured_database_root_name": None,
+            "database_root_name": None,
+            "root_identity_proven": False,
+            "database_mapping_proven": False,
+            "current_resolution_available": False,
+            "configured_current_path": None,
+            "current_filesystem_root": None,
+            "current_path": None,
+            "current_path_source": None,
+            "current_path_authoritative": False,
+            "database_root_path_evidence": None,
+            "database_path_evidence_role": "legacy_root_identity_evidence",
+            "database_path_matches_configured_current": None,
+            "database_root_evidence": None,
+            "resolution_source": None,
+            "status": "blocked",
+            "blocked_reasons": [str(exc)],
+            "validation_errors": [exc.operator_dict()],
+            "warnings": [],
+            "authoritative": False,
+            **extra,
         }
 
     def relocation_preview(self, root_id: str, request: RelocationPreviewRequest) -> dict[str, Any]:
@@ -227,7 +311,7 @@ class RelocationService:
                 "exists": bool(root),
                 "operation_type": "relocation_preview",
                 "apply_enabled": False,
-                "old_base_path": root.get("configured_path") or root.get("sqlite_path"),
+                "old_base_path": str(resolved.filesystem_root),
                 "new_base_path": request.new_base_path,
                 "sample_count": len(samples),
                 "missing_destination_count": missing,
@@ -472,6 +556,16 @@ class RelocationService:
             root_key = str(root.get("database_root_name") or "")
             logical_root_id = str(root.get("root_id") or "") or None
             proposed_location = (proposed_root_paths or {}).get(str(logical_root_id or ""))
+            configured_current_path = root.get("configured_path")
+            database_root_path_evidence = root.get("sqlite_path")
+            root_identity_proven = bool(root.get("database_mapping_proven"))
+            current_resolution_available = bool(root_identity_proven and configured_current_path)
+            database_path_matches_configured_current = (
+                normalize_path_key(str(database_root_path_evidence))
+                == normalize_path_key(str(configured_current_path))
+                if database_root_path_evidence and configured_current_path
+                else None
+            )
             root_summary = {
                 **root,
                 **file_stats["per_root"].get(root_key, {}),
@@ -483,7 +577,15 @@ class RelocationService:
                 **self._stable_id_counts(root_key),
                 "logical_root_id": logical_root_id,
                 "database_root_name": root.get("database_root_name"),
-                "current_filesystem_root": root.get("configured_path"),
+                "root_identity_proven": root_identity_proven,
+                "current_resolution_available": current_resolution_available,
+                "configured_current_path": configured_current_path,
+                "current_filesystem_root": configured_current_path if current_resolution_available else None,
+                "current_path_source": "configuration" if current_resolution_available else None,
+                "current_path_authoritative": current_resolution_available,
+                "database_root_path_evidence": database_root_path_evidence,
+                "database_path_evidence_role": "legacy_root_identity_evidence",
+                "database_path_matches_configured_current": database_path_matches_configured_current,
                 "proposed_filesystem_root": proposed_location,
                 "identity_stable": bool(logical_root_id),
                 "location_change_only": bool(logical_root_id and proposed_location),
@@ -852,7 +954,7 @@ class RelocationService:
             if root.get("root_id") and root.get("database_root_name")
         ]
         proposed_bases = {
-            root_id: str(proposed_root_paths.get(root_id) or root.get("configured_path") or root.get("sqlite_path") or "")
+            root_id: str(proposed_root_paths.get(root_id) or root.get("configured_path") or "")
             for root_id, _database_root_name, root in selected_roots
         }
         per_root_samples: dict[str, list[dict[str, Any]]] = defaultdict(list)
