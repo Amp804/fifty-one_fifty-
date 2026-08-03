@@ -35,6 +35,7 @@ class RelocationPreflightTests(unittest.TestCase):
         self.library_root.mkdir()
         self.working_sets = self.library_root
         self.ig_root = self.library_root / "ig"
+        self.legacy_ig_root_evidence = self.repo_root / "legacy_G_equivalent" / "ig"
         self.erome2_root = self.library_root / "new_set" / "2 erome 2"
         self.decided_good_root = self.library_root / "new_set" / "decided" / "good"
         self.decided_people_root = self.library_root / "new_set" / "decided" / "people"
@@ -111,6 +112,38 @@ class RelocationPreflightTests(unittest.TestCase):
         ig_summary = next(row for row in inventory["root_summaries"] if row["root_id"] == "ig")
         self.assertEqual(ig_summary["exact_hash_valid_count"], 1)
         self.assertEqual(ig_summary["missing_relative_paths"], 1)
+        self.assertEqual(ig_summary["configured_current_path"], str(self.ig_root))
+        self.assertEqual(ig_summary["current_filesystem_root"], str(self.ig_root))
+        self.assertEqual(ig_summary["current_path_source"], "configuration")
+        self.assertTrue(ig_summary["current_path_authoritative"])
+        self.assertEqual(ig_summary["database_root_path_evidence"], str(self.legacy_ig_root_evidence))
+        self.assertEqual(ig_summary["database_path_evidence_role"], "legacy_root_identity_evidence")
+        self.assertFalse(ig_summary["database_path_matches_configured_current"])
+        self.assertTrue(ig_summary["root_identity_proven"])
+        self.assertTrue(ig_summary["current_resolution_available"])
+
+    def test_cli_inventory_keeps_configured_current_path_separate_from_sqlite_evidence(self) -> None:
+        payload = json.loads(
+            self._run_cli(
+                [
+                    "--profile",
+                    "fixture",
+                    "--root-id",
+                    "ig",
+                    "--sample-limit",
+                    "1",
+                    "--filesystem-check-limit",
+                    "1",
+                ]
+            )
+        )
+        root = payload["root_summaries"][0]
+        self.assertEqual(root["configured_current_path"], str(self.ig_root))
+        self.assertEqual(root["current_filesystem_root"], str(self.ig_root))
+        self.assertEqual(root["current_path_source"], "configuration")
+        self.assertTrue(root["current_path_authoritative"])
+        self.assertEqual(root["database_root_path_evidence"], str(self.legacy_ig_root_evidence))
+        self.assertFalse(root["database_path_matches_configured_current"])
 
     def test_preview_reconstructs_paths_and_reports_cross_root_collisions(self) -> None:
         inventory = self.service.inventory(
@@ -519,7 +552,7 @@ class RelocationPreflightTests(unittest.TestCase):
             )
             roots = [
                 ("working_sets", str(self.working_sets), "library", 0, 1, 0, 0, 0, "2026-07-15T00:00:00Z"),
-                ("ig", str(self.ig_root), "library", 1, 1, 0, 0, 0, "2026-07-15T00:00:00Z"),
+                ("ig", str(self.legacy_ig_root_evidence), "library", 1, 1, 0, 0, 0, "2026-07-15T00:00:00Z"),
                 ("erome2", str(self.erome2_root), "library", 2, 1, 0, 0, 0, "2026-07-15T00:00:00Z"),
             ]
             conn.executemany(

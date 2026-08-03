@@ -30,6 +30,8 @@ Plan-only mode accepts optional logical-root mappings and reports:
 - collision and source-assessment completeness flags so sampled counts are never mistaken for complete totals;
 - bounded source-file evidence checks with sampled counts when the scope is not fully assessed.
 
+Each root summary distinguishes `configured_current_path`/`current_filesystem_root` from `database_root_path_evidence`. The latter is retained only as `legacy_root_identity_evidence`; it is not a current-path fallback. `root_identity_proven` and `current_resolution_available` must both be true before a current filesystem root is reported. A configured G:-to-K: path change therefore changes the current fields while leaving SQLite evidence unchanged.
+
 The destination path does not need to exist in plan-only mode.
 
 ### Destination validation

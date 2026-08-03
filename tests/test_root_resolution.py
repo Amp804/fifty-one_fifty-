@@ -113,6 +113,102 @@ class CanonicalRootResolutionTests(unittest.TestCase):
         self.assertEqual(resolved.database_root_name, "instagram_registered")
         self.assertIn("sqlite_filesystem_path", resolved.resolution_source)
 
+    def test_root_location_outputs_keep_sqlite_path_as_legacy_evidence_after_configured_move(self) -> None:
+        database_before = self.db_path.read_bytes()
+        legacy_config = self._config(filesystem_root=Path(r"G:\library\ig"))
+        current_config = self._config(filesystem_root=self.current_root)
+
+        legacy_locations = RelocationService(
+            ReadOnlySQLite(self.db_path),
+            config=legacy_config,
+        ).root_locations("ig")
+        service = RelocationService(ReadOnlySQLite(self.db_path), config=current_config)
+        current_locations = service.root_locations("ig")
+        readiness = service.relocation_readiness("ig")
+
+        self.assertEqual(legacy_locations["current_path"], r"G:\library\ig")
+        self.assertEqual(current_locations["current_path"], str(self.current_root))
+        self.assertEqual(readiness["current_path"], str(self.current_root))
+        for payload in (legacy_locations, current_locations, readiness):
+            self.assertEqual(payload["database_root_name"], "instagram_registered")
+            self.assertEqual(payload["database_root_path_evidence"], r"G:\library\ig")
+            self.assertEqual(payload["database_path_evidence_role"], "legacy_root_identity_evidence")
+            self.assertEqual(payload["current_path_source"], "configuration")
+            self.assertTrue(payload["current_path_authoritative"])
+            self.assertFalse(payload["database_root_evidence"]["authoritative_current"])
+            self.assertTrue(payload["root_identity_proven"])
+            self.assertTrue(payload["current_resolution_available"])
+        self.assertTrue(legacy_locations["database_path_matches_configured_current"])
+        self.assertFalse(current_locations["database_path_matches_configured_current"])
+        self.assertFalse(readiness["database_path_matches_configured_current"])
+        self.assertEqual(current_locations["locations"], [])
+        self.assertEqual(self.db_path.read_bytes(), database_before)
+
+    def test_root_location_outputs_fail_closed_for_unproven_conflicting_and_ambiguous_identity(self) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                """
+                INSERT INTO roots (
+                    root_name, path, role, priority, enabled, face_default,
+                    build_identity_centroids, read_exif_tags, last_config_seen
+                ) VALUES (?, ?, 'library', 2, 1, 0, 0, 0, '2026-07-18T00:00:00Z')
+                """,
+                ("other_registered", r"Z:\other"),
+            )
+            conn.commit()
+
+        missing = AppConfig.from_dict(
+            {
+                "database": {
+                    "production_path": str(self.db_path),
+                    "fixture_path": str(self.db_path),
+                },
+                "library_roots": [],
+            }
+        )
+        wrong_identity = self._config(
+            database_root_name="other_registered",
+            filesystem_root=Path(r"G:\library\ig"),
+        )
+        conflicting_claim = self._config(
+            extra_roots=[
+                {
+                    "root_id": "other",
+                    "name": "Other",
+                    "database_root_name": "instagram_registered",
+                    "path": str(self.base / "other"),
+                }
+            ]
+        )
+        ambiguous_logical = self._config(
+            extra_roots=[
+                {
+                    "root_id": "ig",
+                    "name": "Duplicate IG",
+                    "database_root_name": "other_registered",
+                    "path": str(self.base / "duplicate"),
+                }
+            ]
+        )
+        scenarios = (
+            ("missing", missing, "unknown_logical_root"),
+            ("wrong_identity", wrong_identity, "ambiguous_database_root"),
+            ("conflicting_claim", conflicting_claim, "ambiguous_database_root"),
+            ("ambiguous_logical", ambiguous_logical, "ambiguous_logical_root"),
+        )
+        for name, config, expected_code in scenarios:
+            for method_name in ("root_locations", "relocation_readiness"):
+                with self.subTest(name=name, method=method_name):
+                    service = RelocationService(ReadOnlySQLite(self.db_path), config=config)
+                    payload = getattr(service, method_name)("ig")
+                    self.assertEqual(payload["status"], "blocked")
+                    self.assertEqual(payload["validation_errors"][0]["code"], expected_code)
+                    self.assertFalse(payload["root_identity_proven"])
+                    self.assertFalse(payload["current_resolution_available"])
+                    self.assertFalse(payload["current_path_authoritative"])
+                    self.assertIsNone(payload["current_path"])
+                    self.assertIsNone(payload["database_root_path_evidence"])
+
     def test_search_maps_logical_criteria_and_result_identity_before_execution(self) -> None:
         search_db = self.base / "search.sqlite"
         shutil.copy2(FIXTURE, search_db)
