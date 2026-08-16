@@ -264,7 +264,12 @@ Compatible face search is a read-only visual ranking mode, not a biometric ident
 
 ### Assets
 
-The asset model does not exist in production yet. Phase 1 should expose a draft read model that can be fixture-backed:
+The logical-asset model does not exist in production yet. The existing
+`asset_identity.v1` field named `asset_id` is only the 1:1 portable UUID for one
+`files.file_id` (`file_record_uuid`); it must not be treated as the identifier
+for the future model below. The route placeholders are historical draft text,
+not an implemented contract. A future design must assign an explicit
+`logical_asset_id` and settle compatibility before exposing these routes:
 
 - `GET /assets`
 - `GET /assets/{asset_id}`
@@ -272,7 +277,9 @@ The asset model does not exist in production yet. Phase 1 should expose a draft 
 - `GET /assets/{asset_id}/locations`
 - `GET /assets/{asset_id}/events`
 
-Production adapter may initially derive an asset-like view from current `files` and hash evidence, clearly marked as provisional.
+A future adapter may derive candidate groupings from current `files` and hash
+evidence, clearly marked as provisional. SHA-256, perceptual hashes, and
+embeddings must not automatically merge records or mint a logical asset.
 
 ### People
 

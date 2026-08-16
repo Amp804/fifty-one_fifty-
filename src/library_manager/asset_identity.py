@@ -1,3 +1,11 @@
+"""Compatibility storage for immutable per-file-record UUIDs.
+
+The persisted and serialized name ``asset_id`` is retained for compatibility.
+Its precise meaning is ``file_record_uuid``: one UUID for exactly one
+``files.file_id``. It is not a logical-asset, source-photograph, byte-version,
+decoded-pixel, derivative-family, person, or dataset-membership identity.
+"""
+
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -615,7 +623,7 @@ class AssetIdentityInstallerRecoveryError(RuntimeError):
 
 
 def new_asset_id() -> str:
-    """Return one lowercase canonical RFC 4122 UUIDv4."""
+    """Return one lowercase canonical RFC 4122 UUIDv4 for a file record."""
 
     return str(uuid.uuid4())
 
@@ -2376,7 +2384,7 @@ def insert_asset_identity(
     asset_id_factory: Callable[[], str] = new_asset_id,
     assignment_source: str = "controlled_registration",
 ) -> str:
-    """Assign one immutable identity through the supported mutation boundary."""
+    """Assign one immutable file-record UUID to exactly one ``file_id``."""
 
     _require_identity_mutation_context(conn)
     require_asset_identity_schema(conn)

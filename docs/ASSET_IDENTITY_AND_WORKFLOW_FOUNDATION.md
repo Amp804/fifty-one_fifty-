@@ -1,23 +1,30 @@
 # Asset Identity And Workflow Foundation
 
-This foundation separates an image's durable application identity from its
-current physical location and from its user-defined workflow state. It does not
-migrate production, backfill legacy rows, move a file, change local production
-configuration, or write embedded metadata.
+This foundation assigns a portable UUID to each existing file record and keeps
+that record identity separate from current physical location and user-defined
+workflow state. The compatibility field `asset_id` means `file_record_uuid`:
+exactly one UUID for exactly one `files.file_id`. It is not a logical-asset or
+source-photograph identity. See `docs/IDENTITY_SEMANTICS.md` for the
+authoritative vocabulary. This foundation does not migrate production,
+backfill legacy rows, move a file, change local production configuration, or
+write embedded metadata.
 
 ## Identity Contract
 
 The existing numeric `files.file_id` remains the internal relational key. Every
 existing value and every relationship that already points to it must remain
 unchanged. A new additive `asset_identities` table maps each `file_id` to one
-lowercase canonical random UUIDv4:
+lowercase canonical random UUIDv4. The database/API name remains `asset_id`;
+its preferred architectural term is `file_record_uuid`:
 
 ```text
 files.file_id (existing, preserved) 1:1 asset_identities.asset_id (portable)
 ```
 
-`asset_id` is not derived from a path, filename, drive, SQLite sequence, hash,
-or mutable metadata. Its exact domain is SQLite `TEXT` containing 36 ASCII
+`asset_id` identifies that file record only. It is not derived from a path,
+filename, drive, SQLite sequence, hash, mutable metadata, pixel content,
+similarity evidence, person, dataset membership, or a proposed logical/source
+asset. Its exact domain is SQLite `TEXT` containing 36 ASCII
 bytes in lowercase canonical hyphenated UUIDv4 form with the RFC variant.
 NULs, suffixes, whitespace, controls, BLOBs, numeric coercions, non-v4 values,
 and non-RFC variants are rejected consistently by Python, SQLite constraints,
@@ -90,7 +97,7 @@ raw SQL cannot activate retirement. The helper appends the complete original
 assignment and available parent path to the immutable
 `asset_identity_retirements` ledger before the active mapping is removed.
 Retired UUIDs and numeric `file_id` values remain permanently reserved.
-Neither can identify a later asset.
+Neither can identify a later file record.
 
 The supported actions are:
 
@@ -328,6 +335,11 @@ files. Windows case/separator/Unicode aliases, containment, traversal,
 reparse/special entries, and canonical path collisions are validated before a
 decision.
 
+Reconciliation preserves or challenges a claimed file-record mapping; it does
+not infer a logical asset or source photograph. Equal hashes, perceptual hashes,
+embeddings, filenames, metadata, or path evidence never merge file records
+automatically.
+
 Future app-controlled moves can use a reviewed preview as the input to a
 separate manifest/confirmation/audit operation. Explorer moves remain
 untrusted observations: the preview may identify a candidate, but no path is
@@ -365,8 +377,10 @@ The example does not prescribe renaming current `erome_new`, `erome2`,
 
 No JPEG, PNG, WebP, GIF, HEIC, video, or production file is changed here. A
 future metadata phase may use one documented custom namespaced XMP field (or a
-justified portable alternative), and the embedded value must equal SQLite
-`asset_id` exactly.
+justified portable alternative), and a reconciled embedded value must equal the
+SQLite `asset_id` for that exact file record. Any embedded UUID is an untrusted
+claim until reconciled; reading it must not create, replace, or merge an
+identity.
 
 That later phase must define and test:
 
