@@ -21,37 +21,25 @@ for the repository, implementation, tests, or focused design documents.
 - Treat merged code, uncommitted work, historical evidence, disabled behavior, and
   proposed architecture as different states.
 
-## Current uncommitted identity-semantics work
+## Identity-semantics compatibility status
 
-- Worktree:
-  `G:\Programs\library_manager_identity_semantics_compatibility`
-- Branch: `codex/identity-semantics-compatibility`
-- Base: `5271ca54ff7cf941b1071eac23bc8ee33fb087a8`
-- Status as of 2026-08-15: implementation and corrections are complete and
-  locally validated. The branch has not yet been committed, pushed, or merged.
-  Consult Git for its current publication state.
-- Scope: exactly seven files.
+PR #46 establishes the repository-wide compatibility decision that `asset_id`
+means the immutable `file_record_uuid` for exactly one `files.file_id`. The
+clarification preserves existing storage, serialized fields, schema version, API
+routes, and runtime behavior.
 
-The intended seven-file diff is:
+Repository implementation and documentation do not prove production installation
+or complete legacy coverage. Production migration, backfill, registration
+authorization, metadata embedding, and logical-asset modeling remain separate,
+explicitly reviewed work.
 
-1. `docs/API_CONTRACT_DRAFT.md`
-2. `docs/ASSET_IDENTITY_AND_WORKFLOW_FOUNDATION.md`
-3. `docs/CONTEXT_INDEX.md`
-4. `docs/CURRENT_HANDOFF_AND_ROADMAP.md`
-5. `docs/IDENTITY_SEMANTICS.md`
-6. `docs/RELOCATION_ARCHITECTURE.md`
-7. `src/library_manager/asset_identity.py`
+Validation for the clarification recorded:
 
-Validation already completed for the identity-semantics work:
-
-- 17 focused identity tests passed.
-- 168 asset-identity tests passed.
-- Diff and safety scans passed.
-- The reported full-suite relocation error signature was reproduced identically
+- 17 focused identity tests passed;
+- 168 asset-identity tests passed;
+- diff and safety scans passed; and
+- the reported full-suite relocation error signature was reproduced identically
   on the unchanged base and is pre-existing.
-
-This status is review evidence only. Nothing in this branch is merged,
-production-installed, or proof of legacy production coverage.
 
 ### Protected unfinished registration checkout
 
@@ -169,7 +157,7 @@ beyond its linked boundary.
 | SigLIP2 evidence | proven stored evidence, not safely exposed | Whole-image 1152-dimensional and face-crop evidence are historical producers, not approved catch-up jobs. | Archaeology `MODEL_AND_RUN_EVIDENCE.md` |
 | DINOv3 evidence | proven stored evidence, not safely exposed | Whole-image 1024-dimensional and primary-face evidence are historical producers, not approved catch-up jobs. | Archaeology `MODEL_AND_RUN_EVIDENCE.md` |
 | Controlled registration | partially implemented | Do not call production-ready; required identity installation and legacy coverage are not proven, and hardening remains uncommitted elsewhere. | `docs/CONTROLLED_FILE_REGISTRATION.md` |
-| Stable file-record UUID | uncommitted | Compatibility `asset_id` means 1:1 `file_record_uuid`; this clarification branch is not merged or installed. | `docs/IDENTITY_SEMANTICS.md` |
+| Stable file-record UUID | partially implemented | Repository code and documentation define the 1:1 `asset_id`/`file_record_uuid` contract; production installation and complete legacy backfill are not proven. | `docs/IDENTITY_SEMANTICS.md` |
 | Logical asset identity | documentation/design only | Separate future concept; current `asset_id` must not be interpreted this way. | `docs/ASSET_IDENTITY_AND_WORKFLOW_FOUNDATION.md` |
 | Decoded-pixel identity | documentation/design only | No decoded-pixel hashing or reconciliation contract exists. | `docs/IDENTITY_SEMANTICS.md` |
 | Location history | documentation/design only | Current path resolution is not durable move history. | `docs/RELOCATION_ARCHITECTURE.md` |
@@ -258,33 +246,33 @@ The archaeology directory also contains `DUPLICATES_AND_LINEAGE.md`,
 Each item must remain a separate PR. Re-fetch and verify current `origin/main` before
 starting every item.
 
-1. Finish, review, commit, push, and merge the identity-semantics compatibility PR.
-2. Transplant only the intended tracked registration-hardening changes onto freshly
+1. Transplant only the intended tracked registration-hardening changes onto freshly
    verified current `main`.
-3. Independently review the transplant against current `K:`-root resolution and
+2. Independently review the transplant against current `K:`-root resolution and
    `file_record_uuid` semantics.
-4. Add persistent dataset drafts, preferably using a separate draft store rather
+3. Add persistent dataset drafts, preferably using a separate draft store rather
    than production `library_index.sqlite` for the first implementation.
-5. Add tombstone/dump-list enforcement.
-6. Add read-only location-history and move/reconciliation previews.
-7. Add controlled copy-first move application with rollback; deletion remains
+4. Add tombstone/dump-list enforcement.
+5. Add read-only location-history and move/reconciliation previews.
+6. Add controlled copy-first move application with rollback; deletion remains
    separately authorized.
-8. Add per-capability read-only missing-artifact planners.
-9. Add new controlled model adapters, one proven model family per PR.
-10. Add temporary Open WebUI query anchors with compatible embeddings and TTL
-    cleanup.
-11. Define decoded-pixel identity and derivative-candidate relationships.
-12. Run an optional metadata-ID fixture pilot only after identity semantics settle.
+7. Add per-capability read-only missing-artifact planners.
+8. Add new controlled model adapters, one proven model family per PR.
+9. Add temporary Open WebUI query anchors with compatible embeddings and TTL
+   cleanup.
+10. Define decoded-pixel identity and derivative-candidate relationships.
+11. Run an optional metadata-ID fixture pilot only after identity semantics settle.
 
 Do not combine identity installation, registration hardening, model execution,
 metadata writes, moves, deletion, uploads, or dataset persistence in one change.
 
 ## Immediate next task
 
-1. Commit exactly seven files.
-2. Push `codex/identity-semantics-compatibility`.
-3. Open a draft PR.
-4. Merge it before beginning the registration-hardening transplant.
+Create a clean worktree from freshly verified current `origin/main` and transplant
+only the intended tracked registration-hardening changes from the protected
+checkout. Reconcile them against current `K:`-root resolution and the settled
+`file_record_uuid` semantics, then review the transplant independently before
+publication.
 
 The protected registration checkout remains read-only, and no production
-installation or writer operation is authorized.
+installation or writer operation is authorized.installation or writer operation is authorized.
