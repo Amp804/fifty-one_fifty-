@@ -275,4 +275,4 @@ checkout. Reconcile them against current `K:`-root resolution and the settled
 publication.
 
 The protected registration checkout remains read-only, and no production
-installation or writer operation is authorized.installation or writer operation is authorized.
+installation or writer operation is authorized.
