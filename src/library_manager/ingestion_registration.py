@@ -2,11 +2,16 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+import hashlib
 import json
+import os
+import stat
+import tempfile
+import unicodedata
 import uuid
 from pathlib import Path, PureWindowsPath
-from time import perf_counter
-from typing import Any
+from time import monotonic, perf_counter
+from typing import Any, Callable, Iterable
 
 from library_manager.asset_identity import (
     AssetIdentityCallerLocalTriggerError,
@@ -16,11 +21,17 @@ from library_manager.asset_identity import (
 )
 from library_manager.config import AppConfig, LibraryRootConfig, load_config
 from library_manager.db.controlled_writer import (
+    DatabaseIdentityChangedError,
     FILE_INSERT_COLUMNS,
     FILE_REQUIRED_DEFAULTS,
+    REGISTRATION_APPLY_DEADLINE_SECONDS,
+    REGISTRATION_MAX_APPLY_BYTES,
+    REGISTRATION_MAX_APPLY_CANDIDATES,
+    RegistrationDeadlineExceededError,
     ControlledSQLiteWriter,
+    capture_registration_database_identity,
 )
-from library_manager.db.readonly import ReadOnlySQLite
+from library_manager.db.readonly import QueryTimeoutError, ReadOnlySQLite
 from library_manager.db.repositories import display_path
 from library_manager.image_io.formats import is_image_extension
 from library_manager.ingestion_preflight import (
@@ -34,6 +45,7 @@ from library_manager.ingestion_preflight import (
     MAX_DISCOVERY_COUNT,
     NAME_SIZE_LOOKUP_BATCH_SIZE,
     PATH_LOOKUP_BATCH_SIZE,
+    IngestionPreflightDeadlineExceededError,
     IngestionPreflightRequest,
     IngestionPreflightService,
     _clamp_int,
@@ -41,17 +53,41 @@ from library_manager.ingestion_preflight import (
     _is_acceptable_hash_status,
     _is_valid_hash_value,
     _normalized_nonnegative_int,
-    _normalized_scope_fragment,
     _normalized_text,
 )
-from library_manager.workflow_policy import WorkflowPolicyResolver
+from library_manager.path_identity import (
+    PathIdentityError,
+    canonical_absolute_path_key,
+    canonicalize_relative_path,
+    join_root_relative,
+    path_is_equal_or_beneath,
+)
+from library_manager.workflow_policy import (
+    WorkflowPolicyResolver,
+    normalize_workflow_path_prefix,
+)
 
 
-REGISTRATION_CONFIRMATION_TOKEN = "REGISTER_NEW_OK"
+REGISTRATION_CONFIRMATION_TOKEN = "REGISTER_NEW" + "_FILES"
+REGISTRATION_PREVIEW_DESCRIPTOR_VERSION = "registration-preview.v1"
+REGISTRATION_DATABASE_TARGET_VERSION = "registration-database-target.v1"
+REGISTRATION_SUPPORTED_PROFILES = frozenset({"fixture", "production"})
+REGISTRATION_WORKFLOW_POLICY_SCHEMA_VERSION = "registration-workflow-policy.v1"
+REGISTRATION_OPERATION_ID_MAX_UTF8_BYTES = 128
+REGISTRATION_REQUESTED_BY_MAX_UTF8_BYTES = 256
+REGISTRATION_REASON_MAX_UTF8_BYTES = 2048
+REGISTRATION_REPORT_FAILURE_EXIT_CODE = 3
 REGISTRATION_SCHEMA_REQUIRED_COLUMNS = tuple(FILE_INSERT_COLUMNS)
 REGISTRATION_SCHEMA_REQUIRED_DEFAULTS = dict(FILE_REQUIRED_DEFAULTS)
-
-
+REGISTRATION_BLOCKING_CLASSIFICATIONS = frozenset(
+    {
+        "changed_at_existing_path",
+        "path_conflict",
+        "possible_replacement",
+        "requires_hash_for_classification",
+        "unreadable",
+    }
+)
 @dataclass(frozen=True)
 class IngestionRegistrationRequest:
     profile: str = "production"
@@ -68,40 +104,70 @@ class IngestionRegistrationRequest:
     sample_limit: int = DEFAULT_SAMPLE_LIMIT
     apply: bool = False
     confirmation_token: str | None = None
+    preview_digest: str | None = None
     operation_id: str | None = None
     requested_by: str | None = None
     reason: str | None = None
 
     def normalized(self) -> "IngestionRegistrationRequest":
+        profile = _normalized_registration_profile(self.profile)
         source_type = _normalized_text(self.source_type)
         if source_type is not None:
             source_type = source_type.lower()
-        folder = _normalized_scope_fragment(self.folder)
-        relative_path = _normalized_scope_fragment(self.relative_path)
-        if folder and relative_path and folder != relative_path:
+        folder = _canonical_registration_scope(self.folder)
+        relative_path = _canonical_registration_scope(self.relative_path)
+        if (
+            folder
+            and relative_path
+            and canonicalize_relative_path(folder).identity_key
+            != canonicalize_relative_path(relative_path).identity_key
+        ):
             raise ValueError("relative_path and folder refer to different scopes")
         scope = relative_path or folder
         if source_type and source_type not in ALLOWED_SOURCE_TYPES:
             raise ValueError(f"Unsupported source_type: {self.source_type}")
-        confirmation = _normalized_text(self.confirmation_token)
+        confirmation = (
+            None
+            if self.confirmation_token is None
+            else str(self.confirmation_token)
+        )
         return IngestionRegistrationRequest(
-            profile=self.profile,
+            profile=profile,
             root_id=_normalized_text(self.root_id) or "",
             relative_path=scope,
             folder=scope,
-            recursive=bool(self.recursive),
+            recursive=_strict_bool(self.recursive, "recursive"),
             source_type=source_type,
             source_reference=_normalized_text(self.source_reference),
-            compute_hashes=bool(self.compute_hashes),
+            compute_hashes=_strict_bool(
+                self.compute_hashes,
+                "compute_hashes",
+            ),
             max_files=_clamp_int(self.max_files, default=DEFAULT_MAX_FILES, minimum=1, maximum=MAX_FILES),
             large_scan_threshold=_normalized_nonnegative_int(self.large_scan_threshold, DEFAULT_LARGE_SCAN_THRESHOLD),
-            allow_large_scan=bool(self.allow_large_scan),
+            allow_large_scan=_strict_bool(
+                self.allow_large_scan,
+                "allow_large_scan",
+            ),
             sample_limit=_clamp_int(self.sample_limit, default=DEFAULT_SAMPLE_LIMIT, minimum=1, maximum=MAX_SAMPLE_LIMIT),
-            apply=bool(self.apply),
+            apply=_strict_bool(self.apply, "apply"),
             confirmation_token=confirmation,
-            operation_id=_normalized_text(self.operation_id),
-            requested_by=_normalized_text(self.requested_by),
-            reason=_normalized_text(self.reason),
+            preview_digest=_normalized_preview_digest(self.preview_digest),
+            operation_id=_normalized_provenance(
+                self.operation_id,
+                "operation_id",
+                REGISTRATION_OPERATION_ID_MAX_UTF8_BYTES,
+            ),
+            requested_by=_normalized_provenance(
+                self.requested_by,
+                "requested_by",
+                REGISTRATION_REQUESTED_BY_MAX_UTF8_BYTES,
+            ),
+            reason=_normalized_provenance(
+                self.reason,
+                "reason",
+                REGISTRATION_REASON_MAX_UTF8_BYTES,
+            ),
         )
 
     def to_preflight_request(self) -> IngestionPreflightRequest:
@@ -123,15 +189,39 @@ class IngestionRegistrationRequest:
 
 
 class ControlledFileRegistrationService:
-    def __init__(self, db: ReadOnlySQLite, config: AppConfig | None = None):
+    def __init__(
+        self,
+        db: ReadOnlySQLite,
+        config: AppConfig | None = None,
+        *,
+        clock: Callable[[], float] = perf_counter,
+    ):
         self.db = db
         self.config = config or load_config()
+        self._clock = clock
+        self._cached_schema_guard: dict[str, Any] | None = None
 
     def register(self, request: IngestionRegistrationRequest) -> dict[str, Any]:
-        started = perf_counter()
+        started = self._clock()
         normalized = request.normalized()
         apply_requested = bool(normalized.apply)
+        apply_deadline = started + REGISTRATION_APPLY_DEADLINE_SECONDS
         operation_id = normalized.operation_id or "reg_" + uuid.uuid4().hex
+        database_target = self._registration_database_target(normalized.profile)
+        if not database_target["profile_database_match"]:
+            return self._early_blocked_result(
+                request=normalized,
+                operation_id=operation_id,
+                started=started,
+                failure_code="profile_database_mismatch",
+                failure_stage="database_target_classification",
+                reason=(
+                    "The requested profile does not match the canonically "
+                    "classified registration database target."
+                ),
+                database_target=database_target,
+                include_schema_guard=True,
+            )
         if apply_requested and not normalized.relative_path:
             return self._result_payload(
                 request=normalized,
@@ -204,28 +294,334 @@ class ControlledFileRegistrationService:
                 database_written_reason="apply requires a nonempty relative_path or folder scope",
                 schema_guard={"schema_compatible": None, "missing_required_columns": [], "incompatible_columns": [], "file_id_generation_supported": None},
             )
-        inspection = self._inspect_scope(normalized.to_preflight_request())
+        production_target = bool(database_target["is_production_target"])
+        pre_hash_workload: dict[str, Any] | None = None
+
+        def pre_hash_guard(rows: list[dict[str, Any]]) -> bool:
+            nonlocal pre_hash_workload
+            pre_hash_workload = self._registration_apply_workload(
+                normalized,
+                rows,
+                production_target=production_target,
+                deadline=apply_deadline,
+                eligible_classifications={
+                    "new",
+                    "requires_hash_for_classification",
+                },
+            )
+            return bool(
+                pre_hash_workload["within_candidate_limit"]
+                and pre_hash_workload["within_source_byte_limit"]
+                and not pre_hash_workload["invalid_size_count"]
+            )
+
+        try:
+            inspection = self._inspect_scope(
+                normalized.to_preflight_request(),
+                deadline=apply_deadline,
+                pre_hash_guard=pre_hash_guard,
+            )
+        except (
+            IngestionPreflightDeadlineExceededError,
+            QueryTimeoutError,
+            RegistrationDeadlineExceededError,
+        ) as exc:
+            return self._early_blocked_result(
+                request=normalized,
+                operation_id=operation_id,
+                started=started,
+                failure_code="registration_deadline_exceeded",
+                failure_stage=getattr(exc, "stage", "preflight_database_query"),
+                reason=(
+                    "Registration exceeded its non-bypassable 15-minute "
+                    "deadline before the write transaction."
+                ),
+                database_target=database_target,
+            )
         preview = inspection["public_result"]
+        preview["registration_database_target"] = (
+            _public_database_target_summary(database_target)
+        )
         retained_rows = inspection["retained_rows"]
         root = inspection["root"]
         resolved_root_name = inspection["resolved_root_name"]
         root_defaults = inspection["root_defaults"]
-        schema_guard = self._schema_guard()
+        root_real: Path | None = None
+        if root is not None:
+            try:
+                root_real = Path(root.path).resolve(strict=True)
+            except (OSError, RuntimeError) as exc:
+                preview["status"] = "blocked"
+                preview.setdefault("blocked_reasons", []).append(
+                    "The configured registration root could not be resolved "
+                    "after preflight; registration failed closed without "
+                    f"reaching the writer ({type(exc).__name__})."
+                )
+        try:
+            schema_guard = self._schema_guard(deadline=apply_deadline)
+            database_identity = capture_registration_database_identity(
+                self._registration_db_path(),
+                deadline=apply_deadline,
+                clock=self._clock,
+            )
+        except (RegistrationDeadlineExceededError, QueryTimeoutError) as exc:
+            return self._early_blocked_result(
+                request=normalized,
+                operation_id=operation_id,
+                started=started,
+                failure_code="registration_deadline_exceeded",
+                failure_stage=getattr(
+                    exc,
+                    "stage",
+                    "schema_guard_database_scan",
+                ),
+                reason=(
+                    "Registration exceeded its non-bypassable 15-minute "
+                    "deadline during database readiness scanning."
+                ),
+                database_target=database_target,
+            )
+        database_identity["registration_readiness_fingerprint"] = (
+            _canonical_json_sha256(_descriptor_readiness_facts(schema_guard))
+        )
+        hashing_within_workload = bool(
+            pre_hash_workload is None
+            or (
+                pre_hash_workload["within_candidate_limit"]
+                and pre_hash_workload["within_source_byte_limit"]
+                and not pre_hash_workload["invalid_size_count"]
+            )
+        )
+        if (
+            normalized.compute_hashes
+            and root_real is not None
+            and hashing_within_workload
+        ):
+            try:
+                hash_failures = self._bind_candidate_sha256(
+                    retained_rows,
+                    root_real=root_real,
+                    deadline=apply_deadline,
+                )
+            except RegistrationDeadlineExceededError as exc:
+                return self._early_blocked_result(
+                    request=normalized,
+                    operation_id=operation_id,
+                    started=started,
+                    failure_code="registration_deadline_exceeded",
+                    failure_stage=exc.stage,
+                    reason=(
+                        "Registration exceeded its non-bypassable 15-minute "
+                        "deadline during preview hashing."
+                    ),
+                    database_target=database_target,
+                )
+            if hash_failures:
+                preview["status"] = "blocked"
+                preview.setdefault("blocked_reasons", []).append(
+                    "Exact SHA-256 evidence could not be proven for every "
+                    f"reviewed candidate ({len(hash_failures)} failure(s))."
+                )
+                preview["registration_sha256_failure_count"] = len(
+                    hash_failures
+                )
         confirmation_valid = normalized.confirmation_token == REGISTRATION_CONFIRMATION_TOKEN
-        proposed_rows = [row for row in retained_rows if row.get("classification") == "new"]
-        proposed_insert_count = len(proposed_rows)
-        workflow_assessment = self._workflow_registration_assessment(
-            root_id=root.root_id if root else normalized.root_id,
-            rows=proposed_rows,
+        provenance_blocked_reasons = self._apply_provenance_blocked_reasons(normalized)
+        path_identity_assessment = self._registration_path_identity_assessment(
+            retained_rows,
+            resolved_root_name=resolved_root_name,
+            root=root,
+            root_path=root_real,
             sample_limit=normalized.sample_limit,
         )
+        unresolved_classification_counts = self._blocking_classification_counts(
+            retained_rows
+        )
+        preview["registration_path_identity"] = path_identity_assessment
+        preview["registration_unresolved_classification_counts"] = (
+            unresolved_classification_counts
+        )
+        preview["registration_unresolved_classification_count"] = sum(
+            unresolved_classification_counts.values()
+        )
+        proposed_rows = []
+        try:
+            for row in retained_rows:
+                self._assert_apply_deadline(
+                    apply_deadline,
+                    "workload_estimation",
+                )
+                if (
+                    row.get("classification") == "new"
+                    and not row.get("_registration_identity_conflict")
+                ):
+                    proposed_rows.append(row)
+        except RegistrationDeadlineExceededError as exc:
+            return self._early_blocked_result(
+                request=normalized,
+                operation_id=operation_id,
+                started=started,
+                failure_code="registration_deadline_exceeded",
+                failure_stage=exc.stage,
+                reason=(
+                    "Registration exceeded its non-bypassable 15-minute "
+                    "deadline during workload estimation."
+                ),
+                database_target=database_target,
+            )
+        proposed_insert_count = len(proposed_rows)
+        try:
+            workload = (
+                dict(pre_hash_workload)
+                if pre_hash_workload is not None and not hashing_within_workload
+                else self._registration_apply_workload(
+                    normalized,
+                    proposed_rows,
+                    production_target=production_target,
+                    deadline=apply_deadline,
+                )
+            )
+        except RegistrationDeadlineExceededError as exc:
+            return self._early_blocked_result(
+                request=normalized,
+                operation_id=operation_id,
+                started=started,
+                failure_code="registration_deadline_exceeded",
+                failure_stage=exc.stage,
+                reason=(
+                    "Registration exceeded its non-bypassable 15-minute "
+                    "deadline during workload estimation."
+                ),
+                database_target=database_target,
+            )
+        preview["registration_apply_workload"] = workload
+        try:
+            workflow_assessment = self._workflow_registration_assessment(
+                root_id=root.root_id if root else normalized.root_id,
+                rows=proposed_rows,
+                sample_limit=normalized.sample_limit,
+                deadline=apply_deadline,
+            )
+        except RegistrationDeadlineExceededError as exc:
+            return self._early_blocked_result(
+                request=normalized,
+                operation_id=operation_id,
+                started=started,
+                failure_code="registration_deadline_exceeded",
+                failure_stage=exc.stage,
+                reason=(
+                    "Registration exceeded its non-bypassable 15-minute "
+                    "deadline during workflow resolution."
+                ),
+                database_target=database_target,
+            )
+        complete_workflow_evidence = workflow_assessment.pop(
+            "_complete_authorization_evidence"
+        )
         preview["workflow_policy"] = workflow_assessment
+        try:
+            descriptor = self._registration_preview_descriptor(
+                request=normalized,
+                operation_id=operation_id,
+                preview=preview,
+                retained_rows=retained_rows,
+                root=root,
+                root_real=root_real,
+                resolved_root_name=resolved_root_name,
+                root_defaults=root_defaults,
+                schema_guard=schema_guard,
+                database_identity=database_identity,
+                workflow_assessment=workflow_assessment,
+                workflow_authorization_evidence=complete_workflow_evidence,
+                database_target=database_target,
+                deadline=apply_deadline,
+            )
+            self._assert_apply_deadline(apply_deadline, "preview_descriptor")
+            preview_digest = _canonical_json_sha256(descriptor)
+            self._assert_apply_deadline(apply_deadline, "preview_descriptor")
+        except RegistrationDeadlineExceededError as exc:
+            return self._early_blocked_result(
+                request=normalized,
+                operation_id=operation_id,
+                started=started,
+                failure_code="registration_deadline_exceeded",
+                failure_stage=exc.stage,
+                reason=(
+                    "Registration exceeded its non-bypassable 15-minute "
+                    "deadline during preview descriptor generation."
+                ),
+                database_target=database_target,
+            )
+        preview["registration_preview_descriptor_version"] = (
+            REGISTRATION_PREVIEW_DESCRIPTOR_VERSION
+        )
+        preview["registration_preview_digest"] = preview_digest
+        preview["registration_preview_descriptor_summary"] = {
+            "descriptor_version": REGISTRATION_PREVIEW_DESCRIPTOR_VERSION,
+            "candidate_count": len(retained_rows),
+            "workflow_policy_fingerprint": descriptor[
+                "workflow_registration_state"
+            ]["normalized_policy_fingerprint"],
+        }
         proposed_sample = self._sample_rows(proposed_rows, normalized.sample_limit)
         preflight_complete = self._preflight_complete(preview)
         warnings = list(preview.get("warnings") or [])
         blocked_reasons = list(preview.get("blocked_reasons") or [])
         if apply_requested and not workflow_assessment["explicit_registration_allowed"]:
             blocked_reasons.extend(workflow_assessment["blocked_reasons"])
+        if apply_requested:
+            blocked_reasons.extend(provenance_blocked_reasons)
+            if not workload["within_candidate_limit"]:
+                blocked_reasons.append(
+                    "Registration apply is limited to 1,000 candidates."
+                )
+            if not workload["within_source_byte_limit"]:
+                blocked_reasons.append(
+                    "Registration apply is limited to 10 GiB of candidate "
+                    "source bytes."
+                )
+            if workload["invalid_size_count"]:
+                blocked_reasons.append(
+                    "Registration apply requires a valid nonnegative byte "
+                    "size for every candidate."
+                )
+            if production_target and not normalized.compute_hashes:
+                blocked_reasons.append(
+                    "Production registration apply requires compute_hashes=true."
+                )
+            if self._deadline_expired(apply_deadline):
+                blocked_reasons.append(
+                    "Registration apply exceeded its non-bypassable 15-minute "
+                    "deadline before the write transaction."
+                )
+            if normalized.preview_digest is None:
+                blocked_reasons.append(
+                    "Apply requires the registration_preview_digest returned "
+                    "by the separately reviewed preview."
+                )
+            elif normalized.preview_digest != preview_digest:
+                blocked_reasons.append(
+                    "The supplied preview digest does not match the fresh "
+                    "complete registration descriptor; reviewed evidence is "
+                    "stale or the bound request changed."
+                )
+            if path_identity_assessment["conflict_count"]:
+                blocked_reasons.append(
+                    "Registration cannot apply while canonical Windows path "
+                    f"identity conflicts remain unresolved "
+                    f"({path_identity_assessment['conflict_count']} affected rows)."
+                )
+            if unresolved_classification_counts:
+                rendered_counts = ", ".join(
+                    f"{classification}={count}"
+                    for classification, count in sorted(
+                        unresolved_classification_counts.items()
+                    )
+                )
+                blocked_reasons.append(
+                    "Registration cannot apply while unresolved classifications "
+                    f"remain in the complete scope ({rendered_counts})."
+                )
 
         if not apply_requested:
             return self._result_payload(
@@ -436,24 +832,50 @@ class ControlledFileRegistrationService:
                 asset_identity_rows=existing_identity_rows,
             )
 
-        root_real = Path(root.path).resolve(strict=True)
-        filesystem_validation = self._revalidate_filesystem_rows(proposed_rows, root_real=root_real)
+        if root_real is None:
+            raise RuntimeError(
+                "Registration reached filesystem revalidation without an "
+                "approved root."
+            )
+        try:
+            filesystem_validation = self._revalidate_filesystem_rows(
+                proposed_rows,
+                root_real=root_real,
+                deadline=apply_deadline,
+            )
+        except RegistrationDeadlineExceededError as exc:
+            return self._early_blocked_result(
+                request=normalized,
+                operation_id=operation_id,
+                started=started,
+                failure_code="registration_deadline_exceeded",
+                failure_stage=exc.stage,
+                reason=(
+                    "Registration exceeded its non-bypassable 15-minute "
+                    "deadline during final filesystem revalidation."
+                ),
+                database_target=database_target,
+            )
         filesystem_skipped_changed_rows = filesystem_validation["skipped_changed_rows"]
         filesystem_skipped_missing_rows = filesystem_validation["skipped_missing_rows"]
         filesystem_conflict_rows = filesystem_validation["conflict_rows"]
         active_rows = filesystem_validation["verified_rows"]
         warnings.extend(filesystem_validation["warnings"])
 
-        if not active_rows:
-            status = "blocked" if filesystem_conflict_rows else "partially_available"
-            if filesystem_conflict_rows:
-                blocked_reasons.append("Filesystem revalidation failed for every proposed row before the write transaction could start.")
-            elif filesystem_skipped_changed_rows or filesystem_skipped_missing_rows:
-                warnings.append("All proposed rows were skipped after filesystem revalidation; no write transaction was started.")
+        if (
+            filesystem_skipped_changed_rows
+            or filesystem_skipped_missing_rows
+            or filesystem_conflict_rows
+        ):
+            blocked_reasons.append(
+                "Registration requires one stable approved batch. Filesystem "
+                "revalidation found changed, missing, unsafe, or unresolved "
+                "candidates, so no write transaction was started."
+            )
             return self._result_payload(
                 request=normalized,
                 operation_id=operation_id,
-                status=status,
+                status="blocked",
                 preview=preview,
                 warnings=warnings,
                 blocked_reasons=blocked_reasons,
@@ -479,9 +901,12 @@ class ControlledFileRegistrationService:
                 root_defaults=root_defaults,
                 started=started,
                 query_log_started=inspection["query_log_started"],
-                database_written_reason="filesystem revalidation removed every candidate",
+                database_written_reason=(
+                    "post-preflight filesystem revalidation invalidated the "
+                    "approved batch"
+                ),
                 schema_guard=schema_guard,
-                applied_noop=status != "blocked",
+                applied_noop=False,
                 filesystem_skipped_changed_count=len(filesystem_skipped_changed_rows),
                 filesystem_skipped_missing_count=len(filesystem_skipped_missing_rows),
                 filesystem_conflict_count=len(filesystem_conflict_rows),
@@ -490,23 +915,46 @@ class ControlledFileRegistrationService:
                 filesystem_conflict_rows=filesystem_conflict_rows,
             )
 
-        writer = ControlledSQLiteWriter(self._registration_db_path())
+        writer = ControlledSQLiteWriter(
+            self._registration_db_path(), clock=self._clock
+        )
         row_payloads = [
-            self._shape_registration_row(row, root=root, root_defaults=root_defaults, resolved_root_name=resolved_root_name)
+            self._shape_registration_row(
+                row,
+                root=root,
+                root_path=root_real,
+                root_defaults=root_defaults,
+                resolved_root_name=resolved_root_name,
+            )
             for row in active_rows
         ]
         try:
-            write_result = writer.apply_new_files(resolved_root_name, row_payloads)
+            write_result = writer.apply_new_files(
+                resolved_root_name,
+                row_payloads,
+                root_path=root_real,
+                expected_database_identity=database_identity,
+                deadline=apply_deadline,
+            )
         except (
             AssetIdentityCallerLocalTriggerError,
             AssetIdentityMigrationRequiredError,
+            DatabaseIdentityChangedError,
+            RegistrationDeadlineExceededError,
         ) as exc:
             caller_local_trigger_conflict = isinstance(
                 exc,
                 AssetIdentityCallerLocalTriggerError,
             )
+            database_identity_changed = isinstance(
+                exc,
+                DatabaseIdentityChangedError,
+            )
+            deadline_exceeded = isinstance(
+                exc, RegistrationDeadlineExceededError
+            )
             blocked_reasons.append(str(exc))
-            return self._result_payload(
+            blocked_result = self._result_payload(
                 request=normalized,
                 operation_id=operation_id,
                 status="blocked",
@@ -539,6 +987,10 @@ class ControlledFileRegistrationService:
                 database_written_reason=(
                     "caller-local TEMP trigger guard blocked registration writes"
                     if caller_local_trigger_conflict
+                    else "registration deadline blocked or rolled back the write"
+                    if deadline_exceeded
+                    else "database identity revalidation blocked registration writes"
+                    if database_identity_changed
                     else "asset identity migration guard blocked registration writes"
                 ),
                 schema_guard=(
@@ -547,6 +999,8 @@ class ControlledFileRegistrationService:
                         "caller_local_temp_trigger_conflict": True,
                     }
                     if caller_local_trigger_conflict
+                    else schema_guard
+                    if database_identity_changed or deadline_exceeded
                     else {
                         **schema_guard,
                         "schema_compatible": False,
@@ -554,26 +1008,49 @@ class ControlledFileRegistrationService:
                     }
                 ),
             )
-        processing_gap_rows = self._processing_gap_rows(write_result.inserted_file_ids)
-        inserted_row_samples = self._sample_inserted_rows(write_result.inserted_rows, write_result.inserted_file_ids, normalized.sample_limit)
-        skipped_row_samples = self._sample_skipped_rows(write_result.skipped_existing_rows, normalized.sample_limit)
-        asset_identity_rows = [
-            *write_result.identity_rows,
-            *[
-                {"file_id": row.get("file_id"), "asset_id": row.get("asset_id")}
-                for row in write_result.skipped_existing_rows
-                if row.get("file_id") is not None and row.get("asset_id")
-            ],
-        ]
+            if getattr(exc, "rollback_proven", True) is False:
+                blocked_result.update(
+                    {
+                        "status": "recovery_unproven",
+                        "database_written": None,
+                        "read_only": False,
+                        "rollback_proven": False,
+                        "recovery_status": "manual_database_inspection_required",
+                        "database_written_reason": (
+                            "The primary failure survived a secondary rollback "
+                            "failure; database outcome is unproven."
+                        ),
+                    }
+                )
+            if deadline_exceeded:
+                blocked_result.update(
+                    {
+                        "failure_type": "registration_deadline_exceeded",
+                        "failure_code": "registration_deadline_exceeded",
+                        "failure_stage": exc.stage,
+                    }
+                )
+            return blocked_result
         registration_conflict_rows = write_result.conflict_rows
         if registration_conflict_rows:
             warnings.append(
-                f"{len(registration_conflict_rows)} proposed rows conflicted with existing canonical file identity evidence and the transaction was rolled back."
+                f"{len(registration_conflict_rows)} transaction-time database "
+                "identity or filesystem-safety conflict(s) blocked the complete "
+                "registration batch."
+            )
+            blocked_reasons.append(
+                "Transaction-time database identity or filesystem revalidation "
+                "failed closed before commit; no registration rows were "
+                "retained."
             )
         if write_result.skipped_existing_count:
             warnings.append("One or more proposed rows already existed when the transaction was rechecked, so they were skipped.")
-        status = "blocked" if registration_conflict_rows and not write_result.inserted_count else ("partially_available" if (write_result.skipped_existing_count or filesystem_skipped_changed_rows or filesystem_skipped_missing_rows) else "ok")
-        return self._result_payload(
+        status = (
+            "blocked"
+            if registration_conflict_rows
+            else ("partially_available" if write_result.skipped_existing_count else "ok")
+        )
+        result_arguments = dict(
             request=normalized,
             operation_id=operation_id,
             status=status,
@@ -583,8 +1060,6 @@ class ControlledFileRegistrationService:
             apply_requested=True,
             confirmation_valid=True,
             proposed_rows=proposed_sample,
-            inserted_rows=inserted_row_samples,
-            skipped_rows=skipped_row_samples,
             inserted_file_ids=write_result.inserted_file_ids,
             proposed_insert_count=proposed_insert_count,
             inserted_count=write_result.inserted_count,
@@ -602,7 +1077,16 @@ class ControlledFileRegistrationService:
             root_defaults=root_defaults,
             started=started,
             query_log_started=inspection["query_log_started"],
-            database_written_reason="registered new rows" if write_result.inserted_count else "no new rows inserted",
+            database_written_reason=(
+                "registered new rows"
+                if write_result.inserted_count
+                else (
+                    "transaction-time identity or filesystem revalidation "
+                    "blocked registration"
+                    if registration_conflict_rows
+                    else "no new rows inserted"
+                )
+            ),
             applied_noop=bool(apply_requested and not write_result.inserted_count and not registration_conflict_rows),
             write_transaction_executed=True,
             schema_guard=schema_guard,
@@ -614,17 +1098,964 @@ class ControlledFileRegistrationService:
             filesystem_conflict_rows=filesystem_conflict_rows,
             registration_conflict_count=len(registration_conflict_rows),
             registration_conflict_rows=registration_conflict_rows,
-            processing_gap_rows=processing_gap_rows,
             inserted_asset_ids=write_result.inserted_asset_ids,
-            asset_identity_rows=asset_identity_rows,
         )
+        authoritative_result = self._authoritative_writer_result(
+            request=normalized,
+            operation_id=operation_id,
+            status=status,
+            preview=preview,
+            warnings=warnings,
+            blocked_reasons=blocked_reasons,
+            write_result=write_result,
+            proposed_insert_count=proposed_insert_count,
+            requested_root_id=normalized.root_id,
+            resolved_root_name=resolved_root_name,
+            root=root,
+        )
+        authoritative_result.update(
+            {
+                "commit_status": (
+                    "committed"
+                    if write_result.inserted_count
+                    else "no_rows_committed"
+                ),
+                "enrichment_status": "pending",
+                "inserted_id_pairs": [
+                    {
+                        "file_id": row["file_id"],
+                        "asset_id": row["asset_id"],
+                    }
+                    for row in write_result.identity_rows
+                ],
+                "rollback_status": "not_applicable_after_commit"
+                if write_result.inserted_count
+                else "not_required",
+                "rollback_proven": None,
+                "recovery_status": "database_commit_authoritative"
+                if write_result.inserted_count
+                else "no_database_change",
+            }
+        )
+        try:
+            processing_gap_rows = self._processing_gap_rows(
+                write_result.inserted_file_ids
+            )
+            inserted_row_samples = self._sample_inserted_rows(
+                write_result.inserted_rows,
+                write_result.inserted_file_ids,
+                normalized.sample_limit,
+            )
+            skipped_row_samples = self._sample_skipped_rows(
+                write_result.skipped_existing_rows, normalized.sample_limit
+            )
+            asset_identity_rows = [
+                *write_result.identity_rows,
+                *[
+                    {
+                        "file_id": row.get("file_id"),
+                        "asset_id": row.get("asset_id"),
+                    }
+                    for row in write_result.skipped_existing_rows
+                    if row.get("file_id") is not None and row.get("asset_id")
+                ],
+            ]
+            enriched_result = self._result_payload(
+                **result_arguments,
+                inserted_rows=inserted_row_samples,
+                skipped_rows=skipped_row_samples,
+                processing_gap_rows=processing_gap_rows,
+                asset_identity_rows=asset_identity_rows,
+            )
+            enriched_result.update(authoritative_result)
+            enriched_result.update(
+                {
+                    "inserted_rows": inserted_row_samples,
+                    "skipped_rows": skipped_row_samples,
+                    "processing_gap_count": len(processing_gap_rows),
+                    "processing_gap_rows": processing_gap_rows[
+                        : max(1, normalized.sample_limit)
+                    ],
+                    "asset_identity_row_count": len(asset_identity_rows),
+                    "asset_identity_rows": asset_identity_rows[
+                        : max(1, normalized.sample_limit)
+                    ],
+                    "asset_identity_rows_truncated": (
+                        len(asset_identity_rows)
+                        > max(1, normalized.sample_limit)
+                    ),
+                    "enrichment_status": "complete",
+                }
+            )
+            return enriched_result
+        except BaseException:
+            authoritative_result.update(
+                {
+                    "status": (
+                        "committed_with_enrichment_failure"
+                        if write_result.inserted_count
+                        else status
+                    ),
+                    "enrichment_status": "failed",
+                    "enrichment_failure": {
+                        "code": "post_commit_enrichment_failed",
+                        "stage": "result_enrichment",
+                    },
+                    "recovery_note": (
+                        "The database commit is authoritative. Use the complete "
+                        "inserted_id_pairs to resume processing/report recovery; "
+                        "do not retry registration as though it rolled back."
+                    ),
+                }
+            )
+            return authoritative_result
 
-    def _inspect_scope(self, request: IngestionPreflightRequest) -> dict[str, Any]:
-        preflight_service = IngestionPreflightService(self.db, config=self.config)
-        return preflight_service._inspect_request(request)
+    def _authoritative_writer_result(
+        self,
+        *,
+        request: IngestionRegistrationRequest,
+        operation_id: str,
+        status: str,
+        preview: dict[str, Any],
+        warnings: list[str],
+        blocked_reasons: list[str],
+        write_result: Any,
+        proposed_insert_count: int,
+        requested_root_id: str,
+        resolved_root_name: str | None,
+        root: LibraryRootConfig | None,
+    ) -> dict[str, Any]:
+        """Build the non-enrichment-dependent response after writer return."""
+
+        pairs = [
+            {"file_id": row["file_id"], "asset_id": row["asset_id"]}
+            for row in write_result.identity_rows
+        ]
+        result = dict(preview)
+        result.update(
+            {
+                "search_id": "ingestion_registration",
+                "status": status,
+                "registration_batch_id": operation_id,
+                "request_id": operation_id,
+                "operation_id": operation_id,
+                "apply_requested": True,
+                "dry_run": False,
+                "confirmation_valid": True,
+                "preview_digest_supplied": request.preview_digest is not None,
+                "preview_digest_valid": bool(
+                    request.preview_digest
+                    and request.preview_digest
+                    == preview.get("registration_preview_digest")
+                ),
+                "apply_provenance_valid": True,
+                "database_written": bool(write_result.inserted_count),
+                "read_only": False,
+                "source_files_written": False,
+                "write_transaction_executed": True,
+                "requested_root_id": requested_root_id,
+                "root_id": root.root_id if root else requested_root_id,
+                "logical_root_id": root.root_id if root else None,
+                "root_name": resolved_root_name,
+                "database_root_name": resolved_root_name,
+                "requested_by": request.requested_by,
+                "reason": request.reason,
+                "source_type": request.source_type,
+                "source_reference": request.source_reference,
+                "proposed_insert_count": proposed_insert_count,
+                "inserted_count": write_result.inserted_count,
+                "skipped_existing_count": (
+                    write_result.skipped_existing_count
+                ),
+                "inserted_file_ids": list(write_result.inserted_file_ids),
+                "inserted_asset_ids": list(
+                    write_result.inserted_asset_ids
+                ),
+                "inserted_id_pairs": pairs,
+                "asset_identity_assignment_count": len(pairs),
+                "asset_identity_row_count": len(pairs),
+                "asset_identity_rows": pairs,
+                "asset_identity_rows_truncated": False,
+                "proposed_rows": [],
+                "inserted_rows": [],
+                "skipped_rows": [],
+                "processing_gap_count": 0,
+                "processing_gap_rows": [],
+                "warnings": list(warnings),
+                "blocked_reasons": list(blocked_reasons),
+                "database_written_reason": (
+                    "registered new rows"
+                    if write_result.inserted_count
+                    else "no new rows inserted"
+                ),
+                "transaction_ms": write_result.transaction_ms,
+                "preview": preview,
+            }
+        )
+        return result
+
+    def _bind_candidate_sha256(
+        self,
+        rows: list[dict[str, Any]],
+        *,
+        root_real: Path,
+        deadline: float | None,
+    ) -> list[dict[str, Any]]:
+        failures: list[dict[str, Any]] = []
+        for row in rows:
+            self._assert_apply_deadline(deadline, "preview_hash_candidate")
+            path = Path(str(row.get("path") or ""))
+            expected = row.get("_filesystem_evidence")
+            try:
+                if not isinstance(expected, dict):
+                    raise ValueError("retained filesystem evidence is unavailable")
+                if self._is_reparse_escape(path):
+                    raise ValueError("candidate traverses a reparse point")
+                resolved = path.resolve(strict=True)
+                if not self._path_within_root(resolved, root_real):
+                    raise ValueError("candidate resolves outside the approved root")
+                before = os.lstat(path)
+                before_evidence = _registration_stat_evidence(before)
+                if (
+                    not stat.S_ISREG(before.st_mode)
+                    or before_evidence != {
+                        key: int(expected[key])
+                        for key in before_evidence
+                    }
+                ):
+                    raise ValueError("candidate evidence changed before hashing")
+                descriptor = os.open(
+                    path,
+                    os.O_RDONLY | int(getattr(os, "O_BINARY", 0) or 0),
+                )
+                try:
+                    opened = os.fstat(descriptor)
+                    if _registration_stat_evidence(opened) != before_evidence:
+                        raise ValueError("candidate changed before content read")
+                    hasher = hashlib.sha256()
+                    while True:
+                        self._assert_apply_deadline(
+                            deadline, "preview_hash_read"
+                        )
+                        chunk = os.read(descriptor, 1024 * 1024)
+                        if not chunk:
+                            break
+                        hasher.update(chunk)
+                    if (
+                        _registration_stat_evidence(os.fstat(descriptor))
+                        != before_evidence
+                    ):
+                        raise ValueError("candidate changed during content read")
+                finally:
+                    os.close(descriptor)
+                if _registration_stat_evidence(os.lstat(path)) != before_evidence:
+                    raise ValueError("candidate changed after content read")
+                row["_registration_sha256"] = hasher.hexdigest()
+            except RegistrationDeadlineExceededError:
+                raise
+            except (KeyError, OSError, RuntimeError, ValueError) as exc:
+                failures.append(
+                    {
+                        "relative_path": row.get("relative_path"),
+                        "failure_type": type(exc).__name__,
+                    }
+                )
+        return failures
+
+    def _registration_preview_descriptor(
+        self,
+        *,
+        request: IngestionRegistrationRequest,
+        operation_id: str,
+        preview: dict[str, Any],
+        retained_rows: list[dict[str, Any]],
+        root: LibraryRootConfig | None,
+        root_real: Path | None,
+        resolved_root_name: str | None,
+        root_defaults: dict[str, Any],
+        schema_guard: dict[str, Any],
+        database_identity: dict[str, Any],
+        workflow_assessment: dict[str, Any],
+        workflow_authorization_evidence: list[dict[str, Any]],
+        database_target: dict[str, Any],
+        deadline: float | None,
+    ) -> dict[str, Any]:
+        candidates: list[dict[str, Any]] = []
+        for ordinal, row in enumerate(retained_rows):
+            self._assert_apply_deadline(deadline, "preview_descriptor_candidate")
+            relative_path = row.get("relative_path")
+            try:
+                relative_identity = canonicalize_relative_path(relative_path)
+                canonical_relative_path = relative_identity.canonical_path
+                relative_identity_key = relative_identity.identity_key
+            except (PathIdentityError, TypeError, ValueError):
+                canonical_relative_path = None
+                relative_identity_key = None
+            path = str(row.get("path") or "")
+            evidence = dict(row.get("_filesystem_evidence") or {})
+            if "ctime_ns" in evidence:
+                ctime_value = int(evidence.pop("ctime_ns"))
+                if os.name == "nt":
+                    evidence["creation_time_ns"] = ctime_value
+                else:
+                    evidence["metadata_change_time_ns"] = ctime_value
+            candidates.append(
+                {
+                    "ordinal": ordinal,
+                    "path": path,
+                    "canonical_absolute_path_key": (
+                        canonical_absolute_path_key(path) if path else None
+                    ),
+                    "normalized_relative_path": canonical_relative_path,
+                    "canonical_relative_path_identity_key": relative_identity_key,
+                    "filename": row.get("filename"),
+                    "extension": row.get("extension"),
+                    "supported": bool(row.get("supported")),
+                    "readable": bool(row.get("readable")),
+                    "size_bytes": row.get("size_bytes"),
+                    "modification_time_ns": row.get("mtime_ns"),
+                    "filesystem_evidence": evidence,
+                    "sha256": row.get("_registration_sha256")
+                    if request.compute_hashes
+                    else None,
+                    "expected_classification": row.get("classification"),
+                    "classification_reason": row.get("reason"),
+                    "expected_existing_file_id": row.get("existing_file_id"),
+                    "expected_existing_root_name": row.get(
+                        "existing_root_name"
+                    ),
+                    "expected_existing_relative_path": row.get(
+                        "existing_relative_path"
+                    ),
+                    "candidate_existing_file_ids": list(
+                        row.get("candidate_existing_file_ids") or []
+                    ),
+                    "hash_algorithm": row.get("hash_algorithm"),
+                    "content_hash": row.get("content_hash"),
+                }
+            )
+        return {
+            "descriptor_version": REGISTRATION_PREVIEW_DESCRIPTOR_VERSION,
+            "database_target_classification": database_target,
+            "database_identity": database_identity,
+            "database_root_mapping": {
+                "requested_root_id": request.root_id,
+                "resolved_database_root_name": resolved_root_name,
+                "mapping_proven": bool(resolved_root_name),
+            },
+            "configured_current_root_projection": None
+            if root is None
+            else {
+                "root_id": root.root_id,
+                "display_name": root.root_name,
+                "database_root_name": root.database_root_name,
+                "configured_path": str(root.path),
+                "resolved_path": None if root_real is None else str(root_real),
+                "canonical_path_key": canonical_absolute_path_key(root.path),
+                "role": root.role,
+                "enabled": root.enabled,
+                "order": root.order,
+            },
+            "normalized_request": {
+                "profile": request.profile,
+                "root_id": request.root_id,
+                "scope": request.relative_path or "",
+                "recursive": request.recursive,
+                "source_type": request.source_type,
+                "source_reference": request.source_reference,
+                "compute_hashes": request.compute_hashes,
+                "max_files": request.max_files,
+                "large_scan_threshold": request.large_scan_threshold,
+                "allow_large_scan": request.allow_large_scan,
+                "sample_limit": request.sample_limit,
+            },
+            "provenance": {
+                "operation_id": operation_id,
+                "requested_by": request.requested_by,
+                "reason": request.reason,
+            },
+            "discovery_facts": {
+                "status": preview.get("status"),
+                "discovered_count": preview.get("discovered_count"),
+                "retained_count": preview.get("retained_count"),
+                "supported_count": preview.get("supported_count"),
+                "scan_capped": bool(preview.get("scan_capped")),
+                "discovered_count_is_lower_bound": bool(
+                    preview.get("discovered_count_is_lower_bound")
+                ),
+                "missing_assessment_complete": bool(
+                    preview.get("missing_assessment_complete")
+                ),
+                "classification_counts": dict(
+                    preview.get("classification_counts") or {}
+                ),
+            },
+            "expected_registration_classifications": [
+                candidate["expected_classification"] for candidate in candidates
+            ],
+            "asset_identity_readiness": _descriptor_readiness_facts(
+                schema_guard
+            ),
+            "root_file_defaults": root_defaults,
+            "apply_workload": dict(
+                preview.get("registration_apply_workload") or {}
+            ),
+            "workflow_registration_state": {
+                **self._normalized_workflow_policy_descriptor(),
+                "explicit_registration_allowed": bool(
+                    workflow_assessment.get("explicit_registration_allowed")
+                ),
+                "automatic_discovery_allowed": bool(
+                    workflow_assessment.get("automatic_discovery_allowed")
+                ),
+                "automatic_discovery_allowed_count": int(
+                    workflow_assessment.get(
+                        "automatic_discovery_allowed_count"
+                    )
+                    or 0
+                ),
+                "blocked_count": int(
+                    workflow_assessment.get("blocked_count") or 0
+                ),
+                "evaluated_new_row_count": int(
+                    workflow_assessment.get("evaluated_new_row_count") or 0
+                ),
+                "complete_authorization_evidence": (
+                    workflow_authorization_evidence
+                ),
+            },
+            "candidates": candidates,
+        }
+
+    def _normalized_workflow_policy_descriptor(self) -> dict[str, Any]:
+        stages: list[dict[str, Any]] = []
+        for stage in sorted(
+            self.config.workflow_stages,
+            key=lambda item: (item.stage_key.casefold(), item.stage_key),
+        ):
+            ownership = [
+                {
+                    "root_id": owner.root_id,
+                    "normalized_path_prefix": normalize_workflow_path_prefix(
+                        owner.path_prefix
+                    ),
+                    "precedence": int(owner.precedence),
+                }
+                for owner in stage.ownership
+            ]
+            ownership.sort(
+                key=lambda item: (
+                    item["root_id"].casefold(),
+                    item["root_id"],
+                    item["normalized_path_prefix"].casefold(),
+                    item["normalized_path_prefix"],
+                    item["precedence"],
+                )
+            )
+            stages.append(
+                {
+                    "stage_key": stage.stage_key,
+                    "label": stage.label,
+                    "management_policy": stage.management_policy,
+                    "registration_policy": stage.registration_policy,
+                    "human_review_required": stage.human_review_required,
+                    "processing_profile": stage.processing_profile,
+                    "allowed_destination_stages": sorted(
+                        stage.allowed_destination_stages,
+                        key=lambda item: (item.casefold(), item),
+                    ),
+                    "ownership": ownership,
+                }
+            )
+        normalized_policy = {
+            "policy_schema_version": (
+                REGISTRATION_WORKFLOW_POLICY_SCHEMA_VERSION
+            ),
+            "configured": bool(stages),
+            "policy_mode": (
+                "configured_workflow"
+                if stages
+                else "legacy_explicit_registration"
+            ),
+            "stages": stages,
+        }
+        return {
+            **normalized_policy,
+            "normalized_policy_fingerprint": _canonical_json_sha256(
+                normalized_policy
+            ),
+        }
+
+    def _inspect_scope(
+        self,
+        request: IngestionPreflightRequest,
+        *,
+        deadline: float | None = None,
+        pre_hash_guard: Callable[[list[dict[str, Any]]], bool] | None = None,
+    ) -> dict[str, Any]:
+        preflight_service = IngestionPreflightService(
+            self.db,
+            config=self.config,
+            clock=self._clock,
+        )
+        previous_deadline = self.db.operation_deadline
+        if deadline is not None:
+            remaining = max(0.0, deadline - self._clock())
+            database_deadline = monotonic() + remaining
+            self.db.operation_deadline = (
+                database_deadline
+                if previous_deadline is None
+                else min(previous_deadline, database_deadline)
+            )
+        try:
+            return preflight_service._inspect_request(
+                request,
+                deadline=deadline,
+                pre_hash_guard=pre_hash_guard,
+            )
+        finally:
+            self.db.operation_deadline = previous_deadline
+
+    def _registration_apply_workload(
+        self,
+        request: IngestionRegistrationRequest,
+        rows: Iterable[dict[str, Any]],
+        *,
+        production_target: bool = False,
+        deadline: float | None = None,
+        eligible_classifications: set[str] | None = None,
+    ) -> dict[str, Any]:
+        aggregate_bytes = 0
+        invalid_size_count = 0
+        candidate_count = 0
+        for row in rows:
+            self._assert_apply_deadline(deadline, "workload_estimation")
+            if (
+                eligible_classifications is not None
+                and row.get("classification") not in eligible_classifications
+            ):
+                continue
+            candidate_count += 1
+            value = row.get("size_bytes")
+            if type(value) is not int or value < 0:
+                invalid_size_count += 1
+                continue
+            aggregate_bytes += value
+        hash_passes = 4 if request.compute_hashes else 0
+        return {
+            "candidate_count": candidate_count,
+            "aggregate_source_bytes": aggregate_bytes,
+            "hash_passes": hash_passes,
+            "estimated_hash_bytes": aggregate_bytes * hash_passes,
+            "candidate_limit": REGISTRATION_MAX_APPLY_CANDIDATES,
+            "source_byte_limit": REGISTRATION_MAX_APPLY_BYTES,
+            "deadline_seconds": REGISTRATION_APPLY_DEADLINE_SECONDS,
+            "invalid_size_count": invalid_size_count,
+            "within_candidate_limit": (
+                candidate_count <= REGISTRATION_MAX_APPLY_CANDIDATES
+            ),
+            "within_source_byte_limit": (
+                aggregate_bytes <= REGISTRATION_MAX_APPLY_BYTES
+                and invalid_size_count == 0
+            ),
+            "production_hash_requirement_satisfied": (
+                not production_target or request.compute_hashes
+            ),
+        }
+
+    def _registration_database_target(
+        self,
+        requested_profile: str,
+    ) -> dict[str, Any]:
+        selected = _registration_database_path_evidence(
+            self._registration_db_path()
+        )
+        configured_production = _registration_database_path_evidence(
+            self.config.database.production_path
+        )
+        match_basis: str | None = None
+        if selected["canonical_path_key"] == configured_production["canonical_path_key"]:
+            match_basis = "canonical_path"
+        elif (
+            selected.get("filesystem_identity") is not None
+            and selected.get("filesystem_identity")
+            == configured_production.get("filesystem_identity")
+        ):
+            match_basis = "filesystem_identity"
+        is_production_target = match_basis is not None
+        expected_production = requested_profile == "production"
+        return {
+            "classification_version": REGISTRATION_DATABASE_TARGET_VERSION,
+            "requested_profile": requested_profile,
+            "target_kind": (
+                "production" if is_production_target else "fixture_or_other"
+            ),
+            "is_production_target": is_production_target,
+            "profile_database_match": is_production_target == expected_production,
+            "match_basis": match_basis,
+            "selected_database": selected,
+            "configured_production_database": configured_production,
+        }
+
+    def _early_blocked_result(
+        self,
+        *,
+        request: IngestionRegistrationRequest,
+        operation_id: str,
+        started: float,
+        failure_code: str,
+        failure_stage: str,
+        reason: str,
+        database_target: dict[str, Any],
+        include_schema_guard: bool = False,
+    ) -> dict[str, Any]:
+        schema_guard = (
+            dict(self._cached_schema_guard or {})
+            if include_schema_guard
+            else {}
+        )
+        preview = {
+            "status": "blocked",
+            "warnings": [],
+            "blocked_reasons": [reason],
+            "registration_database_target": _public_database_target_summary(
+                database_target
+            ),
+            "timing_ms": {"total": round((self._clock() - started) * 1000.0, 3)},
+        }
+        return {
+            "status": "blocked",
+            "operation_id": operation_id,
+            "profile": request.profile,
+            "requested_root_id": request.root_id,
+            "apply_requested": bool(request.apply),
+            "dry_run": not bool(request.apply),
+            "confirmation_valid": False,
+            "warnings": [],
+            "blocked_reasons": [reason],
+            "preview": preview,
+            "proposed_rows": [],
+            "inserted_rows": [],
+            "skipped_rows": [],
+            "inserted_file_ids": [],
+            "inserted_asset_ids": [],
+            "inserted_file_asset_pairs": [],
+            "proposed_insert_count": 0,
+            "inserted_count": 0,
+            "skipped_existing_count": 0,
+            "database_written": False,
+            "write_transaction_executed": False,
+            "read_only": True,
+            "commit_status": "no_rows_committed",
+            "rollback_status": "not_required",
+            "recovery_status": "no_database_change",
+            "database_written_reason": reason,
+            "failure_type": failure_code,
+            "failure_code": failure_code,
+            "failure_stage": failure_stage,
+            "schema_compatible": schema_guard.get("schema_compatible"),
+            "files_schema_compatible": schema_guard.get(
+                "files_schema_compatible"
+            ),
+            "missing_required_columns": list(
+                schema_guard.get("missing_required_columns") or []
+            ),
+            "incompatible_columns": list(
+                schema_guard.get("incompatible_columns") or []
+            ),
+            "file_id_generation_supported": schema_guard.get(
+                "file_id_generation_supported"
+            ),
+            "asset_identity_schema_ready": schema_guard.get(
+                "asset_identity_schema_ready"
+            ),
+            "asset_identity_backfill_required": schema_guard.get(
+                "asset_identity_backfill_required"
+            ),
+            "asset_identity_migration_required": schema_guard.get(
+                "asset_identity_migration_required"
+            ),
+            "asset_identity_plan": schema_guard.get("asset_identity_plan"),
+        }
+
+    def _deadline_expired(self, deadline: float | None) -> bool:
+        return deadline is not None and self._clock() >= deadline
+
+    def _assert_apply_deadline(
+        self,
+        deadline: float | None,
+        stage: str,
+    ) -> None:
+        if self._deadline_expired(deadline):
+            raise RegistrationDeadlineExceededError(stage)
 
     def _preflight_complete(self, preview: dict[str, Any]) -> bool:
         return not bool(preview.get("scan_capped")) and not bool(preview.get("discovered_count_is_lower_bound")) and preview.get("would_exceed_threshold") is False and bool(preview.get("missing_assessment_complete"))
+
+    def _apply_provenance_blocked_reasons(
+        self,
+        request: IngestionRegistrationRequest,
+    ) -> list[str]:
+        blocked_reasons: list[str] = []
+        if not request.operation_id:
+            blocked_reasons.append(
+                "Apply requires a nonempty operator-supplied operation_id."
+            )
+        if not request.requested_by:
+            blocked_reasons.append(
+                "Apply requires a nonempty requested_by operator identity."
+            )
+        if not request.reason:
+            blocked_reasons.append(
+                "Apply requires a nonempty reason."
+            )
+        return blocked_reasons
+
+    def _blocking_classification_counts(
+        self,
+        rows: list[dict[str, Any]],
+    ) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for row in rows:
+            classification = str(row.get("classification") or "")
+            if classification in REGISTRATION_BLOCKING_CLASSIFICATIONS:
+                counts[classification] = counts.get(classification, 0) + 1
+        return counts
+
+    def _registration_path_identity_assessment(
+        self,
+        rows: list[dict[str, Any]],
+        *,
+        resolved_root_name: str | None,
+        root: LibraryRootConfig | None,
+        root_path: Path | None,
+        sample_limit: int,
+    ) -> dict[str, Any]:
+        assessed_rows = [
+            row
+            for row in rows
+            if row.get("relative_path")
+            and row.get("classification") != "unsupported"
+        ]
+        row_numbers = {id(row): index for index, row in enumerate(assessed_rows, start=1)}
+        conflicts_by_row: dict[int, dict[str, Any]] = {}
+        relative_groups: dict[str, list[dict[str, Any]]] = {}
+        absolute_groups: dict[str, list[dict[str, Any]]] = {}
+
+        def add_conflict(
+            row: dict[str, Any],
+            reason: str,
+            *,
+            existing_row: dict[str, Any] | None = None,
+        ) -> None:
+            row_number = row_numbers[id(row)]
+            conflict = conflicts_by_row.setdefault(
+                row_number,
+                {
+                    "row_index": row_number,
+                    "path": row.get("path"),
+                    "display_path": row.get("display_path"),
+                    "relative_path": row.get("relative_path"),
+                    "filename": row.get("filename"),
+                    "classification": row.get("classification"),
+                    "reasons": [],
+                    "existing_file_ids": [],
+                },
+            )
+            if reason not in conflict["reasons"]:
+                conflict["reasons"].append(reason)
+            if existing_row and existing_row.get("file_id") is not None:
+                file_id = int(existing_row["file_id"])
+                if file_id not in conflict["existing_file_ids"]:
+                    conflict["existing_file_ids"].append(file_id)
+            row["_registration_identity_conflict"] = True
+
+        for row in assessed_rows:
+            relative_path = str(row.get("relative_path") or "")
+            try:
+                identity = canonicalize_relative_path(relative_path)
+            except PathIdentityError as exc:
+                add_conflict(
+                    row,
+                    f"Root-relative path has no safe canonical Windows identity: {exc}",
+                )
+                continue
+            supplied_windows = str(
+                PureWindowsPath(relative_path.replace("/", "\\"))
+            )
+            if supplied_windows != identity.canonical_path:
+                add_conflict(
+                    row,
+                    "Root-relative path spelling is not canonical NFC Windows form.",
+                )
+                continue
+            row["_registration_relative_identity_key"] = identity.identity_key
+            row["_registration_canonical_relative_path"] = identity.canonical_path
+            relative_groups.setdefault(identity.identity_key, []).append(row)
+
+            absolute_path = str(row.get("path") or "")
+            if not absolute_path or not Path(absolute_path).is_absolute():
+                add_conflict(
+                    row,
+                    "Discovered file does not have one absolute filesystem path.",
+                )
+                continue
+            absolute_key = canonical_absolute_path_key(absolute_path)
+            row["_registration_absolute_identity_key"] = absolute_key
+            if root is not None and root_path is not None:
+                configured_expected_path = join_root_relative(
+                    root.path,
+                    identity.canonical_path,
+                )
+                if (
+                    canonical_absolute_path_key(configured_expected_path)
+                    != absolute_key
+                ):
+                    add_conflict(
+                        row,
+                        "Discovered absolute path does not match the configured "
+                        "root spelling plus canonical root-relative path.",
+                    )
+                    continue
+                retained_root = str(
+                    row.get("_approved_root_path") or ""
+                )
+                if (
+                    not retained_root
+                    or canonical_absolute_path_key(retained_root)
+                    != canonical_absolute_path_key(root_path)
+                ):
+                    add_conflict(
+                        row,
+                        "Retained preflight root identity does not match the "
+                        "proven resolved registration root.",
+                    )
+                    continue
+                absolute_key = canonical_absolute_path_key(
+                    join_root_relative(
+                        root_path,
+                        identity.canonical_path,
+                    )
+                )
+                row["_registration_absolute_identity_key"] = absolute_key
+            absolute_groups.setdefault(absolute_key, []).append(row)
+
+        for grouped_rows in relative_groups.values():
+            if len(grouped_rows) > 1:
+                for row in grouped_rows:
+                    add_conflict(
+                        row,
+                        "More than one discovered row has the same canonical "
+                        "root-relative Windows path identity.",
+                    )
+        for grouped_rows in absolute_groups.values():
+            if len(grouped_rows) > 1:
+                for row in grouped_rows:
+                    add_conflict(
+                        row,
+                        "More than one discovered row has the same canonical "
+                        "absolute Windows path identity.",
+                    )
+
+        new_rows = [
+            row
+            for row in assessed_rows
+            if row.get("classification") == "new"
+            and not row.get("_registration_identity_conflict")
+            and row.get("_registration_relative_identity_key")
+        ]
+        invalid_existing_relative_count = 0
+        invalid_existing_relative_sample: dict[str, Any] | None = None
+        if new_rows and resolved_root_name:
+            (
+                existing_by_relative,
+                invalid_existing_relative_count,
+                invalid_existing_relative_sample,
+            ) = self._lookup_existing_canonical_relative_paths(
+                resolved_root_name,
+                new_rows,
+            )
+            for row in new_rows:
+                if invalid_existing_relative_count:
+                    add_conflict(
+                        row,
+                        "Existing rows in the approved database root contain "
+                        "unsafe root-relative Windows path identities, so "
+                        "registration cannot prove a conflict-free identity.",
+                        existing_row=invalid_existing_relative_sample,
+                    )
+                identity_key = str(
+                    row.get("_registration_relative_identity_key") or ""
+                )
+                for existing_row in existing_by_relative.get(identity_key, []):
+                    add_conflict(
+                        row,
+                        "Canonical root-relative path identity already belongs to "
+                        "an existing registered row.",
+                        existing_row=existing_row,
+                    )
+
+        conflict_rows = [
+            {
+                **conflict,
+                "existing_file_ids": sorted(conflict["existing_file_ids"]),
+            }
+            for _, conflict in sorted(conflicts_by_row.items())
+        ]
+        bounded_limit = max(1, int(sample_limit))
+        return {
+            "contract": "windows_nfc_casefold_separator_identity",
+            "assessed_row_count": len(assessed_rows),
+            "conflict_count": len(conflict_rows),
+            "conflict_rows": conflict_rows[:bounded_limit],
+            "sample_limit": bounded_limit,
+            "samples_truncated": len(conflict_rows) > bounded_limit,
+            "invalid_existing_relative_path_count": (
+                invalid_existing_relative_count
+            ),
+        }
+
+    def _lookup_existing_canonical_relative_paths(
+        self,
+        root_name: str,
+        rows: list[dict[str, Any]],
+    ) -> tuple[
+        dict[str, list[dict[str, Any]]],
+        int,
+        dict[str, Any] | None,
+    ]:
+        if not self.db.table_exists("files"):
+            return {}, 0, None
+        candidate_keys = {
+            str(row.get("_registration_relative_identity_key") or "")
+            for row in rows
+            if row.get("_registration_relative_identity_key")
+        }
+        by_key: dict[str, list[dict[str, Any]]] = {}
+        invalid_count = 0
+        invalid_sample: dict[str, Any] | None = None
+        for existing in self.db.iter_all(
+            """
+            SELECT file_id, path, root_name, relative_path, filename,
+                   size_bytes, mtime_ns, missing
+            FROM files
+            WHERE root_name COLLATE BINARY = ?
+            ORDER BY file_id
+            """,
+            (root_name,),
+        ):
+            try:
+                identity_key = canonicalize_relative_path(
+                    existing.get("relative_path")
+                ).identity_key
+            except PathIdentityError:
+                invalid_count += 1
+                if invalid_sample is None:
+                    invalid_sample = existing
+                continue
+            if identity_key in candidate_keys:
+                by_key.setdefault(identity_key, []).append(existing)
+        return by_key, invalid_count, invalid_sample
 
     def _workflow_registration_assessment(
         self,
@@ -632,10 +2063,28 @@ class ControlledFileRegistrationService:
         root_id: str,
         rows: list[dict[str, Any]],
         sample_limit: int,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
         bounded_sample_limit = max(1, int(sample_limit))
         resolver = WorkflowPolicyResolver(self.config)
         if not resolver.configured:
+            complete_evidence = []
+            for ordinal, row in enumerate(rows):
+                self._assert_apply_deadline(deadline, "workflow_resolution")
+                resolution = resolver.resolve(
+                    root_id, str(row.get("relative_path") or "")
+                )
+                complete_evidence.append(
+                    {
+                        "ordinal": ordinal,
+                        "relative_path": row.get("relative_path"),
+                        "stage_resolution": resolution.to_dict(),
+                        "explicit_registration_allowed": True,
+                        "automatic_registration_allowed": False,
+                        "authorization_state": "allowed",
+                        "blocked_reason_code": None,
+                    }
+                )
             return {
                 "configured": False,
                 "policy_mode": "legacy_explicit_registration",
@@ -648,13 +2097,16 @@ class ControlledFileRegistrationService:
                 "rows": [],
                 "sample_limit": bounded_sample_limit,
                 "samples_truncated": False,
+                "_complete_authorization_evidence": complete_evidence,
             }
 
         assessments: list[dict[str, Any]] = []
+        complete_evidence: list[dict[str, Any]] = []
         blocked_reason_samples: list[str] = []
         blocked_count = 0
         automatic_allowed_count = 0
-        for row in rows:
+        for ordinal, row in enumerate(rows):
+            self._assert_apply_deadline(deadline, "workflow_resolution")
             resolution = resolver.resolve(root_id, str(row.get("relative_path") or ""))
             explicit_allowed = bool(
                 resolution.matched
@@ -683,6 +2135,25 @@ class ControlledFileRegistrationService:
                         "reason": reason,
                     }
                 )
+            complete_evidence.append(
+                {
+                    "ordinal": ordinal,
+                    "relative_path": row.get("relative_path"),
+                    "stage_resolution": resolution.to_dict(),
+                    "explicit_registration_allowed": explicit_allowed,
+                    "automatic_registration_allowed": bool(
+                        resolution.automatic_registration_allowed
+                    ),
+                    "authorization_state": (
+                        "allowed" if explicit_allowed else "blocked"
+                    ),
+                    "blocked_reason_code": (
+                        None
+                        if explicit_allowed
+                        else "workflow_explicit_registration_blocked"
+                    ),
+                }
+            )
         blocked_reasons = (
             [
                 f"Workflow policy blocked explicit registration for "
@@ -706,12 +2177,36 @@ class ControlledFileRegistrationService:
             "sample_limit": bounded_sample_limit,
             "samples_truncated": len(rows) > len(assessments)
             or blocked_count > len(blocked_reason_samples),
+            "_complete_authorization_evidence": complete_evidence,
         }
 
     def _registration_db_path(self) -> Path:
         return self.db.db_path
 
-    def _schema_guard(self) -> dict[str, Any]:
+    def _schema_guard(
+        self,
+        *,
+        deadline: float | None = None,
+    ) -> dict[str, Any]:
+        previous_deadline = self.db.operation_deadline
+        if deadline is not None:
+            remaining = max(0.0, deadline - self._clock())
+            database_deadline = monotonic() + remaining
+            self.db.operation_deadline = (
+                database_deadline
+                if previous_deadline is None
+                else min(previous_deadline, database_deadline)
+            )
+        self._assert_apply_deadline(deadline, "schema_guard_database_scan")
+        try:
+            result = self._schema_guard_snapshot()
+        finally:
+            self.db.operation_deadline = previous_deadline
+        self._assert_apply_deadline(deadline, "schema_guard_database_scan")
+        self._cached_schema_guard = result
+        return result
+
+    def _schema_guard_snapshot(self) -> dict[str, Any]:
         if not self.db.table_exists("files"):
             identity_plan = plan_asset_identity_backfill(self.db)
             return {
@@ -784,6 +2279,7 @@ class ControlledFileRegistrationService:
         rows: list[dict[str, Any]],
         *,
         root_real: Path,
+        deadline: float | None,
     ) -> dict[str, Any]:
         verified_rows: list[dict[str, Any]] = []
         skipped_changed_rows: list[dict[str, Any]] = []
@@ -791,6 +2287,7 @@ class ControlledFileRegistrationService:
         conflict_rows: list[dict[str, Any]] = []
         warnings: list[str] = []
         for row in rows:
+            self._assert_apply_deadline(deadline, "final_revalidation")
             candidate_path = Path(str(row.get("path") or ""))
             relative_path = str(row.get("relative_path") or "")
             expected_size = row.get("size_bytes")
@@ -839,12 +2336,23 @@ class ControlledFileRegistrationService:
             except OSError as exc:
                 sample["reason"] = f"Filesystem revalidation failed: {exc}"
                 conflict_rows.append(sample)
+            self._assert_apply_deadline(deadline, "final_revalidation")
         if skipped_changed_rows:
-            warnings.append(f"{len(skipped_changed_rows)} proposed files changed after preflight and were skipped.")
+            warnings.append(
+                f"{len(skipped_changed_rows)} proposed files changed after "
+                "preflight and invalidated the complete registration batch."
+            )
         if skipped_missing_rows:
-            warnings.append(f"{len(skipped_missing_rows)} proposed files disappeared after preflight and were skipped.")
+            warnings.append(
+                f"{len(skipped_missing_rows)} proposed files disappeared after "
+                "preflight and invalidated the complete registration batch."
+            )
         if conflict_rows:
-            warnings.append(f"{len(conflict_rows)} proposed files failed filesystem containment or reparse checks.")
+            warnings.append(
+                f"{len(conflict_rows)} proposed files failed filesystem "
+                "containment or reparse checks and invalidated the complete "
+                "registration batch."
+            )
         return {
             "verified_rows": verified_rows,
             "skipped_changed_rows": skipped_changed_rows,
@@ -948,16 +2456,22 @@ class ControlledFileRegistrationService:
         row: dict[str, Any],
         *,
         root: LibraryRootConfig,
+        root_path: Path,
         root_defaults: dict[str, Any],
         resolved_root_name: str,
     ) -> dict[str, Any]:
-        relative_path = str(row.get("relative_path") or "")
+        relative_identity = canonicalize_relative_path(
+            str(row.get("relative_path") or "")
+        )
+        relative_path = relative_identity.canonical_path
         relative_windows = PureWindowsPath(relative_path.replace("/", "\\"))
         parent_folder = str(relative_windows.parent)
         if parent_folder in {".", ""}:
             parent_folder = resolved_root_name
         top_folder = str(relative_windows.parts[0]) if len(relative_windows.parts) > 1 else "_root"
-        absolute_path = str(Path(root.path) / Path(relative_windows.as_posix()))
+        absolute_path = str(
+            join_root_relative(root_path, relative_identity.canonical_path)
+        )
         now = _utc_now()
         return {
             "path": absolute_path,
@@ -993,6 +2507,14 @@ class ControlledFileRegistrationService:
             "primary_face_center_score": None,
             "extra_face_count": None,
             "face_processed_at": None,
+            "_approved_root_path": str(
+                row.get("_approved_root_path") or root.path
+            ),
+            "_filesystem_evidence": dict(
+                row.get("_filesystem_evidence") or {}
+            ),
+            "_observed_path": str(row.get("path") or absolute_path),
+            "_expected_sha256": row.get("_registration_sha256"),
         }
 
     def _sample_rows(self, rows: list[dict[str, Any]], sample_limit: int) -> list[dict[str, Any]]:
@@ -1149,6 +2671,28 @@ class ControlledFileRegistrationService:
         asset_identity_rows: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         result = dict(preview)
+        path_identity_assessment = (
+            preview.get("registration_path_identity") or {}
+        )
+        if not registration_conflict_count:
+            registration_conflict_count = int(
+                path_identity_assessment.get("conflict_count") or 0
+            )
+        if registration_conflict_rows is None:
+            registration_conflict_rows = list(
+                path_identity_assessment.get("conflict_rows") or []
+            )
+        row_sample_limit = max(1, int(request.sample_limit))
+        asset_identity_rows = list(asset_identity_rows or [])
+        filesystem_skipped_changed_rows = list(
+            filesystem_skipped_changed_rows or []
+        )
+        filesystem_skipped_missing_rows = list(
+            filesystem_skipped_missing_rows or []
+        )
+        filesystem_conflict_rows = list(filesystem_conflict_rows or [])
+        registration_conflict_rows = list(registration_conflict_rows or [])
+        processing_gap_rows = list(processing_gap_rows or [])
         result.update(
             {
                 "search_id": "ingestion_registration",
@@ -1157,8 +2701,17 @@ class ControlledFileRegistrationService:
                 "request_id": operation_id,
                 "operation_id": operation_id,
                 "apply_requested": apply_requested,
-                "dry_run": not database_written,
+                "dry_run": not apply_requested,
                 "confirmation_valid": confirmation_valid,
+                "preview_digest_supplied": request.preview_digest is not None,
+                "preview_digest_valid": bool(
+                    request.preview_digest
+                    and request.preview_digest
+                    == preview.get("registration_preview_digest")
+                ),
+                "apply_provenance_valid": not bool(
+                    self._apply_provenance_blocked_reasons(request)
+                ),
                 "read_only": not database_written,
                 "database_written": database_written,
                 "source_files_written": False,
@@ -1180,7 +2733,13 @@ class ControlledFileRegistrationService:
                 "skipped_existing_count": skipped_existing_count,
                 "inserted_file_ids": inserted_file_ids,
                 "inserted_asset_ids": inserted_asset_ids or [],
-                "asset_identity_rows": asset_identity_rows or [],
+                "asset_identity_row_count": len(asset_identity_rows),
+                "asset_identity_rows": asset_identity_rows[
+                    :row_sample_limit
+                ],
+                "asset_identity_rows_truncated": (
+                    len(asset_identity_rows) > row_sample_limit
+                ),
                 "asset_identity_assignment_count": len(inserted_asset_ids or []),
                 "legacy_file_ids_preserved": True,
                 "proposed_rows": proposed_rows,
@@ -1255,12 +2814,42 @@ class ControlledFileRegistrationService:
                 "skipped_changed_count": filesystem_skipped_changed_count,
                 "skipped_missing_count": filesystem_skipped_missing_count,
                 "skipped_conflict_count": filesystem_conflict_count,
-                "filesystem_skipped_changed_rows": filesystem_skipped_changed_rows or [],
-                "filesystem_skipped_missing_rows": filesystem_skipped_missing_rows or [],
-                "filesystem_conflict_rows": filesystem_conflict_rows or [],
+                "filesystem_skipped_changed_rows": (
+                    filesystem_skipped_changed_rows[:row_sample_limit]
+                ),
+                "filesystem_skipped_changed_rows_truncated": (
+                    len(filesystem_skipped_changed_rows) > row_sample_limit
+                ),
+                "filesystem_skipped_missing_rows": (
+                    filesystem_skipped_missing_rows[:row_sample_limit]
+                ),
+                "filesystem_skipped_missing_rows_truncated": (
+                    len(filesystem_skipped_missing_rows) > row_sample_limit
+                ),
+                "filesystem_conflict_rows": filesystem_conflict_rows[
+                    :row_sample_limit
+                ],
+                "filesystem_conflict_rows_truncated": (
+                    len(filesystem_conflict_rows) > row_sample_limit
+                ),
                 "registration_conflict_count": registration_conflict_count,
-                "registration_conflict_rows": registration_conflict_rows or [],
-                "processing_gap_rows": processing_gap_rows or [],
+                "registration_conflict_rows": registration_conflict_rows[
+                    :row_sample_limit
+                ],
+                "registration_conflict_rows_truncated": (
+                    registration_conflict_count
+                    > min(
+                        len(registration_conflict_rows),
+                        row_sample_limit,
+                    )
+                ),
+                "processing_gap_count": len(processing_gap_rows),
+                "processing_gap_rows": processing_gap_rows[
+                    :row_sample_limit
+                ],
+                "processing_gap_rows_truncated": (
+                    len(processing_gap_rows) > row_sample_limit
+                ),
                 "processing_gap_note": (
                     "New registrations remain visible through the existing processing-gap view, which is derived from current file flags and artifact presence rather than a separate registration queue."
                 ),
@@ -1270,17 +2859,332 @@ class ControlledFileRegistrationService:
         return result
 
 
-def write_registration_report(result: dict[str, Any], output_path: str | Path, output_format: str) -> Path:
-    path = Path(output_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    normalized = output_format.lower()
-    if normalized == "json":
-        path.write_text(json.dumps(result, indent=2, sort_keys=True, ensure_ascii=True, default=str) + "\n", encoding="utf-8")
-    elif normalized == "md":
-        path.write_text(render_markdown(result), encoding="utf-8")
+@dataclass(frozen=True)
+class RegistrationReportReservation:
+    final_path: Path
+    temporary_path: Path
+    output_format: str
+    resolved_reports_root: Path
+    resolved_parent: Path
+    parent_identity: dict[str, int]
+    temporary_identity: dict[str, int]
+
+
+class RegistrationReportPublicationError(RuntimeError):
+    def __init__(self, classification: str, message: str):
+        self.classification = classification
+        super().__init__(message)
+
+
+def preflight_registration_report(
+    output_path: str | Path,
+    output_format: str,
+    *,
+    config: AppConfig | None = None,
+) -> RegistrationReportReservation:
+    normalized, path, reports_root, resolved_root, resolved_parent = (
+        _validate_registration_report_target(
+            output_path,
+            output_format,
+            config=config or load_config(),
+        )
+    )
+    parent_identity = _report_object_identity(os.lstat(path.parent))
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".registration.tmp",
+        dir=path.parent,
+    )
+    os.close(descriptor)
+    temporary_path = Path(temporary_name)
+    try:
+        if _report_object_identity(os.lstat(path.parent)) != parent_identity:
+            raise RegistrationReportPublicationError(
+                "parent_replaced_during_preflight",
+                "The report parent changed while the temporary artifact was reserved.",
+            )
+        if temporary_path.parent.resolve(strict=True) != resolved_parent:
+            raise RegistrationReportPublicationError(
+                "temporary_parent_mismatch",
+                "The reserved temporary artifact is outside the validated parent.",
+            )
+        temporary_identity = _report_object_identity(
+            os.lstat(temporary_path)
+        )
+        return RegistrationReportReservation(
+            final_path=path,
+            temporary_path=temporary_path,
+            output_format=normalized,
+            resolved_reports_root=resolved_root,
+            resolved_parent=resolved_parent,
+            parent_identity=parent_identity,
+            temporary_identity=temporary_identity,
+        )
+    except BaseException:
+        try:
+            temporary_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def write_registration_report(
+    result: dict[str, Any],
+    output_path: str | Path,
+    output_format: str,
+    *,
+    reservation: RegistrationReportReservation | None = None,
+    config: AppConfig | None = None,
+) -> Path:
+    owned_reservation = reservation or preflight_registration_report(
+        output_path,
+        output_format,
+        config=config,
+    )
+    if (
+        Path(os.path.abspath(os.fspath(output_path)))
+        != owned_reservation.final_path
+        or output_format.lower() != owned_reservation.output_format
+    ):
+        _cleanup_registration_report_temporary(owned_reservation)
+        raise ValueError("Report reservation does not match the requested target.")
+    report_result = {
+        **result,
+        "report_status": "published",
+        "report_path": str(owned_reservation.final_path),
+    }
+    if owned_reservation.output_format == "json":
+        rendered = (
+            json.dumps(
+                report_result,
+                indent=2,
+                sort_keys=True,
+                ensure_ascii=True,
+                default=str,
+            )
+            + "\n"
+        )
     else:
-        raise ValueError(f"Unsupported ingestion registration format: {output_format}")
-    return path
+        rendered = render_markdown(report_result)
+    encoded = rendered.encode("utf-8")
+
+    try:
+        _revalidate_registration_report_reservation(owned_reservation)
+        flags = os.O_WRONLY | os.O_TRUNC | int(getattr(os, "O_BINARY", 0) or 0)
+        flags |= int(getattr(os, "O_NOFOLLOW", 0) or 0)
+        descriptor = os.open(owned_reservation.temporary_path, flags)
+        try:
+            if (
+                _report_object_identity(os.fstat(descriptor))
+                != owned_reservation.temporary_identity
+            ):
+                raise RegistrationReportPublicationError(
+                    "temporary_artifact_replaced",
+                    "The owned report temporary artifact was replaced.",
+                )
+            offset = 0
+            while offset < len(encoded):
+                written = os.write(descriptor, encoded[offset:])
+                if written <= 0:
+                    raise OSError("report write made no forward progress")
+                offset += written
+            os.fsync(descriptor)
+            final_temp_stat = os.fstat(descriptor)
+            if int(final_temp_stat.st_size) != len(encoded):
+                raise RegistrationReportPublicationError(
+                    "partial_temporary_write",
+                    "The complete report was not present in the temporary artifact.",
+                )
+        finally:
+            os.close(descriptor)
+        _revalidate_registration_report_reservation(owned_reservation)
+        if os.path.lexists(owned_reservation.final_path):
+            raise RegistrationReportPublicationError(
+                "destination_created_concurrently",
+                "The final report destination was created concurrently.",
+            )
+        try:
+            os.link(
+                owned_reservation.temporary_path,
+                owned_reservation.final_path,
+                follow_symlinks=False,
+            )
+        except FileExistsError as exc:
+            raise RegistrationReportPublicationError(
+                "destination_created_concurrently",
+                "The final report destination was created concurrently.",
+            ) from exc
+        except OSError as exc:
+            raise RegistrationReportPublicationError(
+                "atomic_publication_failed",
+                f"Atomic no-overwrite report publication failed: {type(exc).__name__}.",
+            ) from exc
+        final_identity = _report_object_identity(
+            os.lstat(owned_reservation.final_path)
+        )
+        if final_identity != owned_reservation.temporary_identity:
+            raise RegistrationReportPublicationError(
+                "published_identity_mismatch",
+                "The published report does not identify the complete temporary artifact.",
+            )
+        try:
+            owned_reservation.temporary_path.unlink()
+        except OSError:
+            pass
+        return owned_reservation.final_path
+    except RegistrationReportPublicationError:
+        _cleanup_registration_report_temporary(owned_reservation)
+        raise
+    except BaseException as exc:
+        _cleanup_registration_report_temporary(owned_reservation)
+        raise RegistrationReportPublicationError(
+            "temporary_write_failed",
+            f"Report publication failed before a complete final artifact was visible: "
+            f"{type(exc).__name__}.",
+        ) from exc
+
+
+def discard_registration_report_reservation(
+    reservation: RegistrationReportReservation,
+) -> None:
+    _cleanup_registration_report_temporary(reservation)
+
+
+def _validate_registration_report_target(
+    output_path: str | Path,
+    output_format: str,
+    *,
+    config: AppConfig,
+) -> tuple[str, Path, Path, Path, Path]:
+    normalized = output_format.lower()
+    if normalized not in {"json", "md"}:
+        raise ValueError(
+            f"Unsupported ingestion registration format: {output_format}"
+        )
+    requested_path_text = os.fspath(output_path)
+    if requested_path_text != str(PureWindowsPath(requested_path_text)):
+        raise ValueError(
+            "Registration report target must be supplied in canonical Windows path spelling."
+        )
+    path = Path(os.path.abspath(requested_path_text))
+    if path.suffix.lower() != f".{normalized}":
+        raise ValueError(
+            "Registration report suffix must match the selected output format."
+        )
+    reports_root = Path(os.path.abspath(config.paths.reports_dir))
+    if path == reports_root or not path_is_equal_or_beneath(path, reports_root):
+        raise ValueError(
+            "Registration reports must stay beneath the configured reports directory."
+        )
+    report_relative = os.path.relpath(path, reports_root)
+    try:
+        report_identity = canonicalize_relative_path(report_relative)
+    except PathIdentityError as exc:
+        raise ValueError(
+            f"Registration report target has no safe canonical Windows path identity: {exc}"
+        ) from exc
+    supplied_relative = str(PureWindowsPath(report_relative.replace("/", "\\")))
+    if supplied_relative != report_identity.canonical_path:
+        raise ValueError(
+            "Registration report target must use canonical NFC Windows path spelling."
+        )
+    protected_database_paths = {
+        canonical_absolute_path_key(config.database.production_path),
+        canonical_absolute_path_key(config.database.fixture_path),
+    }
+    if canonical_absolute_path_key(path) in protected_database_paths:
+        raise ValueError("A registration report may not target a configured SQLite database path.")
+    for library_root in config.library_roots:
+        if path_is_equal_or_beneath(path, library_root.path):
+            raise ValueError("A registration report may not be written beneath a configured library root.")
+    if os.path.lexists(path):
+        raise FileExistsError(
+            f"Registration report already exists and will not be overwritten: {path}"
+        )
+    if not reports_root.is_dir() or not path.parent.is_dir():
+        raise ValueError(
+            "The configured reports directory and selected parent must already exist."
+        )
+    if _path_has_reparse_component(path.parent):
+        raise ValueError(
+            "Registration report output may not traverse a symlink, junction, mount point, or reparse point."
+        )
+    resolved_reports_root = reports_root.resolve(strict=True)
+    resolved_parent = path.parent.resolve(strict=True)
+    resolved_target = resolved_parent / path.name
+    if not path_is_equal_or_beneath(resolved_target, resolved_reports_root):
+        raise ValueError(
+            "Registration report parent resolution escapes the configured reports directory."
+        )
+    for library_root in config.library_roots:
+        try:
+            resolved_library_root = Path(library_root.path).resolve(strict=True)
+        except OSError:
+            continue
+        if path_is_equal_or_beneath(resolved_target, resolved_library_root):
+            raise ValueError(
+                "A registration report may not resolve beneath a configured library root."
+            )
+    return normalized, path, reports_root, resolved_reports_root, resolved_parent
+
+
+def _revalidate_registration_report_reservation(
+    reservation: RegistrationReportReservation,
+) -> None:
+    if os.path.lexists(reservation.final_path):
+        raise RegistrationReportPublicationError(
+            "destination_created_concurrently",
+            "The final report destination was created concurrently.",
+        )
+    if _path_has_reparse_component(reservation.final_path.parent):
+        raise RegistrationReportPublicationError(
+            "parent_reparse_detected",
+            "The report parent chain became a reparse path before publication.",
+        )
+    if reservation.final_path.parent.resolve(strict=True) != reservation.resolved_parent:
+        raise RegistrationReportPublicationError(
+            "parent_replaced",
+            "The report parent resolved to a different directory before publication.",
+        )
+    if (
+        _report_object_identity(os.lstat(reservation.final_path.parent))
+        != reservation.parent_identity
+    ):
+        raise RegistrationReportPublicationError(
+            "parent_replaced",
+            "The report parent filesystem identity changed before publication.",
+        )
+    if (
+        _report_object_identity(os.lstat(reservation.temporary_path))
+        != reservation.temporary_identity
+    ):
+        raise RegistrationReportPublicationError(
+            "temporary_artifact_replaced",
+            "The owned report temporary artifact changed before publication.",
+        )
+
+
+def _cleanup_registration_report_temporary(
+    reservation: RegistrationReportReservation,
+) -> None:
+    try:
+        if (
+            os.path.lexists(reservation.temporary_path)
+            and _report_object_identity(os.lstat(reservation.temporary_path))
+            == reservation.temporary_identity
+        ):
+            reservation.temporary_path.unlink()
+    except OSError:
+        pass
+
+
+def _report_object_identity(details: os.stat_result) -> dict[str, int]:
+    return {
+        "device": int(details.st_dev),
+        "inode": int(details.st_ino),
+        "file_type": int(stat.S_IFMT(details.st_mode)),
+        "file_attributes": int(getattr(details, "st_file_attributes", 0) or 0),
+    }
 
 
 def render_markdown(result: dict[str, Any]) -> str:
@@ -1294,7 +3198,12 @@ def render_markdown(result: dict[str, Any]) -> str:
         f"- applied_noop: `{result.get('applied_noop')}`",
         f"- write_transaction_executed: `{result.get('write_transaction_executed')}`",
         f"- confirmation_valid: `{result.get('confirmation_valid')}`",
+        f"- preview_digest_valid: `{result.get('preview_digest_valid')}`",
+        f"- registration_preview_descriptor_version: `{result.get('registration_preview_descriptor_version')}`",
+        f"- registration_preview_digest: `{result.get('registration_preview_digest')}`",
+        f"- apply_provenance_valid: `{result.get('apply_provenance_valid')}`",
         f"- database_written: `{result.get('database_written')}`",
+        f"- report_status: `{result.get('report_status')}`",
         f"- requested_root_id: `{result.get('requested_root_id')}`",
         f"- root_id: `{result.get('root_id')}`",
         f"- resolved_root_name: `{result.get('resolved_root_name')}`",
@@ -1306,8 +3215,28 @@ def render_markdown(result: dict[str, Any]) -> str:
         f"- schema_compatible: `{result.get('schema_compatible')}`",
         f"- file_id_generation_supported: `{result.get('file_id_generation_supported')}`",
         f"- discovered_count: `{result.get('discovered_count')}`",
+        f"- scan_capped: `{result.get('scan_capped')}`",
+        (
+            "- discovered_count_is_lower_bound: "
+            f"`{result.get('discovered_count_is_lower_bound')}`"
+        ),
+        f"- would_exceed_threshold: `{result.get('would_exceed_threshold')}`",
+        (
+            "- missing_assessment_complete: "
+            f"`{result.get('missing_assessment_complete')}`"
+        ),
+        (
+            "- registration_unresolved_classification_count: "
+            f"`{result.get('registration_unresolved_classification_count')}`"
+        ),
+        (
+            "- registration_path_identity.conflict_count: "
+            f"`{(result.get('registration_path_identity') or {}).get('conflict_count')}`"
+        ),
         f"- proposed_insert_count: `{result.get('proposed_insert_count')}`",
         f"- inserted_count: `{result.get('inserted_count')}`",
+        f"- inserted_file_ids: `{json.dumps(result.get('inserted_file_ids') or [])}`",
+        f"- inserted_asset_ids: `{json.dumps(result.get('inserted_asset_ids') or [])}`",
         f"- skipped_existing_count: `{result.get('skipped_existing_count')}`",
         f"- conflict_count: `{result.get('conflict_count')}`",
         f"- skipped_changed_count: `{result.get('skipped_changed_count')}`",
@@ -1315,6 +3244,8 @@ def render_markdown(result: dict[str, Any]) -> str:
         f"- registration_conflict_count: `{result.get('registration_conflict_count')}`",
         f"- unsupported_count: `{result.get('unsupported_count')}`",
         f"- unreadable_count: `{result.get('unreadable_count')}`",
+        f"- audit_record_id: `{json.dumps(result.get('audit_record_id'))}`",
+        f"- audit_status: `{result.get('audit_status')}`",
         "",
         "## Warnings",
         "",
@@ -1370,6 +3301,198 @@ def infer_registration_report_format(output_path: str | Path, requested_format: 
         return requested_format.lower()
     suffix = Path(output_path).suffix.lower().lstrip(".")
     return suffix if suffix in {"json", "md"} else "json"
+
+
+def _canonical_registration_scope(value: Any) -> str | None:
+    if value is None:
+        return None
+    supplied = str(value)
+    if supplied in {"", ".", ".\\"}:
+        return None
+    identity = canonicalize_relative_path(supplied)
+    if supplied != identity.canonical_path:
+        raise ValueError(
+            "Registration scope must use canonical NFC Windows path spelling."
+        )
+    return identity.canonical_path
+
+
+def _normalized_registration_profile(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError("profile must be a string.")
+    profile = unicodedata.normalize("NFC", value).strip().lower()
+    if profile not in REGISTRATION_SUPPORTED_PROFILES:
+        raise ValueError(
+            "profile must be exactly 'fixture' or 'production'."
+        )
+    return profile
+
+
+def _registration_database_path_evidence(path: str | Path) -> dict[str, Any]:
+    supplied = Path(path)
+    absolute = Path(os.path.abspath(supplied))
+    resolved = absolute.resolve(strict=False)
+    filesystem_identity: dict[str, int] | None = None
+    try:
+        details = os.stat(absolute, follow_symlinks=True)
+        filesystem_identity = {
+            "device": int(details.st_dev),
+            "inode": int(details.st_ino),
+            "file_type": int(stat.S_IFMT(details.st_mode)),
+            "file_attributes": int(
+                getattr(details, "st_file_attributes", 0) or 0
+            ),
+        }
+    except OSError:
+        pass
+    return {
+        "absolute_path": str(absolute),
+        "resolved_path": str(resolved),
+        "canonical_path_key": canonical_absolute_path_key(resolved),
+        "exists": filesystem_identity is not None,
+        "filesystem_identity": filesystem_identity,
+    }
+
+
+def _public_database_target_summary(
+    target: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "classification_version": target["classification_version"],
+        "requested_profile": target["requested_profile"],
+        "target_kind": target["target_kind"],
+        "is_production_target": target["is_production_target"],
+        "profile_database_match": target["profile_database_match"],
+        "match_basis": target["match_basis"],
+    }
+
+
+def _strict_bool(value: Any, field_name: str) -> bool:
+    if type(value) is not bool:
+        raise ValueError(
+            f"{field_name} must be an explicit boolean value."
+        )
+    return value
+
+
+def _normalized_provenance(
+    value: Any,
+    field_name: str,
+    maximum_utf8_bytes: int,
+) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string.")
+    normalized_untrimmed = unicodedata.normalize("NFC", value)
+    if any(
+        not character.isprintable()
+        or unicodedata.category(character).startswith("C")
+        or unicodedata.category(character) in {"Zl", "Zp"}
+        for character in normalized_untrimmed
+    ):
+        raise ValueError(
+            f"{field_name} must contain only ordinary printable Unicode."
+        )
+    normalized = normalized_untrimmed.strip()
+    if not normalized:
+        raise ValueError(f"{field_name} must not be empty or whitespace-only.")
+    length = len(normalized.encode("utf-8"))
+    if length > maximum_utf8_bytes:
+        raise ValueError(
+            f"{field_name} exceeds its {maximum_utf8_bytes}-byte UTF-8 limit."
+        )
+    return normalized
+
+
+def _normalized_preview_digest(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("preview_digest must be a string.")
+    if (
+        len(value) != 64
+        or value != value.lower()
+        or any(character not in "0123456789abcdef" for character in value)
+    ):
+        raise ValueError(
+            "preview_digest must be exactly 64 lowercase hexadecimal characters."
+        )
+    return value
+
+
+def _canonical_json_sha256(value: Any) -> str:
+    serialized = json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(serialized).hexdigest()
+
+
+def _descriptor_readiness_facts(
+    schema_guard: dict[str, Any],
+) -> dict[str, Any]:
+    plan = schema_guard.get("asset_identity_plan") or {}
+    return {
+        "schema_compatible": schema_guard.get("schema_compatible"),
+        "files_schema_compatible": schema_guard.get(
+            "files_schema_compatible"
+        ),
+        "missing_required_columns": list(
+            schema_guard.get("missing_required_columns") or []
+        ),
+        "incompatible_columns": list(
+            schema_guard.get("incompatible_columns") or []
+        ),
+        "file_id_generation_supported": schema_guard.get(
+            "file_id_generation_supported"
+        ),
+        "asset_identity_schema_ready": schema_guard.get(
+            "asset_identity_schema_ready"
+        ),
+        "asset_identity_backfill_required": schema_guard.get(
+            "asset_identity_backfill_required"
+        ),
+        "asset_identity_migration_required": schema_guard.get(
+            "asset_identity_migration_required"
+        ),
+        "asset_identity_schema_version": plan.get("schema_version"),
+        "asset_identity_total_files": plan.get("total_files"),
+        "asset_identity_mapped_files": plan.get("mapped_files"),
+        "asset_identity_missing_files": plan.get("missing_files"),
+        "asset_identity_orphan_rows": plan.get("orphan_identity_rows"),
+    }
+
+
+def _registration_stat_evidence(
+    details: os.stat_result,
+) -> dict[str, int]:
+    return {
+        "device": int(details.st_dev),
+        "inode": int(details.st_ino),
+        "file_type": int(stat.S_IFMT(details.st_mode)),
+        "size_bytes": int(details.st_size),
+        "mtime_ns": int(details.st_mtime_ns),
+        "ctime_ns": int(details.st_ctime_ns),
+        "file_attributes": int(
+            getattr(details, "st_file_attributes", 0) or 0
+        ),
+    }
+
+
+def _path_has_reparse_component(path: Path) -> bool:
+    absolute = Path(os.path.abspath(path))
+    for component in (*reversed(absolute.parents), absolute):
+        details = os.lstat(component)
+        attributes = int(
+            getattr(details, "st_file_attributes", 0) or 0
+        )
+        if stat.S_ISLNK(details.st_mode) or bool(attributes & 0x400):
+            return True
+    return False
 
 
 def _utc_now() -> str:

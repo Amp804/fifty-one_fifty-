@@ -20,6 +20,7 @@ from library_manager.api.app import create_app
 from library_manager.config import AppConfig
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.ingestion_preflight import (
+    IngestionPreflightDeadlineExceededError,
     IngestionPreflightRequest,
     IngestionPreflightService,
     _path_is_equal_or_beneath,
@@ -123,6 +124,96 @@ class IngestionPreflightTests(unittest.TestCase):
         self.assertTrue(summary["discovery_complete"])
         self.assertTrue(summary["filesystem_stability_proven"])
         self.assertEqual(summary["filesystem_issue_count"], 0)
+
+    def test_deadline_stage_checks_cover_discovery_stat_database_and_hash_chunks(
+        self,
+    ) -> None:
+        for stage, compute_hashes in (
+            ("discovery_entry", False),
+            ("filesystem_stat_iteration", False),
+            ("preflight_path_database_batch", False),
+            ("preflight_hash_chunk", True),
+        ):
+            with self.subTest(stage=stage):
+                service = self._service()
+
+                def deadline_hook(observed_stage: str) -> None:
+                    if observed_stage == stage:
+                        raise IngestionPreflightDeadlineExceededError(stage)
+
+                with mock.patch.object(
+                    service,
+                    "_deadline_check_hook",
+                    side_effect=deadline_hook,
+                ), self.assertRaises(
+                    IngestionPreflightDeadlineExceededError
+                ) as failure:
+                    service.preflight(
+                        IngestionPreflightRequest(
+                            profile="fixture",
+                            root_id="ingest_root",
+                            compute_hashes=compute_hashes,
+                        ),
+                        deadline=float("inf"),
+                    )
+                self.assertEqual(failure.exception.stage, stage)
+
+    def test_directory_enumeration_checks_real_iterator_before_full_consumption(
+        self,
+    ) -> None:
+        clock_state = {"value": 0.0}
+
+        class AdvancingScandir:
+            def __init__(self):
+                self.consumed = 0
+                self.remaining = 10
+                self.closed = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                self.closed = True
+                return False
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                if self.remaining == 0:
+                    raise StopIteration
+                self.remaining -= 1
+                self.consumed += 1
+                clock_state["value"] += 1.0
+                return mock.Mock(
+                    name=f"entry-{self.consumed}",
+                    path=str(self_root / f"entry-{self.consumed}.jpg"),
+                )
+
+        self_root = self.root
+        iterator = AdvancingScandir()
+        service = IngestionPreflightService(
+            ReadOnlySQLite(self.db_path),
+            config=self._config(),
+            clock=lambda: clock_state["value"],
+        )
+        with mock.patch(
+            "library_manager.ingestion_preflight.os.scandir",
+            return_value=iterator,
+        ), self.assertRaises(
+            IngestionPreflightDeadlineExceededError
+        ) as failure:
+            list(
+                service._iter_discovered_files(
+                    self.root,
+                    recursive=True,
+                    deadline=3.0,
+                )
+            )
+        self.assertEqual(failure.exception.stage, "directory_enumeration")
+        self.assertEqual(iterator.consumed, 3)
+        self.assertEqual(iterator.remaining, 7)
+        self.assertTrue(iterator.closed)
 
     def test_classifications_cover_unchanged_changed_new_and_requires_hash(self) -> None:
         result = self._service().preflight(
@@ -310,7 +401,7 @@ class IngestionPreflightTests(unittest.TestCase):
             for row in rows:
                 yield dict(row)
 
-        def slow_path_lookup(root_name, incoming_rows):
+        def slow_path_lookup(root_name, incoming_rows, **_kwargs):
             matches: dict[int, list[dict]] = {}
             count = 0
             for row in incoming_rows:
@@ -318,7 +409,7 @@ class IngestionPreflightTests(unittest.TestCase):
                 matches[int(row["scan_index"])] = slow_service._lookup_existing_rows(root_name, row["relative_path"])
             return matches, count
 
-        def slow_name_size_lookup(root_name, incoming_rows):
+        def slow_name_size_lookup(root_name, incoming_rows, **_kwargs):
             matches: dict[int, list[dict]] = {}
             count = 0
             for row in incoming_rows:
@@ -330,7 +421,7 @@ class IngestionPreflightTests(unittest.TestCase):
                 )
             return matches, count
 
-        def slow_hash_lookup(root_name, hash_algorithm, content_hashes):
+        def slow_hash_lookup(root_name, hash_algorithm, content_hashes, **_kwargs):
             return slow_service._lookup_hash_matches(root_name, hash_algorithm, content_hashes), 1 if content_hashes else 0
 
         with mock.patch.object(service, "_iter_discovered_files", side_effect=iterator), mock.patch.object(

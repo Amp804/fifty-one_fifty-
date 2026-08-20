@@ -17,20 +17,31 @@ The registration service takes the output of a successful ingestion preflight an
 Dry run is the default. Applying changes requires:
 
 1. `apply=true` or `--apply`
-2. the exact confirmation value `REGISTER_NEW_OK`
-3. a configured and approved logical root
-4. a root-relative scope
-5. a complete preflight that was not capped or threshold-blocked
+2. the `registration_preview_digest` returned by a separately reviewed preview with the same bound inputs
+3. the exact human safety acknowledgement `REGISTER_NEW_FILES` (not authorization or authentication)
+4. nonempty operator-supplied `operation_id`, `requested_by`, and `reason`
+5. a configured, enabled, and approved logical root with a proven database mapping
+6. a canonical Windows root-relative scope
+7. complete, uncapped discovery proven below the applicable threshold
+8. complete missing-file assessment
+9. no unresolved classification, canonical path conflict, or post-preflight filesystem conflict
+10. no more than 1,000 proposed candidates and no more than 10 GiB of aggregate candidate bytes
+11. completion within the fixed 15-minute operation-wide deadline
+12. `compute_hashes=true` whenever the canonically classified target is the configured production database
 
-An apply request with an empty scope is blocked even if the preflight layer would have allowed a whole-root inspection. Apply results distinguish true preview requests from apply no-ops: `dry_run=true` only when `apply=false`, `dry_run=false` when apply was requested, and `applied_noop=true` when the apply path committed nothing. The response also reports whether a write transaction was actually executed.
+Before inspection, the service classifies the selected database against the configured production path by normalized/resolved Windows path identity and, when available, existing filesystem identity; aliases to the same existing file are production targets. Unknown profiles and every profile/target mismatch fail closed before writer construction.
 
-Scopes are literal root-relative paths. `_`, `%`, and the SQL escape character are ordinary filename characters, not wildcard controls. Recursive inspection includes the exact scope and separator-qualified descendants only, so `120901_` cannot expand to `120901A` or `1209011`. Registration preview uses the shared preflight boundary, while transaction-time checks continue to use exact normalized path evidence.
+The descriptor format is `registration-preview.v1`. Canonical UTF-8 JSON with sorted object keys and compact separators is hashed with SHA-256. The digest is review evidence, not a password, authentication token, durable replay guard, or idempotency key. It binds the canonical database-target classification, resolved database path and supported filesystem identity, SQLite header, schema/readiness and registration/allocation-state facts, proven database-root mapping, configured current-root projection and defaults, normalized scope and options, workload bounds, `compute_hashes`, the complete ordered candidate set, canonical relative and absolute identity keys, accurately named filesystem evidence, per-candidate SHA-256 when hashing is enabled, expected classifications and identity readiness, normalized provenance (`operation_id`, `requested_by`, and `reason`), and `registration-workflow-policy.v1`. Workflow binding includes legacy/configured mode, a canonical order-independent policy fingerprint, and the complete per-candidate resolution plus explicit/automatic allowed-or-blocked state. The full descriptor and authorization evidence remain private; the response exposes only the digest and bounded summaries. Apply performs a fresh complete discovery and rebuilds this descriptor entirely from server evidence. A mismatch blocks before the controlled writer connection is opened.
+
+An apply request with an empty scope is blocked even if the preflight layer would have allowed a whole-root inspection. Apply results distinguish true preview requests from apply no-ops: `dry_run=true` only when `apply=false`, `dry_run=false` when apply was requested, and `applied_noop=true` only when a fully valid apply finds no new rows. A blocked or rolled-back apply is not an applied no-op. The response also reports whether a write transaction was actually executed.
+
+Scopes are literal root-relative paths. `_`, `%`, and the SQL escape character are ordinary filename characters, not wildcard controls. Recursive inspection includes the exact scope and separator-qualified descendants only, so `120901_` cannot expand to `120901A` or `1209011`. Registration requires the supplied scope itself to be canonical NFC Windows spelling; it does not trim whitespace, collapse dot components or repeated separators, or convert forward slashes before deciding what the operator requested. The shared comparison identity remains separator-insensitive and case-folded. Invalid Windows names, noncanonical Unicode spellings, canonical aliases, and duplicate canonical identities fail closed rather than being silently rewritten.
 
 ## Data Contract
 
-The service only inserts rows that are classified as `new` by the preflight layer. It preserves canonical logical-root naming, normalized root-relative paths, and source filesystem evidence already available from the inspected scope. It does not invent identity, NSFW, race/ethnicity, age, or watermark metadata.
+The service only inserts rows that are classified as `new` by the preflight layer. A complete apply batch is rejected if any retained row remains `path_conflict`, `unreadable`, `requires_hash_for_classification`, `changed_at_existing_path`, or `possible_replacement`. Resolved unchanged, exact-duplicate, unsupported, and missing-row observations remain non-mutating. It preserves canonical logical-root naming, canonical root-relative paths, and full private filesystem evidence already available from the inspected scope. It does not invent identity, NSFW, race/ethnicity, age, or watermark metadata.
 
-If hashes are requested later, they remain optional and bounded. Registration does not require exact hashes to be available.
+Fixture-target apply may deliberately exercise the documented no-hash guarantee, but every apply targeting the configured production database requires exact hashes, regardless of the caller label. This is a permanent production-use guard, not an operator-bypassable option. Candidate counts and aggregate bytes are enforced before avoidable content hashing. No-hash previews remain useful for discovery and for explicitly synthetic tests.
 
 Exact SHA-256 persistence is a separate controlled operation (`POST /ingestion/hashes/persist` and `tools/persist_ingestion_hashes.py`). It applies only to already-registered files and is intentionally distinct from registration so file creation and hash backfill can be reviewed independently.
 
@@ -46,7 +57,7 @@ python -m library_manager.api.writer_app --host 127.0.0.1 --port 8002
 
 The writer application is unauthenticated and must not be exposed to a LAN or the internet. Its acknowledgement is enforced at startup and before every HTTP request, but remains a safety guard rather than authentication. `tools/register_ingestion.py` remains the supported CLI workflow and uses the same registration service and operation safeguards.
 
-The registration response keeps request provenance fields (`operation_id`, `requested_by`, `reason`, `source_type`, `source_reference`) and may report a preliminary read-only schema status before writing. Exact identity readiness is revalidated inside the active write transaction before any identity mutation. If the `files` table is missing required columns or the `file_id` generation contract is not supported, the request is blocked explicitly rather than failing inside SQLite.
+The registration response keeps request provenance fields (`operation_id`, `requested_by`, `reason`, `source_type`, `source_reference`) and may report a preliminary read-only schema status before writing. Apply requires the first three provenance fields to be supplied explicitly; a generated preview identifier never substitutes for them. `operation_id` (128 UTF-8 bytes), `requested_by` (256 bytes), and `reason` (2,048 bytes) must first be strings; NFC normalization then rejects controls, format characters, line/paragraph separators, and all other nonprintable characters before printable edge whitespace is trimmed and the empty/UTF-8 limits are checked. Nothing is silently sanitized or truncated. Exact identity readiness, database identity, allocation state, and retained filesystem evidence are revalidated before the writer connection, immediately after open, after `BEGIN IMMEDIATE`, immediately before allocation, and before commit where the writer's own inserts do not intentionally change the compared facts. If the `files` table is missing required columns or the `file_id` generation contract is not supported, the request is blocked explicitly rather than failing inside SQLite.
 
 Registration now also requires the explicit additive `asset_identity.v1` schema
 and complete legacy identity coverage. Version 1 is the complete exact contract
@@ -60,8 +71,8 @@ incompatible schema and incomplete legacy mappings produce a clear
 migration-required block; registration never installs or backfills the schema
 automatically.
 
-This version-1 integration remains part of the uncommitted asset-identity
-foundation. It does not authorize production schema installation, backfill,
+This version-1 integration comes from the merged asset-identity foundation.
+It does not authorize production schema installation, backfill,
 custom-collation registration, or parent-index modification. Those remediation
 steps remain separately authorized correction-pass-2 work.
 
@@ -127,7 +138,23 @@ registration path but does not authorize any future automatic discovery.
 
 ## Safety And Idempotency
 
-The writer is separate from the normal read-only SQLite adapter. It uses a single bounded transaction, rechecks proposed paths inside the transaction, and skips rows that already appeared since preview. Before identity mutation it proves that the transaction is active, `PRAGMA foreign_keys=ON`, the exact versioned schema is ready, complete legacy coverage remains intact, and the newly inserted parent row exists. FK-independent owned triggers also reject ordinary orphan insertion and mapped-parent deletion, replacement, or key update, but the supported writer still refuses every FK-off mutation. File-row creation and asset-ID assignment commit or roll back together. Re-running the same unchanged request inserts zero duplicates, reports the original IDs, and never replaces identity.
+The writer is separate from the normal read-only SQLite adapter. Preview and apply are separate service calls, and each receives its own absolute monotonic 15-minute execution deadline before that call's initial scope inspection. No in-memory deadline spans the human review interval between preview and apply. Within either call the deadline covers directory discovery and per-entry enumeration/stat work, workload estimation, registration-owned SQLite scans and batches, workflow resolution, bounded hash chunks, descriptor generation, and filesystem revalidation. During apply the same unchanged absolute deadline also bounds writer connection and lock waits, transaction-wide schema/readiness/identity/allocation/collision/complete-file queries, inserts, final filesystem/hash revalidation, and the last enforceable check immediately before commit; it has no environment, API, or CLI bypass. Candidate and aggregate-byte limits are decided before avoidable hashing. The writer uses the remaining deadline as SQLite's busy bound and a transaction-wide progress handler to interrupt real SQL work after expiry. The handler is removed during cleanup. Timeout in the transaction rolls back, and a secondary rollback failure cannot replace the timeout as the primary error. Before allocation, the writer independently rechecks canonical absolute and root-relative identities against both the complete proposed batch and current database rows. The no-schema implementation performs one streaming pass over current `main.files`, rather than materializing case/Unicode query-variant explosions or repeatedly scanning with `lower(...)`. A malformed stored absolute identity anywhere, or malformed root-relative identity in the approved root, fails closed because conflict freedom cannot be proven. When called by the supported registration service, it reconstructs every candidate from the proven resolved root and canonical relative path, checks every lexical ancestor through the file for reparses, and compares device, inode/file index, type, size, modification time, file attributes, and `creation_time_ns` on Windows (`st_ctime_ns` is not called NTFS content-change time). Stat equality is replacement evidence, not proof of byte equality. With `compute_hashes=true`, every candidate SHA-256 is bound and recomputed during apply and again at the final transaction-time filesystem check. With hashing disabled in fixture mode, a same-object, same-size mutation whose modification time is restored can remain undetected. Every future production-target apply requires `compute_hashes=true`, and production registration execution remains unauthorized. A second check immediately before commit rolls back parent and identity inserts when a detectable filesystem change occurs.
+
+SQLite cannot lock the external Windows filesystem. A file can still change after the final filesystem/hash check and before SQLite commit; the implementation narrows and tests that interval but does not eliminate it. Keep the reviewed scope quiescent.
+
+Any unresolved preflight row or post-preflight changed, missing, unsafe, or conflicting candidate invalidates the entire batch. Valid peers are not partially registered. Before identity mutation the writer also proves that the transaction is active, `PRAGMA foreign_keys=ON`, the exact versioned schema is ready, complete legacy coverage remains intact, and the newly inserted parent row exists. FK-independent owned triggers reject ordinary orphan insertion and mapped-parent deletion, replacement, or key update, but the supported writer still refuses every FK-off mutation. File-row creation and asset-ID assignment commit or roll back together. Re-running the same unchanged scope inserts zero duplicates, reports the original IDs, and never replaces identity. This is path/constraint idempotency, not durable operation-ID replay.
+
+If a primary transaction exception and rollback exception both occur, the original exception remains primary, the rollback failure is attached as secondary evidence, and recovery is reported as unproven. No inserted IDs are returned as successful in that path.
+
+A commit that has already returned successfully cannot be undone by a later deadline, enrichment, or report-publication failure. Those post-commit failures retain the complete ordered committed file/UUID pairs and explicitly report that rollback is no longer applicable.
+
+The versioned database identity includes typed counts/minima/maxima for active
+files and identities, retirement-ledger presence/count/high-water evidence, and
+every case-insensitive `files` row in `main.sqlite_sequence` in deterministic
+order with its original name and typed value. These facts are queried through
+SQLite, so committed WAL-visible state held by another live connection cannot
+hide behind an unchanged main-database file stat. Malformed or ambiguous
+sequence evidence fails closed.
 
 Inside its existing `BEGIN IMMEDIATE`, the writer explicitly allocates the next
 numeric `file_id` above the maximum current main file row, durable main
@@ -143,7 +170,13 @@ key-update attempts to reuse a retired ID even when foreign-key enforcement is
 off. Exhausting SQLite's positive signed-integer domain fails the complete
 registration transaction.
 
-The service reports a request or batch identifier, preview counts, insert counts, skipped-existing counts, and query/timing diagnostics. The immutable identity-retirement ledger records only explicit identity lifecycle transitions; it is not a general registration request/batch audit table. If no durable batch audit table is available, the response clearly reports that separate limitation instead of treating retirement history as broad request auditing.
+The service reports a request or batch identifier, preview counts, insert counts, skipped-existing counts, and query/timing diagnostics. `inserted_file_ids`, `inserted_asset_ids`, and complete ordered `inserted_id_pairs` are authoritative for the committed operation even when detailed identity, processing-gap, filesystem-conflict, and registration-conflict rows are bounded. Immediately after a proven writer return, the service constructs this committed recovery response before any processing-gap lookup, sampling, summary, or presentation enrichment. If enrichment fails, the response returns `database_written=true`, `commit_status=committed`, `enrichment_status=failed`, a bounded `post_commit_enrichment_failed` code, complete pairs, and explicit recovery/no-rollback semantics without exposing the raw exception.
+
+This evidence is not a durable database audit ledger. `operation_id` is provenance rather than a replay key, `audit_record_id` remains `null`, and `audit_status` remains `unavailable`. The immutable identity-retirement ledger records only explicit identity lifecycle transitions and is not treated as broad request auditing.
+
+CLI report output is optional delivery evidence and is not bound into database authorization. Before apply, the CLI validates lexical and resolved containment, rejects existing destinations and reparses throughout the existing ancestor chain, and reserves a randomized temporary file in the same validated directory. It writes the complete UTF-8 report to that owned temporary, flushes and `fsync`s it, revalidates the parent and temporary identities, then publishes with an atomic no-overwrite hard link. Partial final reports are never visible and only the owned temporary is eligible for cleanup. Parent identity replacement detected before publication fails closed. Windows does not provide this Python path-based workflow with a fully handle-relative atomic parent guarantee; a rename can leave the owned temporary under the renamed directory, and publication remains separate from SQLite commit.
+
+SQLite commit and report publication are not one atomic transaction. A post-commit report failure never hides the committed result: stdout retains `database_written=true`, the complete `inserted_file_ids` and `inserted_asset_ids`, `report_status=failed`, and a bounded failure classification, and the CLI exits with code `3`. It never claims rollback after commit. When no final destination was published, a new preflight can retry the original path.
 
 Retirement remains separate from registration. Its destructive trigger requires
 an ephemeral connection-local capability installed only around the controlled

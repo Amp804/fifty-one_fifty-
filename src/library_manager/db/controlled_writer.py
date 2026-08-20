@@ -4,8 +4,12 @@ from contextlib import closing, ExitStack
 from datetime import datetime, timezone
 from dataclasses import dataclass
 import hashlib
-from pathlib import Path
+import json
+import math
+import os
+from pathlib import Path, PureWindowsPath
 import sqlite3
+import stat
 from time import perf_counter
 from typing import Any, Callable, Sequence
 
@@ -32,6 +36,21 @@ from library_manager.path_identity import (
 
 WRITE_RECHECK_BATCH_SIZE = 300
 SQLITE_MAX_INTEGER = 9_223_372_036_854_775_807
+WINDOWS_REPARSE_ATTRIBUTE = 0x400
+REGISTRATION_FILESYSTEM_EVIDENCE_KEYS = (
+    "device",
+    "inode",
+    "file_type",
+    "size_bytes",
+    "mtime_ns",
+    "ctime_ns",
+    "file_attributes",
+)
+DATABASE_IDENTITY_VERSION = "registration-database-identity.v1"
+SQLITE_HEADER = b"SQLite format 3\x00"
+REGISTRATION_MAX_APPLY_CANDIDATES = 1_000
+REGISTRATION_MAX_APPLY_BYTES = 10 * 1024 * 1024 * 1024
+REGISTRATION_APPLY_DEADLINE_SECONDS = 15 * 60
 
 FILE_INSERT_COLUMNS = list(FILES_REGISTRATION_INSERT_COLUMNS)
 
@@ -42,6 +61,349 @@ FILE_REQUIRED_DEFAULTS = {
     "needs_image_embedding": "0",
     "needs_tag_normalization": "1",
 }
+
+
+class DatabaseIdentityChangedError(RuntimeError):
+    """Raised when the previewed SQLite file or readiness state changed."""
+
+    def __init__(self, stage: str, mismatches: Sequence[str]):
+        self.stage = stage
+        self.mismatches = tuple(mismatches)
+        super().__init__(
+            "Registration database identity changed at "
+            f"{stage}: {', '.join(self.mismatches)}"
+        )
+
+
+class RegistrationDeadlineExceededError(TimeoutError):
+    """Raised when the bounded registration apply deadline expires."""
+
+    def __init__(self, stage: str):
+        self.stage = stage
+        super().__init__(
+            "Controlled registration exceeded its non-bypassable 15-minute "
+            f"apply deadline at {stage}."
+        )
+
+
+def capture_registration_database_identity(
+    db_path: str | Path,
+    *,
+    connection: sqlite3.Connection | None = None,
+    include_registration_state: bool = True,
+    deadline: float | None = None,
+    clock: Callable[[], float] = perf_counter,
+    connection_progress_handler_managed: bool = False,
+) -> dict[str, Any]:
+    """Capture deterministic SQLite identity/readiness evidence.
+
+    Filesystem identity is evidence about the file currently named by the path;
+    schema and registration facts come from the connected SQLite database.  The
+    caller must still recheck this evidence at every write boundary.
+    """
+
+    def check_deadline() -> None:
+        if deadline is not None and clock() >= deadline:
+            raise RegistrationDeadlineExceededError(
+                "database_identity_scan"
+            )
+
+    check_deadline()
+    path = Path(db_path)
+    resolved = path.resolve(strict=True)
+    before = os.lstat(path)
+    regular_file = stat.S_ISREG(before.st_mode)
+    header = _read_sqlite_header(path) if regular_file else b""
+    if not regular_file or header != SQLITE_HEADER:
+        raise DatabaseIdentityChangedError(
+            "database_identity_capture",
+            ["regular_file" if not regular_file else "sqlite_header_valid"],
+        )
+
+    owned_connection = connection is None
+    conn = connection
+    if conn is None:
+        uri = resolved.as_uri() + "?mode=ro"
+        remaining = None if deadline is None else deadline - clock()
+        if remaining is not None and remaining <= 0:
+            raise RegistrationDeadlineExceededError("database_identity_scan")
+        conn = sqlite3.connect(
+            uri,
+            uri=True,
+            timeout=5.0 if remaining is None else remaining,
+        )
+        conn.row_factory = sqlite3.Row
+        if deadline is not None:
+            remaining = deadline - clock()
+            if remaining <= 0:
+                conn.close()
+                raise RegistrationDeadlineExceededError(
+                    "database_identity_scan"
+                )
+            conn.execute(
+                f"PRAGMA busy_timeout={max(0, math.ceil(remaining * 1000.0))}"
+            )
+        conn.execute("PRAGMA query_only=ON")
+    progress_handler_installed = False
+    if deadline is not None and not connection_progress_handler_managed:
+        conn.set_progress_handler(
+            lambda: 1 if clock() >= deadline else 0,
+            1000,
+        )
+        progress_handler_installed = True
+    try:
+        assert conn is not None
+        check_deadline()
+        database_rows = conn.execute("PRAGMA database_list").fetchall()
+        main_paths = [
+            str(row[2])
+            for row in database_rows
+            if str(row[1]).lower() == "main"
+        ]
+        if len(main_paths) != 1:
+            raise DatabaseIdentityChangedError(
+                "database_identity_capture", ["connected_main_database"]
+            )
+        connected_main = Path(main_paths[0]).resolve(strict=True)
+        if canonical_absolute_path_key(connected_main) != canonical_absolute_path_key(resolved):
+            raise DatabaseIdentityChangedError(
+                "database_identity_capture", ["connected_main_database"]
+            )
+
+        schema_rows = conn.execute(
+            """
+            SELECT type, name, tbl_name, sql
+            FROM sqlite_schema
+            ORDER BY type COLLATE BINARY, name COLLATE BINARY,
+                     tbl_name COLLATE BINARY, sql COLLATE BINARY
+            """
+        ).fetchall()
+        schema_payload = [
+            [row[0], row[1], row[2], row[3]] for row in schema_rows
+        ]
+        schema_facts = {
+            "schema_version": int(conn.execute("PRAGMA schema_version").fetchone()[0]),
+            "user_version": int(conn.execute("PRAGMA user_version").fetchone()[0]),
+            "application_id": int(conn.execute("PRAGMA application_id").fetchone()[0]),
+            "page_size": int(conn.execute("PRAGMA page_size").fetchone()[0]),
+            "schema_object_count": len(schema_payload),
+        }
+        result: dict[str, Any] = {
+            "version": DATABASE_IDENTITY_VERSION,
+            "resolved_database_path": str(resolved),
+            "canonical_database_path_key": canonical_absolute_path_key(resolved),
+            "regular_file": regular_file,
+            "sqlite_header_valid": header == SQLITE_HEADER,
+            "filesystem_identity": _database_filesystem_identity(before),
+            "filesystem_state": _database_filesystem_state(before),
+            "schema_fingerprint": _canonical_sha256(schema_payload),
+            "schema_facts": schema_facts,
+        }
+        if include_registration_state:
+            result["registration_state_facts"] = (
+                _registration_state_facts(conn)
+            )
+        check_deadline()
+    except sqlite3.OperationalError as exc:
+        if deadline is not None and clock() >= deadline:
+            raise RegistrationDeadlineExceededError(
+                "database_identity_scan"
+            ) from exc
+        raise
+    finally:
+        if progress_handler_installed and conn is not None:
+            conn.set_progress_handler(None, 0)
+        if owned_connection and conn is not None:
+            conn.close()
+
+    check_deadline()
+    after = os.lstat(path)
+    if (
+        _database_filesystem_identity(after)
+        != result["filesystem_identity"]
+        or _database_filesystem_state(after) != result["filesystem_state"]
+        or _read_sqlite_header(path) != SQLITE_HEADER
+    ):
+        raise DatabaseIdentityChangedError(
+            "database_identity_capture", ["filesystem_changed_during_capture"]
+        )
+    check_deadline()
+    return result
+
+
+def _registration_state_facts(conn: sqlite3.Connection) -> dict[str, Any]:
+    table_names = {
+        str(row[0]).casefold()
+        for row in conn.execute(
+            "SELECT name FROM sqlite_schema WHERE type='table'"
+        ).fetchall()
+    }
+    if "files" in table_names:
+        files_row = conn.execute(
+            "SELECT COUNT(*), MIN(file_id), MAX(file_id) FROM main.files"
+        ).fetchone()
+        files_facts = {
+            "row_count": int(files_row[0]),
+            "minimum_file_id": None if files_row[1] is None else int(files_row[1]),
+            "maximum_file_id": None if files_row[2] is None else int(files_row[2]),
+        }
+    else:
+        files_facts = {
+            "row_count": 0,
+            "minimum_file_id": None,
+            "maximum_file_id": None,
+        }
+    if "asset_identities" in table_names:
+        identity_row = conn.execute(
+            "SELECT COUNT(*), MIN(file_id), MAX(file_id) "
+            "FROM main.asset_identities"
+        ).fetchone()
+        identity_facts = {
+            "row_count": int(identity_row[0]),
+            "minimum_file_id": (
+                None if identity_row[1] is None else int(identity_row[1])
+            ),
+            "maximum_file_id": (
+                None if identity_row[2] is None else int(identity_row[2])
+            ),
+        }
+    else:
+        identity_facts = {
+            "row_count": 0,
+            "minimum_file_id": None,
+            "maximum_file_id": None,
+        }
+    return {
+        "files": files_facts,
+        "asset_identities": identity_facts,
+        "allocation_state": _registration_allocation_state(conn),
+    }
+
+
+def _registration_allocation_state(
+    conn: sqlite3.Connection,
+) -> dict[str, Any]:
+    """Return complete typed file-id allocation evidence visible to SQLite."""
+
+    table_names = {
+        str(row[0]).casefold()
+        for row in conn.execute(
+            "SELECT name FROM main.sqlite_schema WHERE type='table'"
+        ).fetchall()
+    }
+
+    def high_water(table: str, column: str) -> dict[str, Any]:
+        if table.casefold() not in table_names:
+            return {
+                "table_exists": False,
+                "row_count": 0,
+                "minimum_id": None,
+                "maximum_id": None,
+                "invalid_id_count": 0,
+            }
+        row = conn.execute(
+            f"""
+            SELECT COUNT(*), MIN({column}), MAX({column}),
+                   COALESCE(SUM(
+                       CASE WHEN typeof({column}) != 'integer' OR {column} < 0
+                            THEN 1 ELSE 0 END
+                   ), 0)
+            FROM main.{table}
+            """
+        ).fetchone()
+        return {
+            "table_exists": True,
+            "row_count": int(row[0]),
+            "minimum_id": None if row[1] is None else int(row[1]),
+            "maximum_id": None if row[2] is None else int(row[2]),
+            "invalid_id_count": int(row[3]),
+        }
+
+    files = high_water("files", "file_id")
+    identities = high_water("asset_identities", "file_id")
+    retirements = high_water(
+        "asset_identity_retirements", "retired_file_id"
+    )
+    sequence_exists = "sqlite_sequence" in table_names
+    sequence_rows: list[dict[str, Any]] = []
+    if sequence_exists:
+        rows = conn.execute(
+            """
+            SELECT rowid, name, typeof(name), seq, typeof(seq)
+            FROM main.sqlite_sequence
+            WHERE name = 'files' COLLATE NOCASE
+            ORDER BY name COLLATE BINARY, rowid
+            """
+        ).fetchall()
+        for row in rows:
+            sequence_rows.append(
+                {
+                    "rowid": int(row[0]),
+                    "original_name": row[1],
+                    "name_storage_class": str(row[2]),
+                    "sequence_value": row[3] if type(row[3]) is int else None,
+                    "sequence_storage_class": str(row[4]),
+                }
+            )
+    invalid_sequence_count = sum(
+        1
+        for row in sequence_rows
+        if row["name_storage_class"] != "text"
+        or row["sequence_storage_class"] != "integer"
+        or row["sequence_value"] is None
+        or row["sequence_value"] < 0
+    )
+    return {
+        "files": files,
+        "asset_identities": identities,
+        "retirements": retirements,
+        "sqlite_sequence": {
+            "table_exists": sequence_exists,
+            "matching_row_count": len(sequence_rows),
+            "matching_rows": sequence_rows,
+            "invalid_row_count": invalid_sequence_count,
+            "ambiguous": len(sequence_rows) > 1,
+        },
+    }
+
+
+def _read_sqlite_header(path: Path) -> bytes:
+    with path.open("rb") as handle:
+        return handle.read(len(SQLITE_HEADER))
+
+
+def _database_filesystem_identity(details: os.stat_result) -> dict[str, int]:
+    evidence = {
+        "device": int(details.st_dev),
+        "inode": int(details.st_ino),
+        "file_type": int(stat.S_IFMT(details.st_mode)),
+        "file_attributes": int(
+            getattr(details, "st_file_attributes", 0) or 0
+        ),
+    }
+    if os.name == "nt":
+        evidence["creation_time_ns"] = int(details.st_ctime_ns)
+    else:
+        evidence["metadata_change_time_ns"] = int(details.st_ctime_ns)
+    return evidence
+
+
+def _database_filesystem_state(details: os.stat_result) -> dict[str, int]:
+    return {
+        "size_bytes": int(details.st_size),
+        "modification_time_ns": int(details.st_mtime_ns),
+    }
+
+
+def _canonical_sha256(value: Any) -> str:
+    serialized = json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(serialized).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -94,15 +456,35 @@ class ControlledSQLiteWriter:
         db_path: str | Path,
         *,
         asset_id_factory: Callable[[], str] = new_asset_id,
+        clock: Callable[[], float] = perf_counter,
     ):
         self.db_path = Path(db_path)
         self.asset_id_factory = asset_id_factory
+        self._clock = clock
 
-    def apply_new_files(self, root_name: str, rows: Sequence[dict[str, Any]]) -> ControlledWriteResult:
+    def apply_new_files(
+        self,
+        root_name: str,
+        rows: Sequence[dict[str, Any]],
+        *,
+        root_path: str | Path | None = None,
+        expected_database_identity: dict[str, Any] | None = None,
+        deadline: float | None = None,
+    ) -> ControlledWriteResult:
         if not rows:
             return ControlledWriteResult([], [], 0, 0, [], 0, [], 0, 0, 0.0, [], [])
 
-        start = perf_counter()
+        start = self._clock()
+        self._assert_apply_deadline(deadline, "writer_entry")
+        if expected_database_identity is not None:
+            self._assert_database_identity(
+                expected_database_identity,
+                stage="before_writer_connection",
+                connection=None,
+                include_mutable_state=True,
+                deadline=deadline,
+            )
+        self._assert_apply_deadline(deadline, "before_writer_connection")
         lookup_queries = 0
         insert_queries = 0
         inserted_file_ids: list[int] = []
@@ -113,20 +495,79 @@ class ControlledSQLiteWriter:
         conflict_rows: list[dict[str, Any]] = []
 
         lookup_ms = 0.0
-        with closing(self._connect()) as conn:
+        sqlite_stage = "writer_connection"
+        progress_handler_installed = deadline is not None
+        primary_error: BaseException | None = None
+        with closing(self._connect_with_deadline(deadline)) as conn:
             try:
+                self._assert_apply_deadline(deadline, "after_writer_connection")
+                sqlite_stage = "after_writer_connection"
+                if expected_database_identity is not None:
+                    self._assert_database_identity(
+                        expected_database_identity,
+                        stage="after_writer_connection",
+                        connection=conn,
+                        include_mutable_state=True,
+                        deadline=deadline,
+                    )
+                sqlite_stage = "writer_lock_wait"
                 conn.execute("BEGIN IMMEDIATE")
+                self._assert_apply_deadline(deadline, "after_begin_immediate")
+                sqlite_stage = "after_begin_immediate"
+                if expected_database_identity is not None:
+                    self._assert_database_identity(
+                        expected_database_identity,
+                        stage="after_begin_immediate",
+                        connection=conn,
+                        include_mutable_state=True,
+                        deadline=deadline,
+                    )
+                sqlite_stage = "schema_readiness"
                 require_asset_identity_write_ready(conn)
-                existing_by_path, path_lookup_queries = self._lookup_existing_paths(conn, [str(row["path"]) for row in rows])
-                existing_by_relative, relative_lookup_queries = self._lookup_existing_relative_paths(
+                prepared_rows, batch_conflicts = (
+                    self._validate_registration_batch(
+                        root_name,
+                        rows,
+                        root_path=root_path,
+                    )
+                )
+                self._assert_apply_deadline(deadline, "after_batch_validation")
+                if batch_conflicts:
+                    conn.rollback()
+                    return self._registration_conflict_result(
+                        start=start,
+                        conflict_rows=batch_conflicts,
+                        skipped_existing_rows=[],
+                        lookup_queries=0,
+                        insert_queries=0,
+                    )
+
+                sqlite_stage = "database_registration_scan"
+                (
+                    existing_by_path,
+                    existing_by_relative,
+                    database_readiness_conflicts,
+                    database_lookup_queries,
+                ) = self._lookup_existing_registration_paths(
                     conn,
                     root_name,
-                    [str(row.get("relative_path") or "") for row in rows],
+                    prepared_rows,
+                    enforce_path_readiness=root_path is not None,
+                    deadline=deadline,
                 )
-                lookup_queries += path_lookup_queries + relative_lookup_queries
+                lookup_queries += database_lookup_queries
+                if database_readiness_conflicts:
+                    conn.rollback()
+                    return self._registration_conflict_result(
+                        start=start,
+                        conflict_rows=database_readiness_conflicts,
+                        skipped_existing_rows=[],
+                        lookup_queries=lookup_queries,
+                        insert_queries=0,
+                    )
 
                 planned_inserts: list[dict[str, Any]] = []
-                for row in rows:
+                for row in prepared_rows:
                     classification = self._classify_row(
                         root_name,
                         row,
@@ -143,22 +584,42 @@ class ControlledSQLiteWriter:
 
                 if conflict_rows:
                     conn.rollback()
-                    transaction_ms = round((perf_counter() - start) * 1000.0, 3)
-                    return ControlledWriteResult(
-                        inserted_file_ids=[],
-                        inserted_rows=[],
-                        inserted_count=0,
-                        skipped_existing_count=len(skipped_existing_rows),
-                        skipped_existing_rows=skipped_existing_rows,
-                        conflict_count=len(conflict_rows),
+                    return self._registration_conflict_result(
+                        start=start,
                         conflict_rows=conflict_rows,
+                        skipped_existing_rows=skipped_existing_rows,
                         lookup_queries=lookup_queries,
                         insert_queries=0,
-                        transaction_ms=transaction_ms,
-                        inserted_asset_ids=[],
-                        identity_rows=[],
                     )
 
+                if root_path is not None:
+                    filesystem_conflicts = (
+                        self._registration_filesystem_conflicts(
+                            planned_inserts,
+                            root_path=Path(root_path),
+                            deadline=deadline,
+                        )
+                    )
+                    if filesystem_conflicts:
+                        conn.rollback()
+                        return self._registration_conflict_result(
+                            start=start,
+                            conflict_rows=filesystem_conflicts,
+                            skipped_existing_rows=skipped_existing_rows,
+                            lookup_queries=lookup_queries,
+                            insert_queries=0,
+                        )
+
+                self._assert_apply_deadline(deadline, "before_allocation")
+                if expected_database_identity is not None:
+                    self._assert_database_identity(
+                        expected_database_identity,
+                        stage="before_allocation",
+                        connection=conn,
+                        include_mutable_state=True,
+                        deadline=deadline,
+                    )
+                sqlite_stage = "file_id_allocation"
                 next_file_id = (
                     self._next_file_id(
                         conn,
@@ -168,6 +629,8 @@ class ControlledSQLiteWriter:
                     else 0
                 )
                 for row in planned_inserts:
+                    self._assert_apply_deadline(deadline, "during_inserts")
+                    sqlite_stage = "during_inserts"
                     file_id = next_file_id
                     next_file_id += 1
                     cursor = conn.execute(
@@ -191,23 +654,97 @@ class ControlledSQLiteWriter:
                     inserted_file_ids.append(file_id)
                     inserted_asset_ids.append(asset_id)
                     identity_rows.append({"file_id": file_id, "asset_id": asset_id})
-                    inserted_row = dict(row)
+                    inserted_row = _public_registration_row(row)
                     inserted_row["file_id"] = file_id
                     inserted_row["asset_id"] = asset_id
                     inserted_rows.append(inserted_row)
 
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
+                if expected_database_identity is not None:
+                    sqlite_stage = "before_commit_database_identity"
+                    self._assert_database_identity(
+                        expected_database_identity,
+                        stage="before_commit",
+                        connection=conn,
+                        include_mutable_state=False,
+                        deadline=deadline,
+                    )
+                self._assert_apply_deadline(
+                    deadline, "before_final_filesystem_recheck"
+                )
 
-        transaction_ms = round((perf_counter() - start) * 1000.0, 3)
+                if root_path is not None:
+                    filesystem_conflicts = (
+                        self._registration_filesystem_conflicts(
+                            planned_inserts,
+                            root_path=Path(root_path),
+                            deadline=deadline,
+                        )
+                    )
+                    if filesystem_conflicts:
+                        conn.rollback()
+                        return self._registration_conflict_result(
+                            start=start,
+                            conflict_rows=filesystem_conflicts,
+                            skipped_existing_rows=skipped_existing_rows,
+                            lookup_queries=lookup_queries,
+                            insert_queries=insert_queries,
+                        )
+
+                self._assert_apply_deadline(deadline, "before_commit")
+                sqlite_stage = "before_commit"
+                conn.commit()
+            except BaseException as caught_error:
+                primary_error = self._translate_sqlite_deadline_error(
+                    caught_error,
+                    deadline=deadline,
+                    stage=sqlite_stage,
+                )
+                if progress_handler_installed:
+                    try:
+                        conn.set_progress_handler(None, 0)
+                    except BaseException as cleanup_error:
+                        primary_error.add_note(
+                            "SQLite progress-handler cleanup also failed: "
+                            f"{type(cleanup_error).__name__}: {cleanup_error}"
+                        )
+                    else:
+                        progress_handler_installed = False
+                if conn.in_transaction:
+                    try:
+                        conn.rollback()
+                    except BaseException as rollback_error:
+                        setattr(primary_error, "rollback_failure", rollback_error)
+                        setattr(primary_error, "rollback_proven", False)
+                        primary_error.add_note(
+                            "Registration rollback also failed; recovery is unproven. "
+                            f"Secondary error: {type(rollback_error).__name__}: "
+                            f"{rollback_error}"
+                        )
+                if primary_error is caught_error:
+                    raise
+                raise primary_error from caught_error
+            finally:
+                if progress_handler_installed:
+                    try:
+                        conn.set_progress_handler(None, 0)
+                    except BaseException as cleanup_error:
+                        if primary_error is None:
+                            raise
+                        primary_error.add_note(
+                            "SQLite progress-handler cleanup also failed: "
+                            f"{type(cleanup_error).__name__}: {cleanup_error}"
+                        )
+
+        transaction_ms = round((self._clock() - start) * 1000.0, 3)
         return ControlledWriteResult(
             inserted_file_ids=inserted_file_ids,
             inserted_rows=inserted_rows,
             inserted_count=len(inserted_file_ids),
             skipped_existing_count=len(skipped_existing_rows),
-            skipped_existing_rows=skipped_existing_rows,
+            skipped_existing_rows=[
+                _public_registration_row(row)
+                for row in skipped_existing_rows
+            ],
             conflict_count=0,
             conflict_rows=[],
             lookup_queries=lookup_queries,
@@ -217,110 +754,625 @@ class ControlledSQLiteWriter:
             identity_rows=identity_rows,
         )
 
+    def _connect_with_deadline(
+        self,
+        deadline: float | None,
+    ) -> sqlite3.Connection:
+        self._connection_deadline = deadline
+        try:
+            return self._connect()
+        finally:
+            del self._connection_deadline
+
     def _connect(self) -> sqlite3.Connection:
+        deadline = getattr(self, "_connection_deadline", None)
         if not self.db_path.exists():
             raise FileNotFoundError(f"SQLite database not found: {self.db_path}")
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys=ON")
-        return conn
+        remaining = self._remaining_deadline_seconds(
+            deadline,
+            "writer_connection",
+        )
+        timeout = 5.0 if remaining is None else remaining
+        conn: sqlite3.Connection | None = None
+        progress_handler_installed = False
+        try:
+            conn = sqlite3.connect(self.db_path, timeout=timeout)
+            conn.row_factory = sqlite3.Row
+            if deadline is not None:
+                remaining = self._remaining_deadline_seconds(
+                    deadline,
+                    "writer_connection",
+                )
+                assert remaining is not None
+                conn.execute(
+                    f"PRAGMA busy_timeout={max(0, math.ceil(remaining * 1000.0))}"
+                )
+                conn.set_progress_handler(
+                    lambda: 1 if self._clock() >= deadline else 0,
+                    1000,
+                )
+                progress_handler_installed = True
+            conn.execute("PRAGMA foreign_keys=ON")
+            self._assert_apply_deadline(deadline, "writer_connection")
+            return conn
+        except BaseException as caught_error:
+            primary_error = self._translate_sqlite_deadline_error(
+                caught_error,
+                deadline=deadline,
+                stage="writer_connection",
+            )
+            if progress_handler_installed and conn is not None:
+                try:
+                    conn.set_progress_handler(None, 0)
+                except BaseException as cleanup_error:
+                    primary_error.add_note(
+                        "SQLite progress-handler cleanup also failed: "
+                        f"{type(cleanup_error).__name__}: {cleanup_error}"
+                    )
+            if conn is not None:
+                conn.close()
+            if primary_error is caught_error:
+                raise
+            raise primary_error from caught_error
 
-    def _lookup_existing_paths(
+    def _assert_database_identity(
         self,
-        conn: sqlite3.Connection,
-        paths: Sequence[str],
-    ) -> tuple[dict[str, list[dict[str, Any]]], int]:
-        by_key: dict[str, list[dict[str, Any]]] = {}
-        query_count = 0
-        unique_paths = list(dict.fromkeys(_normalize_identity_key(path) for path in paths if str(path)))
-        for start in range(0, len(unique_paths), WRITE_RECHECK_BATCH_SIZE):
-            batch = unique_paths[start : start + WRITE_RECHECK_BATCH_SIZE]
-            if not batch:
-                continue
-            exact_paths = []
-            lower_paths = []
-            for key in batch:
-                exact_paths.extend(_identity_query_variants(key))
-                lower_paths.extend(variant.casefold() for variant in _identity_query_variants(key))
-            exact_placeholders = ",".join("?" for _ in exact_paths)
-            lower_placeholders = ",".join("?" for _ in lower_paths)
-            rows = conn.execute(
-                f"""
-                SELECT
-                    f.file_id,
-                    ai.asset_id,
-                    f.path,
-                    f.root_name,
-                    f.relative_path,
-                    f.parent_folder,
-                    f.top_folder,
-                    f.filename,
-                    f.size_bytes,
-                    f.mtime_ns
-                FROM files AS f
-                LEFT JOIN asset_identities AS ai ON ai.file_id = f.file_id
-                WHERE f.path COLLATE BINARY IN ({exact_placeholders})
-                   OR lower(f.path) COLLATE BINARY IN ({lower_placeholders})
-                ORDER BY f.file_id
-                """,
-                (*exact_paths, *lower_paths),
-            ).fetchall()
-            query_count += 1
-            for row in rows:
-                payload = dict(row)
-                by_key.setdefault(_normalize_identity_key(payload.get("path")), []).append(payload)
-        return by_key, query_count
+        expected: dict[str, Any],
+        *,
+        stage: str,
+        connection: sqlite3.Connection | None,
+        include_mutable_state: bool,
+        deadline: float | None,
+    ) -> None:
+        self._database_identity_recheck_hook(stage)
+        actual = capture_registration_database_identity(
+            self.db_path,
+            connection=connection,
+            include_registration_state=include_mutable_state,
+            deadline=deadline,
+            clock=self._clock,
+            connection_progress_handler_managed=(
+                connection is not None and deadline is not None
+            ),
+        )
+        required_keys = [
+            "version",
+            "resolved_database_path",
+            "canonical_database_path_key",
+            "regular_file",
+            "sqlite_header_valid",
+            "filesystem_identity",
+            "schema_fingerprint",
+            "schema_facts",
+        ]
+        if include_mutable_state:
+            required_keys.extend(
+                ["filesystem_state", "registration_state_facts"]
+            )
+        mismatches = [
+            key for key in required_keys if actual.get(key) != expected.get(key)
+        ]
+        if mismatches:
+            raise DatabaseIdentityChangedError(stage, mismatches)
 
-    def _lookup_existing_relative_paths(
+    def _database_identity_recheck_hook(self, stage: str) -> None:
+        return None
+
+    def _assert_apply_deadline(
+        self,
+        deadline: float | None,
+        stage: str,
+    ) -> None:
+        if deadline is not None and self._clock() >= deadline:
+            raise RegistrationDeadlineExceededError(stage)
+
+    def _remaining_deadline_seconds(
+        self,
+        deadline: float | None,
+        stage: str,
+    ) -> float | None:
+        if deadline is None:
+            return None
+        remaining = deadline - self._clock()
+        if remaining <= 0:
+            raise RegistrationDeadlineExceededError(stage)
+        return remaining
+
+    def _translate_sqlite_deadline_error(
+        self,
+        error: BaseException,
+        *,
+        deadline: float | None,
+        stage: str,
+    ) -> BaseException:
+        if (
+            deadline is None
+            or not isinstance(error, sqlite3.OperationalError)
+            or self._clock() < deadline
+        ):
+            return error
+        sqlite_error_code = getattr(error, "sqlite_errorcode", None)
+        deadline_codes = {
+            getattr(sqlite3, "SQLITE_BUSY", 5),
+            getattr(sqlite3, "SQLITE_LOCKED", 6),
+            getattr(sqlite3, "SQLITE_INTERRUPT", 9),
+        }
+        message = str(error).casefold()
+        if sqlite_error_code in deadline_codes or any(
+            marker in message
+            for marker in ("database is locked", "database table is locked", "interrupted")
+        ):
+            return RegistrationDeadlineExceededError(stage)
+        return error
+
+    def _registration_conflict_result(
+        self,
+        *,
+        start: float,
+        conflict_rows: Sequence[dict[str, Any]],
+        skipped_existing_rows: Sequence[dict[str, Any]],
+        lookup_queries: int,
+        insert_queries: int,
+    ) -> ControlledWriteResult:
+        safe_conflicts = [
+            _public_registration_row(row)
+            for row in conflict_rows
+        ]
+        return ControlledWriteResult(
+            inserted_file_ids=[],
+            inserted_rows=[],
+            inserted_count=0,
+            skipped_existing_count=len(skipped_existing_rows),
+            skipped_existing_rows=[
+                _public_registration_row(row)
+                for row in skipped_existing_rows
+            ],
+            conflict_count=len(safe_conflicts),
+            conflict_rows=safe_conflicts,
+            lookup_queries=lookup_queries,
+            insert_queries=insert_queries,
+            transaction_ms=round((self._clock() - start) * 1000.0, 3),
+            inserted_asset_ids=[],
+            identity_rows=[],
+        )
+
+    def _validate_registration_batch(
+        self,
+        root_name: str,
+        rows: Sequence[dict[str, Any]],
+        *,
+        root_path: str | Path | None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        prepared_rows: list[dict[str, Any]] = []
+        conflict_rows: list[dict[str, Any]] = []
+        relative_groups: dict[str, list[dict[str, Any]]] = {}
+        absolute_groups: dict[str, list[dict[str, Any]]] = {}
+        approved_root = Path(root_path) if root_path is not None else None
+
+        if approved_root is not None and not approved_root.is_absolute():
+            return [], [
+                {
+                    "conflict_reason": (
+                        "The approved registration root must be an absolute path."
+                    )
+                }
+            ]
+
+        for source_row in rows:
+            row = dict(source_row)
+            if str(row.get("root_name") or "") != root_name:
+                row["conflict_reason"] = (
+                    "The proposed row root_name does not match the approved "
+                    "database root."
+                )
+                conflict_rows.append(row)
+                continue
+
+            relative_path = str(row.get("relative_path") or "")
+            try:
+                relative_identity = canonicalize_relative_path(relative_path)
+            except PathIdentityError as exc:
+                row["conflict_reason"] = (
+                    "The proposed row has no safe canonical Windows "
+                    f"root-relative identity: {exc}"
+                )
+                conflict_rows.append(row)
+                continue
+            if relative_path != relative_identity.canonical_path:
+                row["conflict_reason"] = (
+                    "The proposed row is not in canonical NFC Windows path form."
+                )
+                conflict_rows.append(row)
+                continue
+            row["relative_path"] = relative_identity.canonical_path
+            row["_registration_relative_identity_key"] = (
+                relative_identity.identity_key
+            )
+
+            absolute_path = str(row.get("path") or "")
+            if not absolute_path:
+                row["conflict_reason"] = (
+                    "The proposed row requires one filesystem path."
+                )
+                conflict_rows.append(row)
+                continue
+            if approved_root is not None and not Path(
+                absolute_path
+            ).is_absolute():
+                row["conflict_reason"] = (
+                    "Strict controlled registration requires an absolute "
+                    "filesystem path."
+                )
+                conflict_rows.append(row)
+                continue
+            absolute_key = canonical_absolute_path_key(absolute_path)
+            row["_registration_absolute_identity_key"] = absolute_key
+
+            if approved_root is not None:
+                retained_root = str(row.get("_approved_root_path") or "")
+                if (
+                    not retained_root
+                    or canonical_absolute_path_key(retained_root)
+                    != canonical_absolute_path_key(approved_root)
+                ):
+                    row["conflict_reason"] = (
+                        "The retained preflight root does not match the "
+                        "transaction's approved root."
+                    )
+                    conflict_rows.append(row)
+                    continue
+                expected_path = join_root_relative(
+                    approved_root,
+                    relative_identity.canonical_path,
+                )
+                if canonical_absolute_path_key(expected_path) != absolute_key:
+                    row["conflict_reason"] = (
+                        "The absolute path does not equal the approved root plus "
+                        "the canonical root-relative path."
+                    )
+                    conflict_rows.append(row)
+                    continue
+
+            relative_groups.setdefault(
+                relative_identity.identity_key,
+                [],
+            ).append(row)
+            absolute_groups.setdefault(absolute_key, []).append(row)
+            prepared_rows.append(row)
+
+        duplicate_reasons: dict[int, list[str]] = {}
+        for grouped_rows, reason in (
+            (
+                relative_groups.values(),
+                "More than one proposed row has the same canonical "
+                "root-relative Windows path identity.",
+            ),
+            (
+                absolute_groups.values(),
+                "More than one proposed row has the same canonical absolute "
+                "Windows path identity.",
+            ),
+        ):
+            for group in grouped_rows:
+                if len(group) <= 1:
+                    continue
+                for row in group:
+                    duplicate_reasons.setdefault(id(row), []).append(reason)
+
+        for row in prepared_rows:
+            reasons = duplicate_reasons.get(id(row))
+            if not reasons:
+                continue
+            duplicate = dict(row)
+            duplicate["conflict_reason"] = " ".join(reasons)
+            conflict_rows.append(duplicate)
+
+        return prepared_rows, conflict_rows
+
+    def _registration_filesystem_conflicts(
+        self,
+        rows: Sequence[dict[str, Any]],
+        *,
+        root_path: Path,
+        deadline: float | None,
+    ) -> list[dict[str, Any]]:
+        conflicts: list[dict[str, Any]] = []
+        for row in rows:
+            self._assert_apply_deadline(deadline, "filesystem_revalidation")
+            reason = self._registration_filesystem_conflict(
+                row,
+                root_path=root_path,
+                deadline=deadline,
+            )
+            if reason is None:
+                continue
+            conflict = dict(row)
+            conflict["conflict_reason"] = reason
+            conflicts.append(conflict)
+        return conflicts
+
+    def _registration_filesystem_conflict(
+        self,
+        row: dict[str, Any],
+        *,
+        root_path: Path,
+        deadline: float | None,
+    ) -> str | None:
+        try:
+            if not root_path.is_absolute():
+                return "The approved registration root is not absolute."
+            root_before: os.stat_result | None = None
+            absolute_root = Path(os.path.abspath(root_path))
+            for component in (*reversed(absolute_root.parents), absolute_root):
+                self._assert_apply_deadline(deadline, "filesystem_path_walk")
+                component_details = os.lstat(component)
+                if _is_reparse_stat(component_details):
+                    return (
+                        "The configured registration root traverses a symlink, "
+                        "junction, mount point, or reparse point."
+                    )
+                root_before = component_details
+            if root_before is None:
+                return "The approved registration root could not be inspected."
+            if _is_reparse_stat(root_before) or not stat.S_ISDIR(
+                root_before.st_mode
+            ):
+                return (
+                    "The approved registration root is no longer an ordinary "
+                    "reparse-free directory."
+                )
+
+            relative_identity = canonicalize_relative_path(
+                row.get("relative_path")
+            )
+            candidate = join_root_relative(
+                root_path,
+                relative_identity.canonical_path,
+            )
+            if (
+                canonical_absolute_path_key(candidate)
+                != canonical_absolute_path_key(str(row.get("path") or ""))
+            ):
+                return (
+                    "The candidate path no longer equals the approved root plus "
+                    "its canonical root-relative path."
+                )
+            if not path_is_equal_or_beneath(candidate, root_path):
+                return "The candidate path is outside the approved root."
+
+            current = root_path
+            parts = PureWindowsPath(
+                relative_identity.canonical_path
+            ).parts
+            for index, part in enumerate(parts):
+                self._assert_apply_deadline(deadline, "filesystem_path_walk")
+                current = current / part
+                details = os.lstat(current)
+                if _is_reparse_stat(details):
+                    return (
+                        "The approved root-to-file path now contains a symlink, "
+                        "junction, mount point, or reparse point."
+                    )
+                if index < len(parts) - 1 and not stat.S_ISDIR(
+                    details.st_mode
+                ):
+                    return (
+                        "A root-relative parent component is no longer a "
+                        "directory."
+                    )
+
+            details = os.lstat(candidate)
+            if _is_reparse_stat(details) or not stat.S_ISREG(details.st_mode):
+                return (
+                    "The registration candidate is no longer an ordinary "
+                    "reparse-free regular file."
+                )
+            resolved_root = root_path.resolve(strict=True)
+            resolved_candidate = candidate.resolve(strict=True)
+            if not path_is_equal_or_beneath(
+                resolved_candidate,
+                resolved_root,
+            ):
+                return "The resolved candidate escapes the approved root."
+
+            expected = row.get("_filesystem_evidence")
+            if not isinstance(expected, dict):
+                return (
+                    "Complete retained preflight filesystem evidence is "
+                    "unavailable."
+                )
+            if any(key not in expected for key in REGISTRATION_FILESYSTEM_EVIDENCE_KEYS):
+                return (
+                    "Retained preflight filesystem evidence is incomplete."
+                )
+            expected_values = {
+                key: int(expected[key])
+                for key in REGISTRATION_FILESYSTEM_EVIDENCE_KEYS
+            }
+            actual_values = _filesystem_evidence(details)
+            if not expected_values["inode"] or not actual_values["inode"]:
+                return (
+                    "Stable filesystem object identity could not be proven."
+                )
+            if any(
+                expected_values[key] != actual_values[key]
+                for key in REGISTRATION_FILESYSTEM_EVIDENCE_KEYS
+            ):
+                return (
+                    "The file's filesystem identity or retained metadata changed "
+                    "after preflight."
+                )
+            if (
+                int(row.get("size_bytes") or 0)
+                != actual_values["size_bytes"]
+                or int(row.get("mtime_ns") or 0)
+                != actual_values["mtime_ns"]
+            ):
+                return (
+                    "The registration row no longer matches current file size "
+                    "and modification time."
+                )
+
+            expected_sha256 = row.get("_expected_sha256")
+            if expected_sha256 is not None:
+                if (
+                    not isinstance(expected_sha256, str)
+                    or len(expected_sha256) != 64
+                    or any(
+                        character not in "0123456789abcdef"
+                        for character in expected_sha256
+                    )
+                ):
+                    return "The retained SHA-256 evidence is invalid."
+                descriptor = os.open(
+                    candidate,
+                    os.O_RDONLY | int(getattr(os, "O_BINARY", 0) or 0),
+                )
+                try:
+                    opened = os.fstat(descriptor)
+                    if _filesystem_evidence(opened) != actual_values:
+                        return (
+                            "The hash candidate changed before its content was "
+                            "opened."
+                        )
+                    hasher = hashlib.sha256()
+                    while True:
+                        self._assert_apply_deadline(
+                            deadline, "filesystem_hash_read"
+                        )
+                        chunk = os.read(descriptor, 1024 * 1024)
+                        if not chunk:
+                            break
+                        hasher.update(chunk)
+                    after_handle = os.fstat(descriptor)
+                    if _filesystem_evidence(after_handle) != actual_values:
+                        return (
+                            "The hash candidate changed while its content was "
+                            "read."
+                        )
+                finally:
+                    os.close(descriptor)
+                if hasher.hexdigest() != expected_sha256:
+                    return (
+                        "The file's SHA-256 changed after the reviewed preview."
+                    )
+
+            after = os.lstat(candidate)
+            if _filesystem_evidence(after) != actual_values:
+                return (
+                    "The file changed during transaction-time filesystem "
+                    "revalidation."
+                )
+            root_after = os.lstat(root_path)
+            if _filesystem_evidence(root_after) != _filesystem_evidence(
+                root_before
+            ):
+                return (
+                    "The approved registration root changed during "
+                    "transaction-time revalidation."
+                )
+        except RegistrationDeadlineExceededError:
+            raise
+        except (OSError, PathIdentityError, RuntimeError, ValueError) as exc:
+            return (
+                "Transaction-time filesystem revalidation failed closed: "
+                f"{type(exc).__name__}: {exc}"
+            )
+        return None
+
+    def _lookup_existing_registration_paths(
         self,
         conn: sqlite3.Connection,
         root_name: str,
-        relative_paths: Sequence[str],
-    ) -> tuple[dict[str, list[dict[str, Any]]], int]:
-        by_key: dict[str, list[dict[str, Any]]] = {}
-        query_count = 0
-        unique_paths = list(dict.fromkeys(_normalize_identity_key(path) for path in relative_paths if str(path)))
-        for start in range(0, len(unique_paths), WRITE_RECHECK_BATCH_SIZE):
-            batch = unique_paths[start : start + WRITE_RECHECK_BATCH_SIZE]
-            if not batch:
+        rows: Sequence[dict[str, Any]],
+        *,
+        enforce_path_readiness: bool,
+        deadline: float | None,
+    ) -> tuple[
+        dict[str, list[dict[str, Any]]],
+        dict[str, list[dict[str, Any]]],
+        list[dict[str, Any]],
+        int,
+    ]:
+        absolute_candidate_keys = {
+            canonical_absolute_path_key(str(row.get("path") or ""))
+            for row in rows
+        }
+        relative_candidate_keys = {
+            canonicalize_relative_path(
+                row.get("relative_path")
+            ).identity_key
+            for row in rows
+        }
+        by_absolute_key: dict[str, list[dict[str, Any]]] = {}
+        by_relative_key: dict[str, list[dict[str, Any]]] = {}
+        readiness_conflicts: list[dict[str, Any]] = []
+        cursor = conn.execute(
+            """
+            SELECT
+                f.file_id,
+                ai.asset_id,
+                f.path,
+                f.root_name,
+                f.relative_path,
+                f.parent_folder,
+                f.top_folder,
+                f.filename,
+                f.size_bytes,
+                f.mtime_ns
+            FROM main.files AS f
+            LEFT JOIN main.asset_identities AS ai
+              ON ai.file_id = f.file_id
+            ORDER BY f.file_id
+            """
+        )
+        for sqlite_row in cursor:
+            self._assert_apply_deadline(
+                deadline, "database_registration_scan"
+            )
+            payload = dict(sqlite_row)
+            invalid_reason = (
+                _existing_registration_path_invalid_reason(
+                    payload,
+                    approved_root_name=root_name,
+                )
+                if enforce_path_readiness
+                else None
+            )
+            if invalid_reason is not None:
+                conflict = dict(payload)
+                conflict["conflict_reason"] = invalid_reason
+                readiness_conflicts.append(conflict)
+                break
+
+            absolute_key = canonical_absolute_path_key(
+                str(payload.get("path") or "")
+            )
+            if absolute_key in absolute_candidate_keys:
+                by_absolute_key.setdefault(
+                    absolute_key,
+                    [],
+                ).append(payload)
+
+            if str(payload.get("root_name") or "") != root_name:
                 continue
-            exact_paths = []
-            lower_paths = []
-            for key in batch:
-                exact_paths.extend(_identity_query_variants(key))
-                lower_paths.extend(variant.casefold() for variant in _identity_query_variants(key))
-            exact_placeholders = ",".join("?" for _ in exact_paths)
-            lower_placeholders = ",".join("?" for _ in lower_paths)
-            rows = conn.execute(
-                f"""
-                SELECT
-                    f.file_id,
-                    ai.asset_id,
-                    f.path,
-                    f.root_name,
-                    f.relative_path,
-                    f.parent_folder,
-                    f.top_folder,
-                    f.filename,
-                    f.size_bytes,
-                    f.mtime_ns
-                FROM files AS f
-                LEFT JOIN asset_identities AS ai ON ai.file_id = f.file_id
-                WHERE f.root_name COLLATE BINARY = ?
-                  AND (
-                      f.relative_path COLLATE BINARY IN ({exact_placeholders})
-                      OR lower(f.relative_path) COLLATE BINARY
-                         IN ({lower_placeholders})
-                  )
-                ORDER BY f.file_id
-                """,
-                (root_name, *exact_paths, *lower_paths),
-            ).fetchall()
-            query_count += 1
-            for row in rows:
-                payload = dict(row)
-                by_key.setdefault(_normalize_identity_key(payload.get("relative_path")), []).append(payload)
-        return by_key, query_count
+            try:
+                relative_key = canonicalize_relative_path(
+                    payload.get("relative_path")
+                ).identity_key
+            except PathIdentityError:
+                continue
+            if relative_key in relative_candidate_keys:
+                by_relative_key.setdefault(
+                    relative_key,
+                    [],
+                ).append(payload)
+        return (
+            by_absolute_key,
+            by_relative_key,
+            readiness_conflicts,
+            1,
+        )
 
     def _classify_row(
         self,
@@ -330,8 +1382,10 @@ class ControlledSQLiteWriter:
         existing_by_path: dict[str, list[dict[str, Any]]],
         existing_by_relative: dict[str, list[dict[str, Any]]],
     ) -> dict[str, Any]:
-        path_key = _normalize_identity_key(row.get("path"))
-        relative_key = _normalize_identity_key(row.get("relative_path"))
+        path_key = canonical_absolute_path_key(str(row.get("path") or ""))
+        relative_key = canonicalize_relative_path(
+            row.get("relative_path")
+        ).identity_key
         path_matches = existing_by_path.get(path_key, [])
         relative_matches = existing_by_relative.get(relative_key, [])
         payload = dict(row)
@@ -346,7 +1400,13 @@ class ControlledSQLiteWriter:
                 payload["conflict_reason"] = "The absolute path is already registered under another root."
                 payload["existing_row"] = existing
                 return {"status": "conflict", "row": payload}
-            if _normalize_identity_key(existing.get("relative_path")) != relative_key:
+            try:
+                existing_relative_key = canonicalize_relative_path(
+                    existing.get("relative_path")
+                ).identity_key
+            except PathIdentityError:
+                existing_relative_key = ""
+            if existing_relative_key != relative_key:
                 payload["conflict_reason"] = "The same absolute path is already registered with a different root-relative path."
                 payload["existing_row"] = existing
                 return {"status": "conflict", "row": payload}
@@ -357,7 +1417,9 @@ class ControlledSQLiteWriter:
 
         if relative_matches:
             existing = relative_matches[0]
-            if _normalize_identity_key(existing.get("path")) != path_key:
+            if canonical_absolute_path_key(
+                str(existing.get("path") or "")
+            ) != path_key:
                 payload["conflict_reason"] = "The same root-relative path is already registered at a different absolute path."
                 payload["existing_row"] = existing
                 return {"status": "conflict", "row": payload}
@@ -382,46 +1444,31 @@ class ControlledSQLiteWriter:
         *,
         requested_count: int,
     ) -> int:
-        row = conn.execute(
-            """
-            SELECT MAX(candidate_id)
-            FROM (
-                SELECT file_id AS candidate_id
-                FROM main.files
-                UNION ALL
-                SELECT retired_file_id AS candidate_id
-                FROM main.asset_identity_retirements
+        allocation = _registration_allocation_state(conn)
+        sequence = allocation["sqlite_sequence"]
+        invalid_counts = [
+            allocation[name]["invalid_id_count"]
+            for name in ("files", "asset_identities", "retirements")
+        ]
+        if any(invalid_counts) or sequence["invalid_row_count"]:
+            raise DatabaseIdentityChangedError(
+                "file_id_allocation",
+                ["malformed_allocation_state"],
             )
-            """
-        ).fetchone()
-        maximum = int(row[0]) if row and row[0] is not None else 0
-        sequence_table_exists = (
-            conn.execute(
-                """
-                SELECT 1
-                FROM main.sqlite_schema
-                WHERE type = 'table'
-                  AND name = 'sqlite_sequence' COLLATE NOCASE
-                LIMIT 1
-                """
-            ).fetchone()
-            is not None
+        if sequence["ambiguous"]:
+            raise DatabaseIdentityChangedError(
+                "file_id_allocation",
+                ["ambiguous_sqlite_sequence_files_rows"],
+            )
+        maxima = [
+            allocation[name]["maximum_id"] or 0
+            for name in ("files", "asset_identities", "retirements")
+        ]
+        maxima.extend(
+            row["sequence_value"] or 0
+            for row in sequence["matching_rows"]
         )
-        if sequence_table_exists:
-            sequence_row = conn.execute(
-                """
-                SELECT MAX(seq)
-                FROM main.sqlite_sequence
-                WHERE name = 'files' COLLATE NOCASE
-                """
-            ).fetchone()
-            if sequence_row and sequence_row[0] is not None:
-                sequence_maximum = sequence_row[0]
-                if type(sequence_maximum) is not int:
-                    raise RuntimeError(
-                        "main.sqlite_sequence contains a non-integer files high-water mark"
-                    )
-                maximum = max(maximum, sequence_maximum)
+        maximum = max(maxima, default=0)
         count = max(0, int(requested_count))
         if maximum >= SQLITE_MAX_INTEGER or maximum + count > SQLITE_MAX_INTEGER:
             raise OverflowError(
@@ -857,12 +1904,81 @@ def _normalize_identity_key(value: Any) -> str:
     return str(value or "").replace("/", "\\").casefold()
 
 
-def _identity_query_variants(value: str) -> list[str]:
-    text = str(value or "")
-    variants = [
-        text,
-        text.replace("\\", "/"),
-        text.replace("/", "\\"),
-    ]
-    variants.extend(variant.casefold() for variant in list(variants))
-    return list(dict.fromkeys(variants))
+def _existing_registration_path_invalid_reason(
+    row: dict[str, Any],
+    *,
+    approved_root_name: str,
+) -> str | None:
+    path = str(row.get("path") or "")
+    pure_path = PureWindowsPath(path)
+    if not path or not pure_path.is_absolute() or not pure_path.anchor:
+        return (
+            "An existing main.files row has no absolute Windows path, so "
+            "transaction-time canonical path identity is not provable."
+        )
+    try:
+        path_parts = pure_path.parts[1:]
+        canonicalize_relative_path(str(PureWindowsPath(*path_parts)))
+    except PathIdentityError as exc:
+        return (
+            "An existing main.files row has an unsafe absolute Windows path "
+            f"identity: {exc}"
+        )
+
+    if str(row.get("root_name") or "") != approved_root_name:
+        return None
+    try:
+        canonicalize_relative_path(row.get("relative_path"))
+    except PathIdentityError as exc:
+        return (
+            "An existing main.files row in the approved root has an unsafe "
+            f"root-relative Windows path identity: {exc}"
+        )
+    return None
+
+
+def _filesystem_evidence(details: os.stat_result) -> dict[str, int]:
+    return {
+        "device": int(details.st_dev),
+        "inode": int(details.st_ino),
+        "file_type": int(stat.S_IFMT(details.st_mode)),
+        "size_bytes": int(details.st_size),
+        "mtime_ns": int(details.st_mtime_ns),
+        "ctime_ns": int(details.st_ctime_ns),
+        "file_attributes": int(
+            getattr(details, "st_file_attributes", 0) or 0
+        ),
+    }
+
+
+def _is_reparse_stat(details: os.stat_result) -> bool:
+    attributes = int(
+        getattr(details, "st_file_attributes", 0) or 0
+    )
+    reparse_flag = int(
+        getattr(
+            stat,
+            "FILE_ATTRIBUTE_REPARSE_POINT",
+            WINDOWS_REPARSE_ATTRIBUTE,
+        )
+        or WINDOWS_REPARSE_ATTRIBUTE
+    )
+    return stat.S_ISLNK(details.st_mode) or bool(attributes & reparse_flag)
+
+
+def _public_registration_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _public_registration_value(item)
+            for key, item in value.items()
+            if not str(key).startswith("_")
+        }
+    if isinstance(value, list):
+        return [_public_registration_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_public_registration_value(item) for item in value)
+    return value
+
+
+def _public_registration_row(row: dict[str, Any]) -> dict[str, Any]:
+    return _public_registration_value(row)

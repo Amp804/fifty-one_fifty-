@@ -1,6 +1,6 @@
 # Fifty One Fifty — Current Handoff and System Skeleton
 
-Updated: 2026-08-15
+Updated: 2026-08-20
 
 This is the compact continuity map for future Codex and ChatGPT sessions.
 It records boundaries and routes readers to detailed evidence; it is not a substitute
@@ -11,7 +11,7 @@ for the repository, implementation, tests, or focused design documents.
 - Repository: `G:\Programs\library_manager`
 - GitHub: `Amp804/fifty-one_fifty-`
 - Verified `origin/main` during this work:
-  `5271ca54ff7cf941b1071eac23bc8ee33fb087a8`
+  `09997866b43103c4bf9e2ac29087940b06fd9834`
 - New work must always re-fetch and verify current `origin/main`.
 - Repository evidence outranks this skeleton if later evidence contradicts it.
 - Before implementation, read `AGENTS.md`, `PROJECT_STATE.md`, and
@@ -47,11 +47,47 @@ Validation for the clarification recorded:
 - Branch: `codex/controlled-file-registration`
 - HEAD: `475f44e98959d3f5eb0be821bb1b302d10b9b907`
 - Eight modified tracked files and two untracked files must remain untouched.
-- This checkout is a read-only source for a future controlled hardening transplant.
+- This checkout remains the read-only evidence source for the controlled hardening
+  transplant described below.
 - Exclude `docs/future.txt` and the unrelated malformed-name untracked file from
   every transplant.
 - Do not clean, stash, restore, reformat, build upon, or otherwise normalize that
   checkout.
+
+### Controlled-registration hardening transplant
+
+- Worktree:
+  `G:\Programs\library_manager_registration_hardening_transplant`
+- Branch: `codex/controlled-file-registration-hardening-transplant`
+- Base: verified `origin/main` at `09997866b43103c4bf9e2ac29087940b06fd9834`
+- Status at this handoff update: implementation and independent cumulative
+  review are complete. The change is approved for publication through a draft
+  PR. Publication and merge state must be verified from Git and GitHub rather
+  than inferred from this document. Production registration execution remains
+  unauthorized.
+- It adds canonical Windows path identity, whole-batch conflict rejection,
+  `registration-preview.v1` descriptor-digest authorization with complete
+  workflow-policy binding, five-boundary WAL-visible database/allocation identity
+  revalidation, transaction-time retained-filesystem and SHA-256 revalidation
+  before allocation and before commit, fixed 1,000-candidate/10-GiB/15-minute
+  apply limits, strict normalized apply provenance, complete ordered paired-ID
+  recovery evidence, and atomic
+  no-overwrite report delivery with explicit post-commit failure semantics.
+- It preserves configured-current-path resolution, proven database-root mapping,
+  the 1:1 `asset_id`/`file_record_uuid` compatibility contract, the separate
+  8000/8001/8002 service boundaries, and current exact-hash safeguards.
+- It does not install schema, backfill identities, register production files,
+  expose registration to Open WebUI, or access production SQLite or media.
+
+The descriptor digest is deterministic review evidence, not authentication,
+durable replay protection, or idempotency. Hashing-disabled apply is fixture-only;
+all canonically classified production-target apply requires `compute_hashes=true`, independent of the caller label; mismatched profile/database requests fail closed. Candidate/byte limits are enforced before avoidable hashing, and the absolute deadline covers discovery, database scans, hash chunks, transaction work, final revalidation, and the precommit boundary. Even with hashing, a
+narrow final-filesystem-check-to-SQLite-commit interval remains. SQLite commit and
+report publication are not atomic, but post-commit enrichment/report failures
+retain the authoritative paired IDs and never claim rollback. Registration is not
+production-ready, and no schema
+installation, legacy backfill, production registration, service startup, or
+production-resource access is authorized by this worktree.
 
 ## Identity decision
 
@@ -156,7 +192,7 @@ beyond its linked boundary.
 | pHash/dHash evidence | proven stored evidence, not safely exposed | Candidate evidence only; never an automatic identity merge. | Archaeology `MODEL_AND_RUN_EVIDENCE.md` |
 | SigLIP2 evidence | proven stored evidence, not safely exposed | Whole-image 1152-dimensional and face-crop evidence are historical producers, not approved catch-up jobs. | Archaeology `MODEL_AND_RUN_EVIDENCE.md` |
 | DINOv3 evidence | proven stored evidence, not safely exposed | Whole-image 1024-dimensional and primary-face evidence are historical producers, not approved catch-up jobs. | Archaeology `MODEL_AND_RUN_EVIDENCE.md` |
-| Controlled registration | partially implemented | Do not call production-ready; required identity installation and legacy coverage are not proven, and hardening remains uncommitted elsewhere. | `docs/CONTROLLED_FILE_REGISTRATION.md` |
+| Controlled registration | implementation and independent cumulative review complete | Publication or merge state must be verified from GitHub. Production execution remains unauthorized; schema installation and legacy coverage are not proven. | `docs/CONTROLLED_FILE_REGISTRATION.md` |
 | Stable file-record UUID | partially implemented | Repository code and documentation define the 1:1 `asset_id`/`file_record_uuid` contract; production installation and complete legacy backfill are not proven. | `docs/IDENTITY_SEMANTICS.md` |
 | Logical asset identity | documentation/design only | Separate future concept; current `asset_id` must not be interpreted this way. | `docs/ASSET_IDENTITY_AND_WORKFLOW_FOUNDATION.md` |
 | Decoded-pixel identity | documentation/design only | No decoded-pixel hashing or reconciliation contract exists. | `docs/IDENTITY_SEMANTICS.md` |
@@ -246,33 +282,32 @@ The archaeology directory also contains `DUPLICATES_AND_LINEAGE.md`,
 Each item must remain a separate PR. Re-fetch and verify current `origin/main` before
 starting every item.
 
-1. Transplant only the intended tracked registration-hardening changes onto freshly
-   verified current `main`.
-2. Independently review the transplant against current `K:`-root resolution and
-   `file_record_uuid` semantics.
-3. Add persistent dataset drafts, preferably using a separate draft store rather
+1. Land the independently reviewed controlled-registration hardening through
+   normal draft-PR review. Do not treat publication or merge as authorization
+   for production registration.
+2. Add persistent dataset drafts, preferably using a separate draft store rather
    than production `library_index.sqlite` for the first implementation.
-4. Add tombstone/dump-list enforcement.
-5. Add read-only location-history and move/reconciliation previews.
-6. Add controlled copy-first move application with rollback; deletion remains
+3. Add tombstone/dump-list enforcement.
+4. Add read-only location-history and move/reconciliation previews.
+5. Add controlled copy-first move application with rollback; deletion remains
    separately authorized.
-7. Add per-capability read-only missing-artifact planners.
-8. Add new controlled model adapters, one proven model family per PR.
-9. Add temporary Open WebUI query anchors with compatible embeddings and TTL
+6. Add per-capability read-only missing-artifact planners.
+7. Add new controlled model adapters, one proven model family per PR.
+8. Add temporary Open WebUI query anchors with compatible embeddings and TTL
    cleanup.
-10. Define decoded-pixel identity and derivative-candidate relationships.
-11. Run an optional metadata-ID fixture pilot only after identity semantics settle.
+9. Define decoded-pixel identity and derivative-candidate relationships.
+10. Run an optional metadata-ID fixture pilot only after identity semantics settle.
 
 Do not combine identity installation, registration hardening, model execution,
 metadata writes, moves, deletion, uploads, or dataset persistence in one change.
 
 ## Immediate next task
 
-Create a clean worktree from freshly verified current `origin/main` and transplant
-only the intended tracked registration-hardening changes from the protected
-checkout. Reconcile them against current `K:`-root resolution and the settled
-`file_record_uuid` semantics, then review the transplant independently before
-publication.
+Verify the current Git and GitHub state. If the independently reviewed
+registration-hardening change has not been published, publish its exact
+twelve-file scope as a draft PR. If it has already been published, continue
+normal PR review. Merge requires separate authorization and does not authorize
+production execution.
 
 The protected registration checkout remains read-only, and no production
 installation or writer operation is authorized.
