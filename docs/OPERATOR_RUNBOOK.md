@@ -307,7 +307,7 @@ The supported sequence is:
 4. Run controlled registration dry-run.
 5. Back up SQLite.
 6. Run controlled registration apply only when the dry run is clean.
-7. Rerun the dry run to prove idempotency.
+7. Rerun the dry run to prove path/constraint idempotency for the current database state.
 8. Persist exact SHA-256 evidence for the newly assigned file IDs.
 9. Plan embeddings, scores, EXIF, and metadata later from actual processing gaps.
 
@@ -353,16 +353,16 @@ For a small reviewed batch, exact duplicate evidence may be checked with bounded
 
 Do not continue if the result is blocked, capped, incomplete, missing files unexpectedly, unreadable, conflicting, or different from the intended scope. In particular, require `discovery_complete=true`, `filesystem_stability_proven=true`, `filesystem_issue_count=0`, `discovered_count_is_lower_bound=false`, and `missing_assessment_complete=true`. A symlink, junction, other reparse point, inaccessible entry, or filesystem identity change makes the result partial or blocked and prevents controlled registration apply.
 
-Preflight revalidates queued directories, retained files, and descriptor-backed hashes, but it remains path-based rather than a fully handle-relative atomic snapshot. Keep the scoped tree quiescent until the preflight and registration workflow is complete; never treat an instability warning as an ignorable skipped file.
+Preflight revalidates queued directories, retained files, and descriptor-backed hashes, but it remains path-based rather than a fully handle-relative atomic snapshot. Registration repeats canonical database/allocation and full retained filesystem-evidence checks inside `BEGIN IMMEDIATE` before numeric-ID allocation and again before commit. Database evidence is read through SQLite and includes WAL-visible active/retired high waters plus every typed case-insensitive `files` sequence row. It uses the proven resolved root, checks ancestors above the root as well as descendants, and performs one complete deadline-aware streaming database identity pass. SQLite cannot lock an external Windows tree atomically, so keep the scoped tree quiescent until the workflow is complete; never treat an instability warning as an ignorable skipped file.
 
-Treat `$relativePath` as a literal root-relative path, never a SQL wildcard. Characters such as `_`, `%`, and `!` remain literal. Recursive ingestion scope includes the exact path and descendants after a real slash or backslash separator, but not text-prefix siblings; `120901_` therefore does not include `120901A` or `1209011`. This boundary is shared by preflight missing-file assessment, registration preview, and exact-hash discovery, with transaction-time path rechecks retained for apply operations.
+Treat `$relativePath` as a literal canonical Windows root-relative path, never a SQL wildcard. Characters such as `_`, `%`, and `!` remain literal. Supply canonical backslashes and NFC spelling exactly: registration does not trim or normalize the operator's scope before validating it. Recursive ingestion scope includes the exact path and descendants after a separator, but not text-prefix siblings; `120901_` therefore does not include `120901A` or `1209011`. Registration rejects invalid Windows names, noncanonical Unicode spellings, case/separator/Unicode aliases, and duplicate canonical identities.
 
 ### Registration dry run
 
 ```powershell
 $operationId = "register_${reportName}_$(Get-Date -Format yyyyMMdd_HHmmss)"
 
-& $python tools\register_ingestion.py `
+$previewJson = & $python tools\register_ingestion.py `
   --profile production `
   --root-id $rootId `
   --relative-path $relativePath `
@@ -374,9 +374,20 @@ $operationId = "register_${reportName}_$(Get-Date -Format yyyyMMdd_HHmmss)"
   --output "reports\registration\${reportName}_registration_dry_run.md" `
   --output-format md `
   --summary
+
+if ($LASTEXITCODE -ne 0) {
+  throw "Registration preview failed. Do not apply."
+}
+$preview = $previewJson | ConvertFrom-Json
+$previewDigest = $preview.registration_preview_digest
+if (-not $previewDigest) {
+  throw "Registration preview returned no descriptor digest. Do not apply."
+}
 ```
 
-The expected dry-run safety fields are `dry_run=true`, `database_written=false`, a complete discovery, no conflicts, and the intended `proposed_insert_count`.
+This production pilot remains dry-run because it intentionally omits `--apply`, `--preview-digest`, and `--confirmation-token`. The service derives production status from the canonical configured database identity, not `--profile`; an unknown profile or any profile/database mismatch fails closed. Preview and apply both use `--compute-hashes`; every production-target apply rejects omission of that flag. Candidate and aggregate-byte limits are enforced before avoidable hashing, and one absolute deadline covers discovery, database scans, hash chunks, transaction work, final revalidation, and the last precommit check. An already successful commit cannot be undone by a later timeout or report failure. Every other bound option and all three provenance values must also remain identical. The expected safety fields are `dry_run=true`, `database_written=false`, `write_transaction_executed=false`, `discovery_complete=true`, `scan_capped=false`, `discovered_count_is_lower_bound=false`, `would_exceed_threshold=false`, `missing_assessment_complete=true`, `registration_unresolved_classification_count=0`, `registration_path_identity.conflict_count=0`, `registration_preview_descriptor_version=registration-preview.v1`, a 64-character `registration_preview_digest`, the intended `proposed_insert_count`, and a `registration_apply_workload` within the fixed 1,000-candidate, 10-GiB, and 15-minute limits. The estimate includes hash passes and estimated bytes. These limits have no environment/API/CLI override. Do not use CLI exit code alone as approval evidence.
+
+Report targets must be new `.json` or `.md` paths beneath an already-existing parent in the configured reports directory. Registration report writing refuses existing targets, missing parents, reparses, Windows alternate streams or invalid names, configured database paths, configured library roots, and resolved parent escapes before creating the report; retain the full report rather than relying on `--summary` alone for exact ID evidence.
 
 ### Consistent SQLite backup
 
@@ -423,15 +434,20 @@ Only run this after checking the dry-run report and backup:
   --requested-by "local_owner" `
   --reason "Register reviewed incoming image batch" `
   --apply `
-  --confirmation-token "REGISTER_NEW_OK" `
+  --preview-digest $previewDigest `
+  --confirmation-token "REGISTER_NEW_FILES" `
   --output "reports\registration\${reportName}_registration_apply.json" `
   --output-format json `
   --summary
 ```
 
-The apply must report no conflicts and an `inserted_count` equal to the reviewed proposal. Rerun the registration dry run afterward; it should propose zero new inserts.
+Apply performs a fresh complete discovery and must report `preview_digest_valid=true`, no conflicts, and an `inserted_count` equal to the reviewed proposal. Any candidate addition/removal/reordering/replacement, option/provenance/root/default/workflow-policy change, database/WAL allocation-state replacement or high-water change, schema/readiness change, or bound SHA-256 change invalidates the digest before the controlled writer opens. `REGISTER_NEW_FILES` is a separate human safety acknowledgement, not authorization or authentication. Confirm `inserted_count` equals the lengths of `inserted_file_ids`, `inserted_asset_ids`, and complete `inserted_id_pairs`; never reconstruct pairing by zipping sampled rows. Rerun the registration dry run afterward; it should propose zero new inserts for the current database state.
 
-The JSON apply report is retained because it can provide exact inserted file IDs for the next controlled operation. Markdown remains preferred for human review. For batches larger than the response sample limit, split the intake into smaller root-relative scopes or retrieve the complete exact ID set through a reviewed database query. Never infer IDs from a range unless the database result proves the range.
+The JSON apply report is operator-retained evidence. `inserted_file_ids`, `inserted_asset_ids`, and `inserted_id_pairs` are complete even when detailed `proposed_rows`, `inserted_rows`, or other row sections are bounded samples. Markdown prints the complete arrays. Never infer IDs from a numeric range.
+
+The report is not a durable database audit ledger: `operation_id` is provenance rather than a replay key, `audit_record_id` remains `null`, and `audit_status` remains `unavailable`. Do not retry a possibly interrupted apply solely by repeating its operation ID; stop, inspect current state, and run a fresh dry run.
+
+The report destination is preflighted and a randomized same-directory temporary is reserved before apply. Complete report bytes are flushed and fsynced, the parent is revalidated, and publication is atomic and no-overwrite. SQLite commit and report publication are not one transaction. The service constructs the authoritative committed response before processing-gap, sampling, summary, report, or presentation enrichment. If enrichment fails, preserve `inserted_id_pairs`, the bounded failure code, and the explicit recovery/no-rollback fields. If publication fails after commit, stdout still contains `database_written=true` and the complete committed IDs/pairs, `report_status=failed`, and a bounded failure classification; the CLI exits `3`. Preserve stdout, do not claim rollback, inspect current database state, and retry report delivery only through a fresh destination preflight. A parent-directory rename can be detected but Python's Windows path APIs cannot guarantee handle-relative cleanup of a temporary that moved with the renamed directory.
 
 ## Persist exact SHA-256 evidence
 

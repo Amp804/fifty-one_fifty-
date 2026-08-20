@@ -76,6 +76,7 @@ class IngestionRegistrationBody(BaseModel):
     sample_limit: int = Field(default=DEFAULT_SAMPLE_LIMIT, ge=1, le=MAX_SAMPLE_LIMIT)
     apply: bool = False
     confirmation_token: str | None = None
+    preview_digest: str | None = None
     operation_id: str | None = None
     requested_by: str | None = None
     reason: str | None = None
@@ -97,6 +98,7 @@ class IngestionRegistrationBody(BaseModel):
             sample_limit=self.sample_limit,
             apply=self.apply,
             confirmation_token=confirmation,
+            preview_digest=self.preview_digest,
             operation_id=self.operation_id,
             requested_by=self.requested_by,
             reason=self.reason,

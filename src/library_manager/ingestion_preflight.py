@@ -8,7 +8,7 @@ import os
 import stat
 from pathlib import Path, PureWindowsPath
 from time import perf_counter
-from typing import Any
+from typing import Any, Callable
 
 from library_manager.config import AppConfig, LibraryRootConfig, load_config
 from library_manager.db.readonly import ReadOnlySQLite
@@ -88,18 +88,45 @@ class _FilesystemSafetyError(RuntimeError):
     pass
 
 
+class IngestionPreflightDeadlineExceededError(TimeoutError):
+    """Raised when a registration-owned preflight exceeds its deadline."""
+
+    def __init__(self, stage: str):
+        self.stage = stage
+        super().__init__(f"Ingestion preflight deadline exceeded at {stage}.")
+
+
 class IngestionPreflightService:
-    def __init__(self, db: ReadOnlySQLite, config: AppConfig | None = None):
+    def __init__(
+        self,
+        db: ReadOnlySQLite,
+        config: AppConfig | None = None,
+        *,
+        clock: Callable[[], float] = perf_counter,
+    ):
         self.db = db
         self.config = config or load_config()
         self.root_resolver = LibraryRootResolver(db, self.config)
+        self._clock = clock
 
-    def preflight(self, request: IngestionPreflightRequest) -> dict[str, Any]:
-        inspection = self._inspect_request(request)
+    def preflight(
+        self,
+        request: IngestionPreflightRequest,
+        *,
+        deadline: float | None = None,
+    ) -> dict[str, Any]:
+        inspection = self._inspect_request(request, deadline=deadline)
         return inspection["public_result"]
 
-    def _inspect_request(self, request: IngestionPreflightRequest) -> dict[str, Any]:
-        started = perf_counter()
+    def _inspect_request(
+        self,
+        request: IngestionPreflightRequest,
+        *,
+        deadline: float | None = None,
+        pre_hash_guard: Callable[[list[dict[str, Any]]], bool] | None = None,
+    ) -> dict[str, Any]:
+        started = self._clock()
+        self._assert_deadline(deadline, "preflight_start")
         query_log_started = len(self.db.query_log)
         normalized = request.normalized()
         warnings: list[str] = []
@@ -113,7 +140,12 @@ class IngestionPreflightService:
             resolved_root_name: str | None,
             resolved_root: ResolvedLibraryRoot | None = None,
         ) -> dict[str, Any]:
-            root_defaults = self._default_root_file_state(root, resolved_root_name)
+            self._assert_deadline(deadline, "preflight_package")
+            root_defaults = self._default_root_file_state(
+                root,
+                resolved_root_name,
+                deadline=deadline,
+            )
             public_result = dict(public_result)
             public_result["total_preflight_queries"] = len(self.db.query_log) - query_log_started
             return {
@@ -127,11 +159,13 @@ class IngestionPreflightService:
             }
 
         try:
+            self._assert_deadline(deadline, "preflight_database_resolution")
             resolved_root = self.root_resolver.resolve(
                 normalized.root_id,
                 require_database=True,
                 require_enabled=True,
             )
+            self._assert_deadline(deadline, "preflight_database_resolution")
         except LibraryRootResolutionError as exc:
             return package(
                 self._blocked(
@@ -156,7 +190,10 @@ class IngestionPreflightService:
             root_real, scoped_root, scoped_root_evidence = self._validate_scoped_root(
                 root_path,
                 normalized.relative_path,
+                deadline=deadline,
             )
+        except IngestionPreflightDeadlineExceededError:
+            raise
         except (ValueError, _FilesystemSafetyError) as exc:
             return package(
                 self._blocked(
@@ -195,7 +232,7 @@ class IngestionPreflightService:
         threshold = normalized.large_scan_threshold
         retained_rows: list[dict[str, Any]] = []
         discovered_count = 0
-        scan_started = perf_counter()
+        scan_started = self._clock()
         processing_capped = False
         discovery_capped = False
         filesystem_issue_count = 0
@@ -203,7 +240,9 @@ class IngestionPreflightService:
             scoped_root,
             normalized.recursive,
             expected_root_evidence=scoped_root_evidence,
+            deadline=deadline,
         ):
+            self._assert_deadline(deadline, "discovery_entry")
             discovered_count += 1
             discovered_was_incomplete = bool(discovered.get("discovery_incomplete"))
             if discovered_was_incomplete:
@@ -221,7 +260,7 @@ class IngestionPreflightService:
                         "Use a smaller root/path/folder scope or pass --allow-large-scan.",
                     ]
                 )
-                scan_ms = round((perf_counter() - scan_started) * 1000.0, 3)
+                scan_ms = round((self._clock() - scan_started) * 1000.0, 3)
                 classification_counts = self._classification_counts(retained_rows)
                 return package(
                     self._result_payload(
@@ -279,12 +318,14 @@ class IngestionPreflightService:
                 discovered,
                 normalized,
                 root_real,
+                deadline=deadline,
             )
             if info.get("discovery_incomplete") and not discovered_was_incomplete:
                 filesystem_issue_count += 1
             info["scan_index"] = len(retained_rows)
             retained_rows.append(info)
-        scan_ms = round((perf_counter() - scan_started) * 1000.0, 3)
+        self._assert_deadline(deadline, "discovery_complete")
+        scan_ms = round((self._clock() - scan_started) * 1000.0, 3)
 
         retained_count = len(retained_rows)
         discovery_complete = not discovery_capped and filesystem_issue_count == 0
@@ -294,26 +335,35 @@ class IngestionPreflightService:
             would_exceed_threshold = discovered_count > threshold
         else:
             would_exceed_threshold = None
+        self._assert_deadline(deadline, "preflight_database_metadata")
         files_table_available = self.db.table_exists("files")
         hash_index_available = self.db.table_exists("asset_hashes")
+        self._assert_deadline(deadline, "preflight_database_metadata")
         hash_metadata_ms = 0.0
         hash_metadata_queries = 0
         preferred_hash_algorithm = "sha256"
         if hash_index_available:
-            hash_metadata_started = perf_counter()
-            preferred_hash_algorithm = self._preferred_hash_algorithm(resolved_root_name)
-            hash_metadata_ms = round((perf_counter() - hash_metadata_started) * 1000.0, 3)
+            hash_metadata_started = self._clock()
+            preferred_hash_algorithm = self._preferred_hash_algorithm(
+                resolved_root_name,
+                deadline=deadline,
+            )
+            hash_metadata_ms = round((self._clock() - hash_metadata_started) * 1000.0, 3)
             hash_metadata_queries = 1
         if normalized.compute_hashes and not hash_index_available:
             warnings.append("asset_hashes table is unavailable; exact duplicate and replacement comparisons are limited.")
 
         path_lookup_candidates = [row for row in retained_rows if row.get("classification") is None]
-        path_lookup_started = perf_counter()
+        path_lookup_started = self._clock()
         path_matches: dict[int, list[dict[str, Any]]] = {}
         path_lookup_queries = 0
         if path_lookup_candidates and files_table_available:
-            path_matches, path_lookup_queries = self._lookup_existing_rows_batch(resolved_root_name, path_lookup_candidates)
-        path_lookup_ms = round((perf_counter() - path_lookup_started) * 1000.0, 3)
+            path_matches, path_lookup_queries = self._lookup_existing_rows_batch(
+                resolved_root_name,
+                path_lookup_candidates,
+                deadline=deadline,
+            )
+        path_lookup_ms = round((self._clock() - path_lookup_started) * 1000.0, 3)
         unresolved_rows: list[dict[str, Any]] = []
         for row in path_lookup_candidates:
             matches = path_matches.get(int(row["scan_index"]), [])
@@ -326,15 +376,16 @@ class IngestionPreflightService:
                 continue
             unresolved_rows.append(row)
 
-        name_size_lookup_started = perf_counter()
+        name_size_lookup_started = self._clock()
         name_size_matches: dict[int, list[dict[str, Any]]] = {}
         name_size_lookup_queries = 0
         if unresolved_rows and files_table_available:
             name_size_matches, name_size_lookup_queries = self._lookup_existing_name_size_matches_batch(
                 resolved_root_name,
                 unresolved_rows,
+                deadline=deadline,
             )
-        name_size_lookup_ms = round((perf_counter() - name_size_lookup_started) * 1000.0, 3)
+        name_size_lookup_ms = round((self._clock() - name_size_lookup_started) * 1000.0, 3)
         for row in unresolved_rows:
             matches = name_size_matches.get(int(row["scan_index"]), [])
             if matches:
@@ -348,14 +399,23 @@ class IngestionPreflightService:
                 row["hash_needed"] = True
 
         hash_candidates = [row for row in retained_rows if row.get("hash_needed") and row.get("supported") and row.get("readable")]
-        file_hashing_started = perf_counter()
+        self._assert_deadline(deadline, "pre_hash_workload_guard")
+        hashing_allowed = (
+            True if pre_hash_guard is None else bool(pre_hash_guard(retained_rows))
+        )
+        self._assert_deadline(deadline, "pre_hash_workload_guard")
+        file_hashing_started = self._clock()
         hash_lookup_ms = 0.0
         hash_lookup_queries = 0
-        if normalized.compute_hashes and hash_candidates:
+        if normalized.compute_hashes and hash_candidates and hashing_allowed:
             pre_hash_filesystem_issue_count = sum(
                 1 for row in retained_rows if row.get("discovery_incomplete")
             )
-            self._hash_candidate_rows(hash_candidates, preferred_hash_algorithm)
+            self._hash_candidate_rows(
+                hash_candidates,
+                preferred_hash_algorithm,
+                deadline=deadline,
+            )
             post_hash_filesystem_issue_count = sum(
                 1 for row in retained_rows if row.get("discovery_incomplete")
             )
@@ -363,20 +423,21 @@ class IngestionPreflightService:
                 0,
                 post_hash_filesystem_issue_count - pre_hash_filesystem_issue_count,
             )
-            hash_lookup_started = perf_counter()
+            hash_lookup_started = self._clock()
             hash_matches, hash_lookup_queries = self._lookup_hash_matches_batch(
                 resolved_root_name,
                 preferred_hash_algorithm,
                 [row["content_hash"] for row in hash_candidates if row.get("content_hash")],
+                deadline=deadline,
             )
-            hash_lookup_ms = round((perf_counter() - hash_lookup_started) * 1000.0, 3)
+            hash_lookup_ms = round((self._clock() - hash_lookup_started) * 1000.0, 3)
             for row in hash_candidates:
                 if row.get("content_hash"):
                     self._finalize_hash_row(
                         row,
                         hash_matches.get(str(row.get("content_hash") or "").lower(), []),
                     )
-        file_hashing_ms = round((perf_counter() - file_hashing_started) * 1000.0, 3) if normalized.compute_hashes else 0.0
+        file_hashing_ms = round((self._clock() - file_hashing_started) * 1000.0, 3) if normalized.compute_hashes else 0.0
 
         discovery_complete = not discovery_capped and filesystem_issue_count == 0
         classification_counts = self._classification_counts(retained_rows)
@@ -387,14 +448,15 @@ class IngestionPreflightService:
         missing_file_queries = 0
         missing_assessment_ms = 0.0
         if missing_assessment_complete and files_table_available:
-            missing_assessment_started = perf_counter()
+            missing_assessment_started = self._clock()
             missing_rows = self._missing_rows(
                 resolved_root_name,
                 normalized.relative_path,
                 normalized.recursive,
                 retained_rows,
+                deadline=deadline,
             )
-            missing_assessment_ms = round((perf_counter() - missing_assessment_started) * 1000.0, 3)
+            missing_assessment_ms = round((self._clock() - missing_assessment_started) * 1000.0, 3)
             missing_count = len(missing_rows)
             missing_file_queries = 1
         status = "ok"
@@ -403,8 +465,14 @@ class IngestionPreflightService:
             or discovery_capped
             or filesystem_issue_count
             or (normalized.compute_hashes and not hash_index_available)
+            or not hashing_allowed
         ):
             status = "partially_available"
+        if not hashing_allowed:
+            status = "blocked"
+            blocked_reasons.append(
+                "Registration workload limits blocked avoidable hashing before content reads."
+            )
         if processing_capped:
             warnings.append(
                 f"max_files processing cap reached at {normalized.max_files}; only the retained subset was classified and eligible for hashing."
@@ -492,31 +560,45 @@ class IngestionPreflightService:
             resolved_root_name=resolved_root_name,
         )
 
+    def _assert_deadline(self, deadline: float | None, stage: str) -> None:
+        self._deadline_check_hook(stage)
+        if deadline is not None and self._clock() >= deadline:
+            raise IngestionPreflightDeadlineExceededError(stage)
+
+    def _deadline_check_hook(self, stage: str) -> None:
+        return None
+
     def _validate_scoped_root(
         self,
         root_path: Path,
         relative_path: str | None,
+        *,
+        deadline: float | None = None,
     ) -> tuple[Path, Path, dict[str, int]]:
+        self._assert_deadline(deadline, "filesystem_stat_iteration")
         supplied_root = Path(root_path)
         if not supplied_root.is_absolute():
             raise ValueError("Configured root path must be absolute")
         if any(part in {".", ".."} for part in supplied_root.parts):
             raise ValueError("Configured root path may not contain dot or traversal segments")
         lexical_root = Path(os.path.abspath(supplied_root))
-        self._assert_reparse_free_path(lexical_root)
+        self._assert_reparse_free_path(lexical_root, deadline=deadline)
+        self._assert_deadline(deadline, "filesystem_stat_iteration")
         root_before = os.lstat(lexical_root)
         if not stat.S_ISDIR(root_before.st_mode):
             raise ValueError("Configured root path is not a directory")
 
         scope = relative_path or ""
         lexical_scope = lexical_root / Path(scope) if scope else lexical_root
-        self._assert_reparse_free_path(lexical_scope)
+        self._assert_reparse_free_path(lexical_scope, deadline=deadline)
+        self._assert_deadline(deadline, "filesystem_stat_iteration")
         scope_before = os.lstat(lexical_scope)
         if not stat.S_ISDIR(scope_before.st_mode):
             raise ValueError("Requested scope is not a directory")
 
         resolved_root = lexical_root.resolve(strict=True)
         resolved_scope = lexical_scope.resolve(strict=True)
+        self._assert_deadline(deadline, "filesystem_stat_iteration")
         if not _path_is_equal_or_beneath(resolved_scope, resolved_root):
             raise ValueError("Requested scope escapes the configured root")
 
@@ -538,10 +620,18 @@ class IngestionPreflightService:
             raise _FilesystemSafetyError(
                 "Requested scope changed while its filesystem safety was being inspected."
             )
-        self._assert_reparse_free_path(lexical_scope)
+        self._assert_reparse_free_path(lexical_scope, deadline=deadline)
+        self._assert_deadline(deadline, "filesystem_stat_iteration")
         return resolved_root, lexical_scope, _stat_evidence(scope_after)
 
-    def _default_root_file_state(self, root: LibraryRootConfig | None, root_name: str | None) -> dict[str, Any]:
+    def _default_root_file_state(
+        self,
+        root: LibraryRootConfig | None,
+        root_name: str | None,
+        *,
+        deadline: float | None = None,
+    ) -> dict[str, Any]:
+        self._assert_deadline(deadline, "root_defaults_database_query")
         if root_name is None or not self.db.table_exists("files"):
             return {"role": None, "phase": "unknown", "priority": 0}
         row = self.db.fetch_one(
@@ -555,6 +645,7 @@ class IngestionPreflightService:
             """,
             (root_name,),
         )
+        self._assert_deadline(deadline, "root_defaults_database_query")
         if row:
             return {
                 "role": _normalized_text(row.get("role")) or (root.role if root else None),
@@ -638,11 +729,16 @@ class IngestionPreflightService:
         recursive: bool,
         *,
         expected_root_evidence: dict[str, int] | None = None,
+        deadline: float | None = None,
     ):
+        self._assert_deadline(deadline, "discovery_start")
         if expected_root_evidence is None:
             try:
+                self._assert_deadline(deadline, "filesystem_stat_iteration")
                 root_details = os.lstat(scoped_root)
                 expected_root_evidence = _stat_evidence(root_details)
+            except IngestionPreflightDeadlineExceededError:
+                raise
             except (FileNotFoundError, PermissionError, OSError) as exc:
                 yield self._filesystem_issue_row(
                     scoped_root,
@@ -653,6 +749,7 @@ class IngestionPreflightService:
         stack: list[tuple[Path, dict[str, int]]] = [(scoped_root, expected_root_evidence)]
         visited: set[str] = set()
         while stack:
+            self._assert_deadline(deadline, "directory_discovery")
             current, expected_evidence = stack.pop()
             current_key = os.path.normcase(os.path.abspath(current))
             if current_key in visited:
@@ -660,6 +757,7 @@ class IngestionPreflightService:
             visited.add(current_key)
             try:
                 self._before_directory_open(current)
+                self._assert_deadline(deadline, "directory_discovery")
                 before = os.lstat(current)
                 if (
                     _is_reparse_stat(before)
@@ -670,9 +768,18 @@ class IngestionPreflightService:
                         "Directory identity changed before traversal."
                     )
                 with os.scandir(current) as iterator:
-                    entries = sorted(iterator, key=lambda item: (item.name.casefold(), item.name))
+                    entries = []
+                    for entry in iterator:
+                        self._assert_deadline(
+                            deadline,
+                            "directory_enumeration",
+                        )
+                        entries.append(entry)
+                entries.sort(key=lambda item: (item.name.casefold(), item.name))
+                self._assert_deadline(deadline, "directory_discovery")
                 staged: list[tuple[Path, os.stat_result]] = []
                 for entry in entries:
+                    self._assert_deadline(deadline, "filesystem_stat_iteration")
                     entry_path = Path(entry.path)
                     try:
                         if entry.is_symlink():
@@ -700,6 +807,8 @@ class IngestionPreflightService:
                                 "Filesystem entry changed while it was being inspected."
                             )
                         staged.append((entry_path, details))
+                    except IngestionPreflightDeadlineExceededError:
+                        raise
                     except (FileNotFoundError, PermissionError, OSError) as exc:
                         yield self._filesystem_issue_row(
                             entry_path,
@@ -716,6 +825,8 @@ class IngestionPreflightService:
                     raise _FilesystemSafetyError(
                         "Directory identity changed while it was being traversed."
                     )
+            except IngestionPreflightDeadlineExceededError:
+                raise
             except _FilesystemSafetyError as exc:
                 yield self._filesystem_issue_row(current, str(exc))
                 continue
@@ -728,6 +839,7 @@ class IngestionPreflightService:
                 continue
 
             for entry_path, details in staged:
+                self._assert_deadline(deadline, "discovery_entry")
                 if stat.S_ISDIR(details.st_mode):
                     if recursive:
                         stack.append((entry_path, _stat_evidence(details)))
@@ -784,8 +896,14 @@ class IngestionPreflightService:
             "discovery_incomplete": True,
         }
 
-    def _assert_reparse_free_path(self, path: Path) -> None:
+    def _assert_reparse_free_path(
+        self,
+        path: Path,
+        *,
+        deadline: float | None = None,
+    ) -> None:
         for component in _path_components(Path(os.path.abspath(path))):
+            self._assert_deadline(deadline, "filesystem_stat_iteration")
             details = os.lstat(component)
             if _is_reparse_stat(details):
                 raise _FilesystemSafetyError(
@@ -797,7 +915,10 @@ class IngestionPreflightService:
         row: dict[str, Any],
         request: IngestionPreflightRequest,
         root_path: Path,
+        *,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
+        self._assert_deadline(deadline, "filesystem_stat_iteration")
         path = Path(row["path"])
         if row.get("discovery_incomplete"):
             row["display_path"] = display_path(request.root_id, None, row["path"])
@@ -806,7 +927,8 @@ class IngestionPreflightService:
         try:
             if expected_evidence:
                 self._before_file_retention(path)
-                self._assert_reparse_free_path(path)
+                self._assert_deadline(deadline, "filesystem_stat_iteration")
+                self._assert_reparse_free_path(path, deadline=deadline)
                 before = os.lstat(path)
                 if (
                     _is_reparse_stat(before)
@@ -817,6 +939,7 @@ class IngestionPreflightService:
                         "File identity changed between discovery and retention."
                     )
             resolved_path = path.resolve(strict=bool(expected_evidence))
+            self._assert_deadline(deadline, "filesystem_stat_iteration")
             root_relative_path = _relative_path_beneath(path, root_path)
             if (
                 root_relative_path is None
@@ -827,6 +950,7 @@ class IngestionPreflightService:
                 )
             if expected_evidence:
                 after = os.lstat(path)
+                self._assert_deadline(deadline, "filesystem_stat_iteration")
                 if (
                     _is_reparse_stat(after)
                     or not _evidence_matches_stat(expected_evidence, after)
@@ -836,6 +960,8 @@ class IngestionPreflightService:
                     raise _FilesystemSafetyError(
                         "File identity changed while discovery evidence was retained."
                     )
+        except IngestionPreflightDeadlineExceededError:
+            raise
         except (ValueError, _FilesystemSafetyError, FileNotFoundError, PermissionError, OSError, RuntimeError) as exc:
             row["classification"] = "path_conflict"
             row["reason"] = f"Filesystem safety could not be proven for the discovered file: {exc}"
@@ -937,7 +1063,13 @@ class IngestionPreflightService:
         else:
             row["reason"] = "Computed hash did not match an existing exact hash."
 
-    def _preferred_hash_algorithm(self, root_name: str) -> str:
+    def _preferred_hash_algorithm(
+        self,
+        root_name: str,
+        *,
+        deadline: float | None = None,
+    ) -> str:
+        self._assert_deadline(deadline, "preflight_hash_metadata_query")
         if not self.db.table_exists("asset_hashes"):
             return "sha256"
         row = self.db.fetch_one(
@@ -955,16 +1087,24 @@ class IngestionPreflightService:
             """,
             (root_name,),
         )
+        self._assert_deadline(deadline, "preflight_hash_metadata_query")
         if not row:
             return "sha256"
         return str(row.get("hash_algorithm") or "sha256").lower()
 
-    def _lookup_existing_rows_batch(self, root_name: str, rows: list[dict[str, Any]]) -> tuple[dict[int, list[dict[str, Any]]], int]:
+    def _lookup_existing_rows_batch(
+        self,
+        root_name: str,
+        rows: list[dict[str, Any]],
+        *,
+        deadline: float | None = None,
+    ) -> tuple[dict[int, list[dict[str, Any]]], int]:
         if not rows:
             return {}, 0
         matches: dict[int, list[dict[str, Any]]] = {int(row["scan_index"]): [] for row in rows}
         query_count = 0
         for start in range(0, len(rows), PATH_LOOKUP_BATCH_SIZE):
+            self._assert_deadline(deadline, "preflight_path_database_batch")
             batch = rows[start : start + PATH_LOOKUP_BATCH_SIZE]
             incoming_paths: dict[str, set[int]] = {}
             params: list[Any] = []
@@ -1000,6 +1140,7 @@ class IngestionPreflightService:
                 [root_name, *params],
             )
             query_count += 1
+            self._assert_deadline(deadline, "preflight_path_database_batch")
             for row in rows_out:
                 relative_path = str(row.get("relative_path") or "")
                 scan_indexes = incoming_paths.get(relative_path)
@@ -1029,12 +1170,15 @@ class IngestionPreflightService:
         self,
         root_name: str,
         rows: list[dict[str, Any]],
+        *,
+        deadline: float | None = None,
     ) -> tuple[dict[int, list[dict[str, Any]]], int]:
         if not rows:
             return {}, 0
         matches: dict[int, list[dict[str, Any]]] = {int(row["scan_index"]): [] for row in rows}
         query_count = 0
         for start in range(0, len(rows), NAME_SIZE_LOOKUP_BATCH_SIZE):
+            self._assert_deadline(deadline, "preflight_name_size_database_batch")
             batch = rows[start : start + NAME_SIZE_LOOKUP_BATCH_SIZE]
             incoming_pairs: dict[tuple[str, int | None], set[int]] = {}
             params: list[Any] = []
@@ -1071,6 +1215,7 @@ class IngestionPreflightService:
                 [root_name, *params],
             )
             query_count += 1
+            self._assert_deadline(deadline, "preflight_name_size_database_batch")
             for row in rows_out:
                 key = (str(row.get("normalized_filename") or ""), row.get("size_bytes"))
                 scan_indexes = incoming_pairs.get(key)
@@ -1087,12 +1232,15 @@ class IngestionPreflightService:
         root_name: str,
         hash_algorithm: str,
         content_hashes: list[str],
+        *,
+        deadline: float | None = None,
     ) -> tuple[dict[str, list[int]], int]:
         if not content_hashes:
             return {}, 0
         matches: dict[str, list[int]] = {}
         query_count = 0
         for start in range(0, len(content_hashes), HASH_LOOKUP_BATCH_SIZE):
+            self._assert_deadline(deadline, "preflight_hash_database_batch")
             batch = [str(value).lower() for value in content_hashes[start : start + HASH_LOOKUP_BATCH_SIZE] if value]
             if not batch:
                 continue
@@ -1113,16 +1261,30 @@ class IngestionPreflightService:
                 [root_name, hash_algorithm, *batch],
             )
             query_count += 1
+            self._assert_deadline(deadline, "preflight_hash_database_batch")
             for row in rows:
                 matches.setdefault(str(row.get("content_hash") or "").lower(), []).append(int(row["file_id"]))
         return matches, query_count
 
-    def _hash_candidate_rows(self, rows: list[dict[str, Any]], preferred_hash_algorithm: str) -> None:
+    def _hash_candidate_rows(
+        self,
+        rows: list[dict[str, Any]],
+        preferred_hash_algorithm: str,
+        *,
+        deadline: float | None = None,
+    ) -> None:
         for row in rows:
+            self._assert_deadline(deadline, "preflight_hash_candidate")
             algorithm = preferred_hash_algorithm
             row["hash_algorithm"] = algorithm
             try:
-                row["content_hash"] = self._hash_stable_file(row, algorithm)
+                row["content_hash"] = self._hash_stable_file(
+                    row,
+                    algorithm,
+                    deadline=deadline,
+                )
+            except IngestionPreflightDeadlineExceededError:
+                raise
             except (ValueError, _FilesystemSafetyError, FileNotFoundError, PermissionError, OSError, RuntimeError) as exc:
                 row["content_hash"] = None
                 row["classification"] = "path_conflict"
@@ -1132,7 +1294,14 @@ class IngestionPreflightService:
                 row["hash_needed"] = False
                 row["discovery_incomplete"] = True
 
-    def _hash_stable_file(self, row: dict[str, Any], algorithm: str) -> str:
+    def _hash_stable_file(
+        self,
+        row: dict[str, Any],
+        algorithm: str,
+        *,
+        deadline: float | None = None,
+    ) -> str:
+        self._assert_deadline(deadline, "preflight_hash_candidate")
         path = Path(str(row["path"]))
         approved_root = Path(str(row.get("_approved_root_path") or ""))
         expected_evidence = row.get("_filesystem_evidence")
@@ -1141,7 +1310,7 @@ class IngestionPreflightService:
         if _relative_path_beneath(path, approved_root) is None:
             raise _FilesystemSafetyError("Hash candidate is outside its approved root.")
 
-        self._assert_reparse_free_path(path)
+        self._assert_reparse_free_path(path, deadline=deadline)
         before = os.lstat(path)
         if (
             _is_reparse_stat(before)
@@ -1159,7 +1328,7 @@ class IngestionPreflightService:
                 or not _evidence_matches_stat(expected_evidence, opened)
             ):
                 raise _FilesystemSafetyError("Hash candidate changed before it was opened.")
-            self._assert_reparse_free_path(path)
+            self._assert_reparse_free_path(path, deadline=deadline)
             opened_path = os.lstat(path)
             if (
                 not _same_filesystem_identity(opened, opened_path)
@@ -1170,6 +1339,7 @@ class IngestionPreflightService:
                 )
             hasher = hashlib.new(algorithm)
             while True:
+                self._assert_deadline(deadline, "preflight_hash_chunk")
                 chunk = os.read(descriptor, HASH_CHUNK_SIZE)
                 if not chunk:
                     break
@@ -1184,7 +1354,8 @@ class IngestionPreflightService:
         finally:
             os.close(descriptor)
 
-        self._assert_reparse_free_path(path)
+        self._assert_deadline(deadline, "preflight_hash_candidate")
+        self._assert_reparse_free_path(path, deadline=deadline)
         after_path = os.lstat(path)
         if (
             not _same_filesystem_identity(opened, after_path)
@@ -1263,12 +1434,19 @@ class IngestionPreflightService:
         scope: str | None,
         recursive: bool,
         scanned_rows: list[dict[str, Any]],
+        *,
+        deadline: float | None = None,
     ) -> list[dict[str, Any]]:
         discovered = {str(row.get("relative_path") or "") for row in scanned_rows if row.get("relative_path")}
         missing: list[dict[str, Any]] = []
         if not self.db.table_exists("files"):
             return missing
-        for row in self._iter_existing_rows_in_scope(root_name, scope, recursive):
+        for row in self._iter_existing_rows_in_scope(
+            root_name,
+            scope,
+            recursive,
+            deadline=deadline,
+        ):
             relative_path = str(row.get("relative_path") or "")
             if not self._row_in_scope(relative_path, scope, recursive):
                 continue
@@ -1285,7 +1463,14 @@ class IngestionPreflightService:
             )
         return missing
 
-    def _iter_existing_rows_in_scope(self, root_name: str, scope: str | None, recursive: bool):
+    def _iter_existing_rows_in_scope(
+        self,
+        root_name: str,
+        scope: str | None,
+        recursive: bool,
+        *,
+        deadline: float | None = None,
+    ):
         if not self.db.table_exists("files"):
             return
         sql = """
@@ -1315,7 +1500,9 @@ class IngestionPreflightService:
                 """
                 params.extend([scope_back, scope_slash, scope_back, scope_slash])
         sql += " ORDER BY file_id"
-        yield from self.db.iter_all(sql, params, batch_size=1000)
+        for row in self.db.iter_all(sql, params, batch_size=1000):
+            self._assert_deadline(deadline, "preflight_missing_database_scan")
+            yield row
 
     def _row_in_scope(self, relative_path: str, scope: str | None, recursive: bool) -> bool:
         path = PureWindowsPath(relative_path.replace("/", "\\"))
@@ -1495,7 +1682,7 @@ class IngestionPreflightService:
                 "total_preflight_queries": total_preflight_queries,
             },
             "timing_ms": {
-                "total": round((perf_counter() - started) * 1000.0, 3),
+                "total": round((self._clock() - started) * 1000.0, 3),
                 "filesystem_discovery": filesystem_discovery_ms,
                 "database_path_lookup": database_path_lookup_ms,
                 "database_name_size_lookup": database_name_size_lookup_ms,
@@ -1590,7 +1777,7 @@ class IngestionPreflightService:
             "proposed_processing_states": list(PROPOSED_PROCESSING_STATES),
             "proposed_ingestion_batch": None,
             "timing_ms": {
-                "total": round((perf_counter() - started) * 1000.0, 3),
+                "total": round((self._clock() - started) * 1000.0, 3),
                 "filesystem_discovery": 0.0,
                 "database_path_lookup": 0.0,
                 "database_name_size_lookup": 0.0,

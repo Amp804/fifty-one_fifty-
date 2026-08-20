@@ -7,6 +7,7 @@ import shutil
 import sqlite3
 import stat as stat_module
 import tempfile
+from time import perf_counter
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -17,7 +18,13 @@ from library_manager.asset_identity import (
     install_asset_identity_schema,
     is_valid_asset_id,
 )
-from library_manager.db.controlled_writer import ControlledExactHashWriter, ControlledSQLiteWriter
+from library_manager.db.controlled_writer import (
+    ControlledExactHashWriter,
+    ControlledSQLiteWriter,
+    DatabaseIdentityChangedError,
+    RegistrationDeadlineExceededError,
+    capture_registration_database_identity,
+)
 from library_manager.file_location import CurrentFileLocationError
 
 
@@ -196,6 +203,397 @@ class ControlledSQLiteWriterTests(unittest.TestCase):
         self.assertEqual(len(set(result.inserted_file_ids)), 2)
         self.assertEqual(len(set(result.inserted_asset_ids)), 2)
 
+    def test_strict_root_path_revalidates_retained_evidence_and_inserts(
+        self,
+    ) -> None:
+        file_path = self.root / "strict.jpg"
+        file_path.write_bytes(b"strict-registration")
+        result = ControlledSQLiteWriter(self.db_path).apply_new_files(
+            "writer_root",
+            [
+                self._strict_registration_row(
+                    file_path,
+                    relative_path="strict.jpg",
+                )
+            ],
+            root_path=self.root,
+        )
+        self.assertEqual(result.inserted_count, 1)
+        self.assertEqual(len(result.inserted_file_ids), 1)
+        self.assertEqual(len(result.inserted_asset_ids), 1)
+        self.assertEqual(result.conflict_count, 0)
+        self.assertEqual(result.lookup_queries, 1)
+        self.assertFalse(
+            any(
+                str(key).startswith("_")
+                for row in result.inserted_rows
+                for key in row
+            )
+        )
+
+        rerun = ControlledSQLiteWriter(self.db_path).apply_new_files(
+            "writer_root",
+            [
+                self._strict_registration_row(
+                    file_path,
+                    relative_path="strict.jpg",
+                )
+            ],
+            root_path=self.root,
+        )
+        self.assertEqual(rerun.skipped_existing_count, 1)
+        self.assertFalse(
+            any(
+                str(key).startswith("_")
+                for row in rerun.skipped_existing_rows
+                for key in row
+            )
+        )
+
+    def test_canonical_batch_collision_blocks_before_allocation_or_uuid(
+        self,
+    ) -> None:
+        first_path = self.root / "canonical-first.jpg"
+        second_path = self.root / "canonical-second.jpg"
+        first_path.write_bytes(b"first")
+        second_path.write_bytes(b"second")
+        asset_id_factory = mock.Mock(
+            return_value="f6cabf90-40b5-4fc5-b078-337dcf61f99e"
+        )
+        writer = ControlledSQLiteWriter(
+            self.db_path,
+            asset_id_factory=asset_id_factory,
+        )
+        before_files = self._file_count()
+        before_identities = self._identity_count()
+        before_allocation = self._allocation_state()
+        with mock.patch.object(
+            writer,
+            "_next_file_id",
+            wraps=writer._next_file_id,
+        ) as allocator:
+            result = writer.apply_new_files(
+                "writer_root",
+                [
+                    self._registration_row(
+                        first_path,
+                        relative_path="Alias\\Photo.jpg",
+                    ),
+                    self._registration_row(
+                        second_path,
+                        relative_path="alias\\photo.JPG",
+                    ),
+                ],
+            )
+        self.assertEqual(result.inserted_count, 0)
+        self.assertEqual(result.conflict_count, 2)
+        self.assertTrue(
+            all(
+                "same canonical root-relative Windows path identity"
+                in str(row["conflict_reason"])
+                for row in result.conflict_rows
+            )
+        )
+        self.assertEqual(result.insert_queries, 0)
+        allocator.assert_not_called()
+        asset_id_factory.assert_not_called()
+        self.assertEqual(self._file_count(), before_files)
+        self.assertEqual(self._identity_count(), before_identities)
+        self.assertEqual(self._allocation_state(), before_allocation)
+
+    def test_noncanonical_proposed_path_blocks_before_allocation_or_uuid(
+        self,
+    ) -> None:
+        file_path = self.root / "noncanonical.jpg"
+        file_path.write_bytes(b"noncanonical")
+        asset_id_factory = mock.Mock(
+            return_value="f6cabf90-40b5-4fc5-b078-337dcf61f99e"
+        )
+        writer = ControlledSQLiteWriter(
+            self.db_path,
+            asset_id_factory=asset_id_factory,
+        )
+        before_files = self._file_count()
+        before_allocation = self._allocation_state()
+        with mock.patch.object(
+            writer,
+            "_next_file_id",
+            wraps=writer._next_file_id,
+        ) as allocator:
+            result = writer.apply_new_files(
+                "writer_root",
+                [
+                    self._registration_row(
+                        file_path,
+                        relative_path="folder\\.\\noncanonical.jpg",
+                    )
+                ],
+            )
+        self.assertEqual(result.inserted_count, 0)
+        self.assertEqual(result.conflict_count, 1)
+        allocator.assert_not_called()
+        asset_id_factory.assert_not_called()
+        self.assertEqual(self._file_count(), before_files)
+        self.assertEqual(self._allocation_state(), before_allocation)
+
+    def test_unsafe_existing_path_identity_blocks_before_allocation_or_uuid(
+        self,
+    ) -> None:
+        candidate = self.root / "safe-candidate.jpg"
+        candidate.write_bytes(b"safe")
+        legacy_path = str(self.root / "legacy-alias.jpg") + "."
+        self._insert_file(
+            root_name="writer_root",
+            path=legacy_path,
+            relative_path="legacy-alias.jpg.",
+            filename="legacy-alias.jpg.",
+            size_bytes=1,
+            mtime_ns=1,
+        )
+        asset_id_factory = mock.Mock(
+            return_value="f6cabf90-40b5-4fc5-b078-337dcf61f99e"
+        )
+        writer = ControlledSQLiteWriter(
+            self.db_path,
+            asset_id_factory=asset_id_factory,
+        )
+        before_files = self._file_count()
+        before_identities = self._identity_count()
+        before_allocation = self._allocation_state()
+        with mock.patch.object(
+            writer,
+            "_next_file_id",
+            wraps=writer._next_file_id,
+        ) as allocator:
+            result = writer.apply_new_files(
+                "writer_root",
+                [
+                    self._strict_registration_row(
+                        candidate,
+                        relative_path="safe-candidate.jpg",
+                    )
+                ],
+                root_path=self.root,
+            )
+        self.assertEqual(result.inserted_count, 0)
+        self.assertEqual(result.conflict_count, 1)
+        self.assertIn(
+            "unsafe absolute Windows path identity",
+            result.conflict_rows[0]["conflict_reason"],
+        )
+        allocator.assert_not_called()
+        asset_id_factory.assert_not_called()
+        self.assertEqual(self._file_count(), before_files)
+        self.assertEqual(self._identity_count(), before_identities)
+        self.assertEqual(self._allocation_state(), before_allocation)
+
+    def test_reparse_ancestor_blocks_before_allocation_or_uuid(self) -> None:
+        file_path = self.root / "ancestor-reparse.jpg"
+        file_path.write_bytes(b"ancestor-reparse")
+        row = self._strict_registration_row(
+            file_path,
+            relative_path="ancestor-reparse.jpg",
+        )
+        asset_id_factory = mock.Mock(
+            return_value="f6cabf90-40b5-4fc5-b078-337dcf61f99e"
+        )
+        writer = ControlledSQLiteWriter(
+            self.db_path,
+            asset_id_factory=asset_id_factory,
+        )
+        before_files = self._file_count()
+        before_identities = self._identity_count()
+        before_allocation = self._allocation_state()
+        real_lstat = os.lstat
+
+        def simulated_ancestor_reparse(path):
+            details = real_lstat(path)
+            if Path(path) != self.repo_root:
+                return details
+            values = list(details)
+            values[0] = stat_module.S_IFLNK | 0o777
+            return os.stat_result(values)
+
+        with mock.patch(
+            "library_manager.db.controlled_writer.os.lstat",
+            side_effect=simulated_ancestor_reparse,
+        ), mock.patch.object(
+            writer,
+            "_next_file_id",
+            wraps=writer._next_file_id,
+        ) as allocator:
+            result = writer.apply_new_files(
+                "writer_root",
+                [row],
+                root_path=self.root,
+            )
+        self.assertEqual(result.inserted_count, 0)
+        self.assertEqual(result.conflict_count, 1)
+        self.assertIn(
+            "configured registration root traverses",
+            result.conflict_rows[0]["conflict_reason"],
+        )
+        self.assertEqual(result.insert_queries, 0)
+        allocator.assert_not_called()
+        asset_id_factory.assert_not_called()
+        self.assertEqual(self._file_count(), before_files)
+        self.assertEqual(self._identity_count(), before_identities)
+        self.assertEqual(self._allocation_state(), before_allocation)
+
+    def test_transaction_time_replacement_blocks_before_allocation_or_uuid(
+        self,
+    ) -> None:
+        file_path = self.root / "replaced.jpg"
+        file_path.write_bytes(b"original")
+        row = self._strict_registration_row(
+            file_path,
+            relative_path="replaced.jpg",
+        )
+        original_stat = file_path.stat()
+        file_path.unlink()
+        file_path.write_bytes(b"replaced")
+        os.utime(
+            file_path,
+            ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns),
+        )
+
+        asset_id_factory = mock.Mock(
+            return_value="f6cabf90-40b5-4fc5-b078-337dcf61f99e"
+        )
+        writer = ControlledSQLiteWriter(
+            self.db_path,
+            asset_id_factory=asset_id_factory,
+        )
+        before_files = self._file_count()
+        before_identities = self._identity_count()
+        before_allocation = self._allocation_state()
+        with mock.patch.object(
+            writer,
+            "_next_file_id",
+            wraps=writer._next_file_id,
+        ) as allocator:
+            result = writer.apply_new_files(
+                "writer_root",
+                [row],
+                root_path=self.root,
+            )
+        self.assertEqual(result.inserted_count, 0)
+        self.assertEqual(result.conflict_count, 1)
+        self.assertEqual(result.insert_queries, 0)
+        allocator.assert_not_called()
+        asset_id_factory.assert_not_called()
+        self.assertEqual(self._file_count(), before_files)
+        self.assertEqual(self._identity_count(), before_identities)
+        self.assertEqual(self._allocation_state(), before_allocation)
+
+    def test_one_missing_transaction_candidate_blocks_stable_peer(
+        self,
+    ) -> None:
+        stable_path = self.root / "stable-peer.jpg"
+        missing_path = self.root / "missing-peer.jpg"
+        stable_path.write_bytes(b"stable")
+        missing_path.write_bytes(b"missing")
+        rows = [
+            self._strict_registration_row(
+                stable_path,
+                relative_path="stable-peer.jpg",
+            ),
+            self._strict_registration_row(
+                missing_path,
+                relative_path="missing-peer.jpg",
+            ),
+        ]
+        missing_path.unlink()
+        asset_id_factory = mock.Mock(
+            return_value="f6cabf90-40b5-4fc5-b078-337dcf61f99e"
+        )
+        writer = ControlledSQLiteWriter(
+            self.db_path,
+            asset_id_factory=asset_id_factory,
+        )
+        before_files = self._file_count()
+        before_allocation = self._allocation_state()
+        with mock.patch.object(
+            writer,
+            "_next_file_id",
+            wraps=writer._next_file_id,
+        ) as allocator:
+            result = writer.apply_new_files(
+                "writer_root",
+                rows,
+                root_path=self.root,
+            )
+        self.assertEqual(result.inserted_count, 0)
+        self.assertEqual(result.conflict_count, 1)
+        allocator.assert_not_called()
+        asset_id_factory.assert_not_called()
+        self.assertEqual(self._file_count(), before_files)
+        self.assertEqual(self._allocation_state(), before_allocation)
+        self.assertEqual(self._path_count(str(stable_path)), 0)
+
+    def test_final_transaction_recheck_rolls_back_file_and_identity_rows(
+        self,
+    ) -> None:
+        file_path = self.root / "changes-during-transaction.jpg"
+        file_path.write_bytes(b"before")
+        row = self._strict_registration_row(
+            file_path,
+            relative_path="changes-during-transaction.jpg",
+        )
+        asset_id_factory = mock.Mock(
+            return_value="f6cabf90-40b5-4fc5-b078-337dcf61f99e"
+        )
+        writer = ControlledSQLiteWriter(
+            self.db_path,
+            asset_id_factory=asset_id_factory,
+        )
+        original_recheck = writer._registration_filesystem_conflict
+        recheck_count = 0
+
+        def mutate_before_final_recheck(
+            candidate_row,
+            *,
+            root_path,
+            deadline=None,
+        ):
+            nonlocal recheck_count
+            recheck_count += 1
+            if recheck_count == 2:
+                file_path.write_bytes(b"after!")
+            return original_recheck(
+                candidate_row,
+                root_path=root_path,
+                deadline=deadline,
+            )
+
+        before_files = self._file_count()
+        before_identities = self._identity_count()
+        before_allocation = self._allocation_state()
+        with mock.patch.object(
+            writer,
+            "_registration_filesystem_conflict",
+            side_effect=mutate_before_final_recheck,
+        ), mock.patch.object(
+            writer,
+            "_next_file_id",
+            wraps=writer._next_file_id,
+        ) as allocator:
+            result = writer.apply_new_files(
+                "writer_root",
+                [row],
+                root_path=self.root,
+            )
+        self.assertEqual(recheck_count, 2)
+        self.assertEqual(result.inserted_count, 0)
+        self.assertEqual(result.conflict_count, 1)
+        self.assertEqual(result.insert_queries, 2)
+        allocator.assert_called_once()
+        asset_id_factory.assert_called_once()
+        self.assertEqual(self._file_count(), before_files)
+        self.assertEqual(self._identity_count(), before_identities)
+        self.assertEqual(self._allocation_state(), before_allocation)
+        self.assertEqual(self._path_count(str(file_path)), 0)
+
     def test_unmigrated_database_fails_closed_without_inserting_file(self) -> None:
         db_path = self.repo_root / "unmigrated.sqlite"
         shutil.copy2(FIXTURE, db_path)
@@ -276,6 +674,32 @@ class ControlledSQLiteWriterTests(unittest.TestCase):
             "extra_face_count": None,
             "face_processed_at": None,
         }
+
+    def _strict_registration_row(
+        self,
+        path: Path,
+        *,
+        relative_path: str,
+    ) -> dict[str, object]:
+        row = self._registration_row(
+            path,
+            relative_path=relative_path,
+        )
+        details = os.lstat(path)
+        row["_approved_root_path"] = str(self.root)
+        row["_filesystem_evidence"] = {
+            "device": int(details.st_dev),
+            "inode": int(details.st_ino),
+            "file_type": int(stat_module.S_IFMT(details.st_mode)),
+            "size_bytes": int(details.st_size),
+            "mtime_ns": int(details.st_mtime_ns),
+            "ctime_ns": int(details.st_ctime_ns),
+            "file_attributes": int(
+                getattr(details, "st_file_attributes", 0) or 0
+            ),
+        }
+        row["_observed_path"] = str(path)
+        return row
 
     def _insert_file(
         self,
@@ -359,6 +783,42 @@ class ControlledSQLiteWriterTests(unittest.TestCase):
         with closing(sqlite3.connect(self.db_path)) as conn:
             return int(conn.execute("SELECT COUNT(*) FROM files").fetchone()[0])
 
+    def _identity_count(self) -> int:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            return int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM asset_identities"
+                ).fetchone()[0]
+            )
+
+    def _allocation_state(self):
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            maximum = conn.execute(
+                "SELECT COALESCE(MAX(file_id), 0) FROM files"
+            ).fetchone()[0]
+            sequence_table = conn.execute(
+                """
+                SELECT 1
+                FROM sqlite_schema
+                WHERE type = 'table' AND name = 'sqlite_sequence'
+                """
+            ).fetchone()
+            sequence = (
+                tuple(
+                    conn.execute(
+                        """
+                        SELECT name, seq
+                        FROM sqlite_sequence
+                        WHERE lower(name) = 'files'
+                        ORDER BY name
+                        """
+                    ).fetchall()
+                )
+                if sequence_table
+                else ()
+            )
+        return int(maximum), sequence
+
     def _path_count(self, path: str) -> int:
         with closing(sqlite3.connect(self.db_path)) as conn:
             return int(
@@ -392,6 +852,552 @@ class ControlledSQLiteWriterTests(unittest.TestCase):
                 "CREATE INDEX IF NOT EXISTS idx_asset_hashes_lookup ON asset_hashes(hash_algorithm, content_hash, status)"
             )
             conn.commit()
+
+
+    def test_database_identity_is_rechecked_at_all_four_writer_stages(self) -> None:
+        file_path = self.root / "database-identity-stages.jpg"
+        file_path.write_bytes(b"database-identity-stages")
+        expected = capture_registration_database_identity(self.db_path)
+        writer = ControlledSQLiteWriter(self.db_path)
+        stages: list[str] = []
+        before_files = self._file_count()
+        with mock.patch.object(
+            writer,
+            "_database_identity_recheck_hook",
+            side_effect=stages.append,
+        ):
+            result = writer.apply_new_files(
+                "writer_root",
+                [self._strict_registration_row(file_path, relative_path="database-identity-stages.jpg")],
+                root_path=self.root,
+                expected_database_identity=expected,
+            )
+        self.assertEqual(result.inserted_count, 1)
+        self.assertEqual(self._file_count(), before_files + 1)
+        self.assertEqual(
+            stages,
+            [
+                "before_writer_connection",
+                "after_writer_connection",
+                "after_begin_immediate",
+                "before_allocation",
+                "before_commit",
+            ],
+        )
+
+    def test_wal_visible_sequence_change_blocks_without_mutation(self) -> None:
+        file_path = self.root / "wal-sequence.jpg"
+        file_path.write_bytes(b"wal-sequence")
+        expected = capture_registration_database_identity(self.db_path)
+        persistent = sqlite3.connect(self.db_path)
+        try:
+            persistent.execute("PRAGMA journal_mode=WAL")
+            matching = persistent.execute(
+                "SELECT COUNT(*) FROM sqlite_sequence "
+                "WHERE name = 'files' COLLATE NOCASE"
+            ).fetchone()[0]
+            if matching:
+                persistent.execute(
+                    "UPDATE sqlite_sequence SET seq = 50000 "
+                    "WHERE name = 'files' COLLATE NOCASE"
+                )
+            else:
+                persistent.execute(
+                    "INSERT INTO sqlite_sequence(name, seq) VALUES ('files', 50000)"
+                )
+            persistent.commit()
+            before_files = self._file_count()
+            with self.assertRaises(DatabaseIdentityChangedError) as failure:
+                ControlledSQLiteWriter(self.db_path).apply_new_files(
+                    "writer_root",
+                    [
+                        self._strict_registration_row(
+                            file_path, relative_path="wal-sequence.jpg"
+                        )
+                    ],
+                    root_path=self.root,
+                    expected_database_identity=expected,
+                )
+            self.assertEqual(failure.exception.stage, "before_writer_connection")
+            self.assertEqual(self._file_count(), before_files)
+            current = capture_registration_database_identity(self.db_path)
+            rows = current["registration_state_facts"]["allocation_state"][
+                "sqlite_sequence"
+            ]["matching_rows"]
+            self.assertTrue(any(row["sequence_value"] == 50000 for row in rows))
+        finally:
+            persistent.close()
+
+    def test_wal_retirement_change_binds_without_files_count_change(self) -> None:
+        db_path = self.repo_root / "wal-retirement.sqlite"
+        with closing(sqlite3.connect(db_path)) as conn:
+            conn.executescript(
+                """
+                CREATE TABLE files (file_id INTEGER PRIMARY KEY AUTOINCREMENT);
+                CREATE TABLE asset_identities (file_id INTEGER PRIMARY KEY);
+                CREATE TABLE asset_identity_retirements (
+                    retired_file_id INTEGER PRIMARY KEY
+                );
+                INSERT INTO files DEFAULT VALUES;
+                INSERT INTO asset_identities(file_id) VALUES (1);
+                """
+            )
+            conn.commit()
+        expected = capture_registration_database_identity(db_path)
+        files_before = expected["registration_state_facts"]["files"][
+            "row_count"
+        ]
+        persistent = sqlite3.connect(db_path)
+        try:
+            persistent.execute("PRAGMA journal_mode=WAL")
+            persistent.execute(
+                "INSERT INTO asset_identity_retirements(retired_file_id) "
+                "VALUES (70000)"
+            )
+            persistent.commit()
+            actual = capture_registration_database_identity(db_path)
+            self.assertEqual(
+                actual["registration_state_facts"]["files"]["row_count"],
+                files_before,
+            )
+            retirements = actual["registration_state_facts"][
+                "allocation_state"
+            ]["retirements"]
+            self.assertEqual(retirements["row_count"], 1)
+            self.assertEqual(retirements["maximum_id"], 70000)
+            writer = ControlledSQLiteWriter(db_path)
+            with mock.patch.object(
+                writer,
+                "_connect",
+                side_effect=AssertionError("mismatch reached writer connection"),
+            ), self.assertRaises(DatabaseIdentityChangedError):
+                writer.apply_new_files(
+                    "writer_root",
+                    [{"path": "unused", "root_name": "writer_root"}],
+                    expected_database_identity=expected,
+                )
+        finally:
+            persistent.close()
+
+    def test_sequence_case_variants_and_retirement_state_are_bound(self) -> None:
+        before = capture_registration_database_identity(self.db_path)
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.create_function(
+                "_library_manager_asset_retirement_authorized", 0, lambda: 1
+            )
+            conn.execute(
+                "DELETE FROM sqlite_sequence "
+                "WHERE name = 'files' COLLATE NOCASE"
+            )
+            conn.execute(
+                "INSERT INTO sqlite_sequence(name, seq) VALUES ('files', 50000)"
+            )
+            conn.execute(
+                "INSERT INTO sqlite_sequence(name, seq) VALUES ('FILES', 51000)"
+            )
+            identity = conn.execute(
+                "SELECT ai.file_id, ai.asset_id, ai.assigned_at, "
+                "ai.assignment_source, ai.schema_version, f.path "
+                "FROM asset_identities AS ai JOIN files AS f USING(file_id) "
+                "ORDER BY ai.file_id LIMIT 1"
+            ).fetchone()
+            conn.execute(
+                "INSERT INTO asset_identity_retirements "
+                "(retirement_id, retired_file_id, asset_id, "
+                "original_assigned_at, original_assignment_source, "
+                "original_schema_version, original_path, retired_at, "
+                "retirement_source, retirement_action, retirement_reason) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    1,
+                    identity[0],
+                    identity[1],
+                    identity[2],
+                    identity[3],
+                    identity[4],
+                    identity[5],
+                    "2026-08-16T00:00:00.000Z",
+                    "test",
+                    "file_retirement",
+                    "test retirement",
+                ),
+            )
+            conn.commit()
+        after = capture_registration_database_identity(self.db_path)
+        allocation = after["registration_state_facts"]["allocation_state"]
+        sequence = allocation["sqlite_sequence"]
+        self.assertEqual(sequence["matching_row_count"], 2)
+        self.assertTrue(sequence["ambiguous"])
+        self.assertEqual(
+            [row["original_name"] for row in sequence["matching_rows"]],
+            ["FILES", "files"],
+        )
+        self.assertEqual(
+            allocation["retirements"]["maximum_id"], identity[0]
+        )
+        self.assertNotEqual(
+            before["registration_state_facts"],
+            after["registration_state_facts"],
+        )
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+                ControlledSQLiteWriter(self.db_path)._next_file_id(
+                    conn, requested_count=1
+                )
+
+    def test_deadline_inside_transaction_rolls_back_and_remains_primary(self) -> None:
+        file_path = self.root / "deadline-rollback.jpg"
+        file_path.write_bytes(b"deadline-rollback")
+        writer = ControlledSQLiteWriter(self.db_path)
+        before_files = self._file_count()
+
+        def deadline_check(_deadline, stage):
+            if stage == "during_inserts":
+                raise RegistrationDeadlineExceededError(stage)
+
+        with mock.patch.object(
+            writer, "_assert_apply_deadline", side_effect=deadline_check
+        ), self.assertRaises(RegistrationDeadlineExceededError) as failure:
+            writer.apply_new_files(
+                "writer_root",
+                [
+                    self._strict_registration_row(
+                        file_path, relative_path="deadline-rollback.jpg"
+                    )
+                ],
+                root_path=self.root,
+                deadline=perf_counter() + 900.0,
+            )
+        self.assertEqual(failure.exception.stage, "during_inserts")
+        self.assertEqual(self._file_count(), before_files)
+
+    def test_database_identity_scan_uses_injected_absolute_deadline(self) -> None:
+        clock_values = iter((0.0, 901.0))
+        with self.assertRaises(
+            RegistrationDeadlineExceededError
+        ) as failure:
+            capture_registration_database_identity(
+                self.db_path,
+                deadline=900.0,
+                clock=lambda: next(clock_values),
+            )
+        self.assertEqual(
+            failure.exception.stage,
+            "database_identity_scan",
+        )
+
+    def test_deadline_immediately_before_commit_rolls_back_all_ids(self) -> None:
+        file_path = self.root / "deadline-before-commit.jpg"
+        file_path.write_bytes(b"deadline-before-commit")
+        writer = ControlledSQLiteWriter(self.db_path)
+        before_files = self._file_count()
+
+        def deadline_check(_deadline, stage):
+            if stage == "before_commit":
+                raise RegistrationDeadlineExceededError(stage)
+
+        with mock.patch.object(
+            writer,
+            "_assert_apply_deadline",
+            side_effect=deadline_check,
+        ), self.assertRaises(
+            RegistrationDeadlineExceededError
+        ) as failure:
+            writer.apply_new_files(
+                "writer_root",
+                [
+                    self._strict_registration_row(
+                        file_path,
+                        relative_path="deadline-before-commit.jpg",
+                    )
+                ],
+                root_path=self.root,
+                deadline=perf_counter() + 900.0,
+            )
+        self.assertEqual(failure.exception.stage, "before_commit")
+        self.assertEqual(self._file_count(), before_files)
+
+    def test_deadline_during_final_writer_filesystem_revalidation_rolls_back(
+        self,
+    ) -> None:
+        file_path = self.root / "deadline-final-revalidation.jpg"
+        file_path.write_bytes(b"deadline-final-revalidation")
+        before_files = self._file_count()
+        phase = {"after_insert": False, "clock_calls": 0}
+
+        def clock() -> float:
+            if not phase["after_insert"]:
+                return 0.0
+            phase["clock_calls"] += 1
+            return 0.0 if phase["clock_calls"] == 1 else 901.0
+
+        def asset_id_factory() -> str:
+            phase["after_insert"] = True
+            return "c08cd3a5-c435-4ad0-9aec-132a6ca67ef0"
+
+        writer = ControlledSQLiteWriter(
+            self.db_path,
+            asset_id_factory=asset_id_factory,
+            clock=clock,
+        )
+        with self.assertRaises(
+            RegistrationDeadlineExceededError
+        ) as failure:
+            writer.apply_new_files(
+                "writer_root",
+                [
+                    self._strict_registration_row(
+                        file_path,
+                        relative_path="deadline-final-revalidation.jpg",
+                    )
+                ],
+                root_path=self.root,
+                deadline=900.0,
+            )
+        self.assertEqual(failure.exception.stage, "filesystem_revalidation")
+        self.assertEqual(self._file_count(), before_files)
+
+    def test_real_lock_wait_obeys_short_deadline_without_mutation(self) -> None:
+        file_path = self.root / "deadline-lock.jpg"
+        file_path.write_bytes(b"deadline-lock")
+        before_files = self._file_count()
+        blocker = sqlite3.connect(self.db_path)
+        blocker.execute("BEGIN IMMEDIATE")
+        started = perf_counter()
+        try:
+            with self.assertRaises(
+                RegistrationDeadlineExceededError
+            ) as failure:
+                ControlledSQLiteWriter(self.db_path).apply_new_files(
+                    "writer_root",
+                    [
+                        self._strict_registration_row(
+                            file_path,
+                            relative_path="deadline-lock.jpg",
+                        )
+                    ],
+                    root_path=self.root,
+                    deadline=started + 0.05,
+                )
+        finally:
+            blocker.rollback()
+            blocker.close()
+        elapsed = perf_counter() - started
+        self.assertEqual(failure.exception.stage, "writer_lock_wait")
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(self._file_count(), before_files)
+
+    def test_progress_handler_interrupts_real_complete_file_scan_and_is_removed(
+        self,
+    ) -> None:
+        file_path = self.root / "deadline-progress.jpg"
+        file_path.write_bytes(b"deadline-progress")
+        before_files = self._file_count()
+        real_connect = sqlite3.connect
+        expired = False
+
+        class TrackingConnection(sqlite3.Connection):
+            installed = 0
+            removed = 0
+            progress_calls = 0
+            current_sql = ""
+
+            def execute(self, sql, parameters=()):
+                self.current_sql = str(sql)
+                try:
+                    return super().execute(sql, parameters)
+                finally:
+                    self.current_sql = ""
+
+            def set_progress_handler(self, callback, instructions):
+                nonlocal expired
+                if callback is None:
+                    type(self).removed += 1
+                    return super().set_progress_handler(None, 0)
+                type(self).installed += 1
+
+                def tracked_callback():
+                    nonlocal expired
+                    if "f.parent_folder" in self.current_sql:
+                        type(self).progress_calls += 1
+                        expired = True
+                    return callback()
+
+                return super().set_progress_handler(tracked_callback, 1)
+
+        def tracking_connect(*args, **kwargs):
+            kwargs["factory"] = TrackingConnection
+            return real_connect(*args, **kwargs)
+
+        writer = ControlledSQLiteWriter(
+            self.db_path,
+            clock=lambda: 901.0 if expired else 0.0,
+        )
+        with mock.patch(
+            "library_manager.db.controlled_writer.sqlite3.connect",
+            side_effect=tracking_connect,
+        ), self.assertRaises(
+            RegistrationDeadlineExceededError
+        ) as failure:
+            writer.apply_new_files(
+                "writer_root",
+                [
+                    self._strict_registration_row(
+                        file_path,
+                        relative_path="deadline-progress.jpg",
+                    )
+                ],
+                root_path=self.root,
+                deadline=900.0,
+            )
+        self.assertEqual(failure.exception.stage, "database_registration_scan")
+        self.assertGreater(TrackingConnection.progress_calls, 0)
+        self.assertGreaterEqual(TrackingConnection.installed, 1)
+        self.assertGreaterEqual(TrackingConnection.removed, 1)
+        self.assertEqual(self._file_count(), before_files)
+
+    def test_nondeadline_real_sqlite_interrupt_remains_operational_error(
+        self,
+    ) -> None:
+        file_path = self.root / "ordinary-interrupt.jpg"
+        file_path.write_bytes(b"ordinary-interrupt")
+        before_files = self._file_count()
+        real_connect = sqlite3.connect
+
+        class InterruptingConnection(sqlite3.Connection):
+            current_sql = ""
+
+            def execute(self, sql, parameters=()):
+                self.current_sql = str(sql)
+                try:
+                    return super().execute(sql, parameters)
+                finally:
+                    self.current_sql = ""
+
+            def set_progress_handler(self, callback, instructions):
+                if callback is None:
+                    return super().set_progress_handler(None, 0)
+
+                def interrupt_scan():
+                    if "f.parent_folder" in self.current_sql:
+                        return 1
+                    return callback()
+
+                return super().set_progress_handler(interrupt_scan, 1)
+
+        def interrupting_connect(*args, **kwargs):
+            kwargs["factory"] = InterruptingConnection
+            return real_connect(*args, **kwargs)
+
+        with mock.patch(
+            "library_manager.db.controlled_writer.sqlite3.connect",
+            side_effect=interrupting_connect,
+        ), self.assertRaises(sqlite3.OperationalError) as failure:
+            ControlledSQLiteWriter(
+                self.db_path,
+                clock=lambda: 0.0,
+            ).apply_new_files(
+                "writer_root",
+                [
+                    self._strict_registration_row(
+                        file_path,
+                        relative_path="ordinary-interrupt.jpg",
+                    )
+                ],
+                root_path=self.root,
+                deadline=900.0,
+            )
+        self.assertIn("interrupted", str(failure.exception).casefold())
+        self.assertEqual(self._file_count(), before_files)
+
+    def test_compatible_database_replacement_blocks_before_writer_connection(self) -> None:
+        file_path = self.root / "database-replacement.jpg"
+        file_path.write_bytes(b"database-replacement")
+        expected = capture_registration_database_identity(self.db_path)
+        before_files = self._file_count()
+        replacement = self.repo_root / "replacement.sqlite"
+        shutil.copy2(self.db_path, replacement)
+        os.replace(replacement, self.db_path)
+        writer = ControlledSQLiteWriter(self.db_path)
+        with mock.patch.object(
+            writer,
+            "_connect",
+            side_effect=AssertionError("replaced database connection opened"),
+        ), self.assertRaises(DatabaseIdentityChangedError) as failure:
+            writer.apply_new_files(
+                "writer_root",
+                [self._strict_registration_row(file_path, relative_path="database-replacement.jpg")],
+                root_path=self.root,
+                expected_database_identity=expected,
+            )
+        self.assertEqual(failure.exception.stage, "before_writer_connection")
+        self.assertEqual(self._file_count(), before_files)
+
+    def test_primary_failure_survives_secondary_rollback_failure(self) -> None:
+        file_path = self.root / "rollback-diagnostics.jpg"
+        file_path.write_bytes(b"rollback-diagnostics")
+        writer = ControlledSQLiteWriter(self.db_path)
+        before_files = self._file_count()
+        real_connection = writer._connect()
+
+        class RollbackFailingConnection:
+            def __init__(self, connection):
+                self.connection = connection
+
+            def __getattr__(self, name):
+                return getattr(self.connection, name)
+
+            def rollback(self):
+                raise OSError("injected rollback failure")
+
+            def close(self):
+                self.connection.close()
+
+        proxy = RollbackFailingConnection(real_connection)
+        with mock.patch.object(writer, "_connect", return_value=proxy), mock.patch.object(
+            writer,
+            "_validate_registration_batch",
+            side_effect=RegistrationDeadlineExceededError("injected_stage"),
+        ), self.assertRaises(RegistrationDeadlineExceededError) as failure:
+            writer.apply_new_files(
+                "writer_root",
+                [self._strict_registration_row(file_path, relative_path="rollback-diagnostics.jpg")],
+                root_path=self.root,
+            )
+        self.assertEqual(failure.exception.stage, "injected_stage")
+        self.assertIsInstance(failure.exception.rollback_failure, OSError)
+        self.assertFalse(failure.exception.rollback_proven)
+        self.assertTrue(
+            any("recovery is unproven" in note for note in failure.exception.__notes__)
+        )
+        self.assertEqual(self._file_count(), before_files)
+
+    def test_hash_recheck_blocks_same_stat_content_change_before_commit(self) -> None:
+        file_path = self.root / "same-stat-hash.jpg"
+        file_path.write_bytes(b"AAAA")
+        before = file_path.stat()
+        before_files = self._file_count()
+        row = self._strict_registration_row(file_path, relative_path="same-stat-hash.jpg")
+        row["_expected_sha256"] = hashlib.sha256(b"AAAA").hexdigest()
+
+        def mutate_after_first_filesystem_check() -> str:
+            file_path.write_bytes(b"BBBB")
+            os.utime(file_path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            return "662259c4-7302-43a8-b888-5d7367a63502"
+
+        writer = ControlledSQLiteWriter(
+            self.db_path,
+            asset_id_factory=mutate_after_first_filesystem_check,
+        )
+        result = writer.apply_new_files("writer_root", [row], root_path=self.root)
+        after = file_path.stat()
+        if before.st_ctime_ns != after.st_ctime_ns:
+            self.skipTest("filesystem cannot reproduce a same-stat mutation")
+        self.assertEqual(result.inserted_count, 0)
+        self.assertEqual(result.conflict_count, 1)
+        self.assertIn("SHA-256 changed", result.conflict_rows[0]["conflict_reason"])
+        self.assertEqual(self._file_count(), before_files)
 
 
 class ControlledExactHashWriterTests(unittest.TestCase):
