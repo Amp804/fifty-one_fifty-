@@ -430,11 +430,18 @@ class AssetIdentityPass1BPlannerTests(unittest.TestCase):
 
         self.assertTrue(db.phase_reached)
         self.assertEqual(len(db.connections), 1)
-        with self.assertRaises(sqlite3.ProgrammingError):
+        with self.assertRaises(TypeError):
             sqlite3.Connection.execute(
                 db.connections[0],
                 "SELECT 1",
             )
+        clock.value -= 2.0
+        with mock.patch(
+            "library_manager.db.readonly.time.monotonic",
+            clock,
+        ):
+            with self.assertRaises(sqlite3.ProgrammingError):
+                db.connections[0].execute("SELECT 1")
 
         verifier = sqlite3.connect(
             database_path,
@@ -514,8 +521,10 @@ class AssetIdentityPass1BPlannerTests(unittest.TestCase):
                 with db.read_snapshot():
                     self.fail("snapshot must not be yielded")
 
-        with self.assertRaises(sqlite3.ProgrammingError):
+        with self.assertRaises(TypeError):
             sqlite3.Connection.execute(progress_connection, "SELECT 1")
+        with self.assertRaises(sqlite3.ProgrammingError):
+            progress_connection.execute("SELECT 1")
 
     def test_cli_classifies_operational_sqlite_failures_as_exit_one(self) -> None:
         database_path = self.temp_path / "operational.sqlite"
