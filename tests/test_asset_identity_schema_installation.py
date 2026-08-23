@@ -2,13 +2,16 @@ from __future__ import annotations
 from contextlib import closing
 from contextlib import redirect_stdout
 from copy import deepcopy
+from dataclasses import replace
 import importlib.util
 import io
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import time
@@ -23,6 +26,7 @@ from library_manager.asset_identity_schema_installation import (
     _canonical_sha256,
     _required_provenance,
 )
+import library_manager.asset_identity_schema_installation as installation_module
 from library_manager.config import AppConfig
 from library_manager.config import LibraryRootConfig, REPO_ROOT
 from library_manager.ingestion_registration import (
@@ -30,6 +34,28 @@ from library_manager.ingestion_registration import (
     registration_database_target_summary,
 )
 from library_manager.db.readonly import ReadOnlySQLite
+from library_manager.db.controlled_writer import RegistrationDeadlineExceededError
+
+
+def _artifact_snapshot(path: Path) -> dict[str, int | str]:
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    details = os.lstat(path)
+    return {
+        "sha256": digest,
+        "device": int(details.st_dev),
+        "inode": int(details.st_ino),
+        "file_type": int(stat.S_IFMT(details.st_mode)),
+        "link_count": int(details.st_nlink),
+        "size_bytes": int(details.st_size),
+        "mtime_ns": int(details.st_mtime_ns),
+        "ctime_ns": int(details.st_ctime_ns),
+        "creation_time_ns": int(
+            getattr(details, "st_birthtime_ns", details.st_ctime_ns)
+        ),
+        "file_attributes": int(
+            getattr(details, "st_file_attributes", 0) or 0
+        ),
+    }
 
 
 class AssetIdentitySchemaInstallationTests(unittest.TestCase):
@@ -315,6 +341,169 @@ class AssetIdentitySchemaInstallationTests(unittest.TestCase):
         }
         return service._build_private_descriptor(request, options, stage="backup-test")
 
+    def _create_observed_sidecar(
+        self,
+        service: AssetIdentitySchemaInstaller,
+        reservation,
+        *,
+        journal_mode: str,
+    ) -> Path:
+        role = "journal" if journal_mode == "PERSIST" else "wal"
+        suffix = "-journal" if role == "journal" else "-wal"
+        conn = service._backup_connection(
+            reservation.temporary_path,
+            "rw",
+            service._clock() + 120,
+            "owned_sidecar_test",
+            reservation=reservation,
+        )
+        try:
+            self.assertEqual(
+                conn.execute(f"PRAGMA journal_mode={journal_mode}").fetchone()[0],
+                journal_mode.lower(),
+            )
+            if journal_mode == "WAL":
+                conn.execute("PRAGMA wal_autocheckpoint=0")
+            conn.execute("UPDATE unrelated SET value='owned-sidecar'")
+            conn.commit()
+            sidecar = Path(str(reservation.temporary_path) + suffix)
+            self.assertTrue(sidecar.is_file())
+            service._observe_owned_temporary_sidecars(reservation)
+        finally:
+            service._close_backup_connection(
+                conn,
+                reservation,
+                observe_temporary_sidecars=True,
+            )
+        observations = reservation.runtime_state.sidecar_observations[role]
+        self.assertGreaterEqual(len(observations), 2)
+        self.assertTrue(
+            all(
+                item.stable_filesystem_identity
+                == observations[0].stable_filesystem_identity
+                for item in observations
+            )
+        )
+        self.assertTrue(
+            {
+                "device",
+                "inode",
+                "file_type",
+                "file_attributes",
+                "link_count",
+                "size_bytes",
+                "atime_ns",
+                "mtime_ns",
+                "ctime_ns",
+                "creation_time_ns",
+            }
+            <= set(observations[0].stat_evidence)
+        )
+        return sidecar
+
+    def _apply_with_copy_connection_factory(
+        self,
+        connection_factory,
+    ):
+        service = AssetIdentitySchemaInstaller(self.config)
+        request = SchemaInstallationRequest(
+            self.path,
+            self.backups,
+            False,
+            None,
+            None,
+            "retirement-gate-operation",
+            "retirement-gate-operator",
+            "prove retirement gates the success path",
+        )
+        preview = service.preview(request)
+        original_copy = service._copy_sqlite_backup
+        original_connect = sqlite3.connect
+        original_unlink = Path.unlink
+
+        def guarded_connect(*args, **kwargs):
+            kwargs["factory"] = connection_factory
+            return original_connect(*args, **kwargs)
+
+        def guarded_copy(*args, **kwargs):
+            with patch.object(
+                installation_module.sqlite3,
+                "connect",
+                side_effect=guarded_connect,
+            ):
+                return original_copy(*args, **kwargs)
+
+        def observed_unlink(path, *args, **kwargs):
+            return original_unlink(path, *args, **kwargs)
+
+        with patch.object(
+            service, "_copy_sqlite_backup", side_effect=guarded_copy
+        ), patch.object(service, "_hash_and_fsync_backup") as hashing, patch.object(
+            service, "_stream_hash_and_seal_temporary_database"
+        ) as sealing, patch.object(
+            service, "_fsync_backup_directory"
+        ) as fsync_directory, patch.object(
+            service, "_publish_backup"
+        ) as publication, patch.object(
+            service, "_open_writer_connection"
+        ) as writer, patch.object(
+            service, "_begin_writer_transaction"
+        ) as transaction_start, patch.object(
+            installation_module, "install_asset_identity_schema_in_transaction"
+        ) as ddl, patch.object(
+            Path, "unlink", autospec=True, side_effect=observed_unlink
+        ) as unlink:
+            result = service.apply(
+                SchemaInstallationRequest(
+                    self.path,
+                    self.backups,
+                    True,
+                    preview["preview_digest"],
+                    SCHEMA_INSTALL_ACKNOWLEDGEMENT,
+                    "retirement-gate-operation",
+                    "retirement-gate-operator",
+                    "prove retirement gates the success path",
+                )
+            )
+        hashing.assert_not_called()
+        sealing.assert_not_called()
+        fsync_directory.assert_not_called()
+        publication.assert_not_called()
+        unlink.assert_not_called()
+        writer.assert_not_called()
+        transaction_start.assert_not_called()
+        ddl.assert_not_called()
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(
+            result["failure_classification"],
+            "backup_connection_retirement_unproven",
+        )
+        self.assertEqual(result["recovery_status"], "failed_cleanup_unproven")
+        self.assertFalse(result["database_written"])
+        self.assertFalse(result["backup_verified"])
+        self.assertFalse(result["schema_installed"])
+        self.assertTrue(
+            any(
+                path.name.startswith(".asset_identity_v1_")
+                for path in self.backups.iterdir()
+            )
+        )
+        self.assertFalse(
+            any(
+                path.name.startswith("asset_identity_v1_preinstall_")
+                for path in self.backups.iterdir()
+            )
+        )
+        with closing(sqlite3.connect(self.path)) as check:
+            self.assertEqual(
+                check.execute(
+                    "SELECT COUNT(*) FROM sqlite_schema "
+                    "WHERE name='asset_identities'"
+                ).fetchone()[0],
+                0,
+            )
+        return result
+
     def test_wal_visible_backup_is_logically_verified_without_source_artifacts(self) -> None:
         writer = sqlite3.connect(self.path)
         writer.execute("PRAGMA journal_mode=WAL")
@@ -389,7 +578,11 @@ class AssetIdentitySchemaInstallationTests(unittest.TestCase):
         with patch.object(expiring, "_read_hash_chunk", side_effect=advances_clock):
             with self.assertRaises(BackupError):
                 expiring._hash_and_fsync_backup(reservation, 1.0)
-        self.assertEqual(expiring._cleanup_backup_temporary(reservation), "failed_cleanup_proven")
+        self.assertEqual(
+            expiring._cleanup_backup_temporary(reservation),
+            "failed_cleanup_unproven",
+        )
+        self.assertTrue(reservation.temporary_path.exists())
 
     def test_published_backup_survives_later_schema_failure_and_public_result_is_redacted(self) -> None:
         service = AssetIdentitySchemaInstaller(self.config)
@@ -436,13 +629,1265 @@ class AssetIdentitySchemaInstallationTests(unittest.TestCase):
         self.assertEqual(verified.exception.classification, "backup_deadline_exceeded")
         self.assertEqual(stable._cleanup_backup_temporary(reservation), "failed_cleanup_proven")
 
+    def test_deadline_during_wal_backup_verification_removes_every_owned_temporary_artifact(self) -> None:
+        with closing(sqlite3.connect(self.path)) as conn:
+            self.assertEqual(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+            conn.execute("INSERT INTO files VALUES (3, 'wal-deadline.jpg')")
+            conn.commit()
+
+        unrelated = {
+            "neighbor.sqlite": b"database",
+            "neighbor.sqlite-wal": b"wal",
+            "neighbor.sqlite-shm": b"shm",
+            "neighbor.sqlite-journal": b"journal",
+            "ordinary.txt": b"ordinary",
+            ".asset_identity_v1_unrelated.tmp-wal": b"other nonce",
+        }
+        for name, contents in unrelated.items():
+            (self.backups / name).write_bytes(contents)
+        unrelated_before = {
+            name: _artifact_snapshot(self.backups / name) for name in unrelated
+        }
+
+        service = AssetIdentitySchemaInstaller(self.config, backup_page_batch_size=1)
+        descriptor, source, _target, facts = self._private_backup_inputs(service)
+        original_capture = (
+            installation_module.capture_registration_database_identity_connection
+        )
+
+        def expire_after_integrity_check(database_path, connection, *args, **kwargs):
+            if Path(database_path).name.startswith(".asset_identity_v1_"):
+                # The installer-owned read-only connection is still open, so its
+                # finalizer can capture the WAL/SHM identities before retirement.
+                raise RegistrationDeadlineExceededError("backup verification")
+            return original_capture(database_path, connection, *args, **kwargs)
+
+        with patch.object(
+            installation_module,
+            "capture_registration_database_identity_connection",
+            side_effect=expire_after_integrity_check,
+        ):
+            with self.assertRaises(BackupError) as failure:
+                service._create_verified_backup(
+                    source,
+                    descriptor,
+                    facts,
+                    deadline=service._clock() + 120,
+                )
+
+        self.assertEqual(failure.exception.classification, "backup_deadline_exceeded")
+        self.assertEqual(failure.exception.recovery_status, "failed_cleanup_proven")
+        cleanup = failure.exception.evidence["temporary_cleanup"]
+        self.assertEqual(cleanup["status"], "failed_cleanup_proven")
+        self.assertEqual(cleanup["failure_count"], 0)
+        self.assertEqual(
+            set(cleanup["removed_roles"])
+            | set(cleanup["proven_absent_roles"]),
+            {"database", "wal", "shm", "journal"},
+        )
+        self.assertFalse(
+            any(
+                path.name.startswith(".asset_identity_v1_")
+                and path.name != ".asset_identity_v1_unrelated.tmp-wal"
+                for path in self.backups.iterdir()
+            )
+        )
+        for name in unrelated:
+            self.assertEqual(
+                _artifact_snapshot(self.backups / name), unrelated_before[name]
+            )
+
+    def test_failure_cleanup_removes_owned_persistent_rollback_journal(self) -> None:
+        service = AssetIdentitySchemaInstaller(self.config)
+        descriptor, source, _target, facts = self._private_backup_inputs(service)
+
+        def fail_after_real_persistent_journal(reservation, *_args, **_kwargs):
+            conn = service._backup_connection(
+                reservation.temporary_path,
+                "rw",
+                service._clock() + 120,
+                "persistent_journal_test",
+                reservation=reservation,
+            )
+            try:
+                self.assertEqual(
+                    conn.execute("PRAGMA journal_mode=PERSIST").fetchone()[0],
+                    "persist",
+                )
+                conn.execute("UPDATE unrelated SET value='temporary-only'")
+                conn.commit()
+                self.assertTrue(
+                    Path(str(reservation.temporary_path) + "-journal").is_file()
+                )
+            finally:
+                service._close_backup_connection(
+                    conn,
+                    reservation,
+                    observe_temporary_sidecars=True,
+                )
+            raise BackupError(
+                "backup_logical_verification_failed",
+                "copied",
+                recovery_status="failed_cleanup_proven",
+            )
+
+        source_before = self.path.read_bytes()
+        with patch.object(
+            service, "_verify_backup", side_effect=fail_after_real_persistent_journal
+        ):
+            with self.assertRaises(BackupError) as failure:
+                service._create_verified_backup(
+                    source,
+                    descriptor,
+                    facts,
+                    deadline=service._clock() + 120,
+                )
+        self.assertEqual(
+            failure.exception.classification,
+            "backup_logical_verification_failed",
+        )
+        self.assertEqual(failure.exception.recovery_status, "failed_cleanup_proven")
+        self.assertIn(
+            "journal",
+            failure.exception.evidence["temporary_cleanup"]["removed_roles"],
+        )
+        self.assertEqual(self.path.read_bytes(), source_before)
+        self.assertFalse(
+            any(path.name.startswith(".asset_identity_v1_") for path in self.backups.iterdir())
+        )
+
+    def test_owned_temporary_cleanup_is_idempotent_and_never_removes_published_backup(self) -> None:
+        service = AssetIdentitySchemaInstaller(self.config)
+        descriptor, source, _target, facts = self._private_backup_inputs(service)
+        reservation = service._reserve_backup_destination(source, self.backups)
+        service._copy_sqlite_backup(source, reservation, service._clock() + 120)
+        logical = service._verify_backup(
+            reservation, descriptor, facts, service._clock() + 120
+        )
+        hashed = service._hash_and_fsync_backup(
+            reservation, service._clock() + 120
+        )
+        hashed["logical_verification"] = logical
+        published = service._publish_backup(
+            reservation, hashed, service._clock() + 120
+        )
+        final = self.backups / published["name"]
+        final_companions = {
+            final: final.read_bytes(),
+            Path(str(final) + "-wal"): b"published-wal-neighbor",
+            Path(str(final) + "-shm"): b"published-shm-neighbor",
+            Path(str(final) + "-journal"): b"published-journal-neighbor",
+        }
+        for path, contents in tuple(final_companions.items())[1:]:
+            path.write_bytes(contents)
+        adjacent_database = self.backups / "adjacent.sqlite"
+        with closing(sqlite3.connect(adjacent_database)) as conn:
+            conn.execute("CREATE TABLE preserved(value TEXT)")
+            conn.execute("INSERT INTO preserved VALUES ('yes')")
+            conn.commit()
+        adjacent = {
+            adjacent_database,
+            Path(str(adjacent_database) + "-wal"),
+            Path(str(adjacent_database) + "-shm"),
+            Path(str(adjacent_database) + "-journal"),
+            self.backups / "ordinary-preserved.txt",
+            *final_companions,
+        }
+        for path in adjacent - {adjacent_database, *final_companions}:
+            path.write_bytes(f"preserved:{path.name}".encode("utf-8"))
+        before = {path: _artifact_snapshot(path) for path in adjacent}
+        complete_before = {
+            path: installation_module._artifact_stat_evidence(os.lstat(path))
+            for path in adjacent
+        }
+
+        first: dict[str, object] = {}
+        second: dict[str, object] = {}
+        self.assertEqual(
+            service._cleanup_backup_temporary(reservation, diagnostics=first),
+            "failed_cleanup_proven",
+        )
+        self.assertEqual(
+            service._cleanup_backup_temporary(reservation, diagnostics=second),
+            "failed_cleanup_proven",
+        )
+        self.assertEqual(first["removed_count"], 0)
+        self.assertEqual(second["removed_count"], 0)
+        self.assertEqual(first["proven_absent_count"], 4)
+        self.assertEqual(second["proven_absent_count"], 4)
+        for path in adjacent:
+            self.assertEqual(
+                installation_module._artifact_stat_evidence(os.lstat(path)),
+                complete_before[path],
+            )
+            self.assertEqual(_artifact_snapshot(path), before[path])
+
+    def test_publication_rejects_same_inode_database_overwrite_after_seal(self) -> None:
+        service = AssetIdentitySchemaInstaller(self.config)
+        descriptor, source, _target, facts = self._private_backup_inputs(service)
+        reservation = service._reserve_backup_destination(source, self.backups)
+        service._copy_sqlite_backup(source, reservation, service._clock() + 120)
+        logical = service._verify_backup(
+            reservation, descriptor, facts, service._clock() + 120
+        )
+        hashed = service._hash_and_fsync_backup(
+            reservation, service._clock() + 120
+        )
+        hashed["logical_verification"] = logical
+        before = os.lstat(reservation.temporary_path)
+        with reservation.temporary_path.open("r+b") as handle:
+            handle.seek(0)
+            handle.write(b"not-a-sqlite-header")
+            handle.flush()
+            os.fsync(handle.fileno())
+        after = os.lstat(reservation.temporary_path)
+        self.assertEqual(before.st_ino, after.st_ino)
+        self.assertEqual(before.st_size, after.st_size)
+        self.assertNotEqual(
+            installation_module._artifact_stat_evidence(after),
+            hashed["publication_seal"].stat_evidence,
+        )
+
+        with self.assertRaises(BackupError) as failure:
+            service._publish_backup(
+                reservation, hashed, service._clock() + 120
+            )
+        self.assertEqual(
+            failure.exception.classification,
+            "backup_publication_seal_mismatch",
+        )
+        self.assertTrue(reservation.temporary_path.exists())
+        self.assertFalse(reservation.final_path.exists())
+        self.assertEqual(
+            service._cleanup_backup_temporary(reservation),
+            "failed_cleanup_unproven",
+        )
+        self.assertTrue(reservation.temporary_path.exists())
+
+    def test_unobserved_exact_wal_replacement_is_preserved(self) -> None:
+        service = AssetIdentitySchemaInstaller(self.config)
+        _descriptor, source, _target, _facts = self._private_backup_inputs(service)
+        reservation = service._reserve_backup_destination(source, self.backups)
+        wal = Path(str(reservation.temporary_path) + "-wal")
+        wal.write_bytes(b"unrelated single-link replacement")
+        before = _artifact_snapshot(wal)
+
+        diagnostics: dict[str, object] = {}
+        self.assertEqual(
+            service._cleanup_backup_temporary(
+                reservation, diagnostics=diagnostics
+            ),
+            "failed_cleanup_unproven",
+        )
+        self.assertEqual(_artifact_snapshot(wal), before)
+        self.assertIn(
+            {"artifact_role": "wal", "reason": "ownership_not_observed"},
+            diagnostics["failures"],
+        )
+
+    def test_observed_wal_exact_path_replacement_is_preserved(self) -> None:
+        service = AssetIdentitySchemaInstaller(self.config)
+        _descriptor, source, _target, _facts = self._private_backup_inputs(service)
+        reservation = service._reserve_backup_destination(source, self.backups)
+        service._copy_sqlite_backup(source, reservation, service._clock() + 120)
+        wal = self._create_observed_sidecar(
+            service, reservation, journal_mode="WAL"
+        )
+        replacement = self.backups / "replacement-wal.bin"
+        replacement.write_bytes(b"unrelated replacement at exact wal path")
+        if wal.exists():
+            wal.unlink()
+        os.replace(replacement, wal)
+        before = _artifact_snapshot(wal)
+        observed = reservation.runtime_state.sidecar_observations["wal"][0]
+        self.assertNotEqual(
+            int(os.lstat(wal).st_ino),
+            observed.stable_filesystem_identity["inode"],
+        )
+
+        diagnostics: dict[str, object] = {}
+        self.assertEqual(
+            service._cleanup_backup_temporary(
+                reservation, diagnostics=diagnostics
+            ),
+            "failed_cleanup_unproven",
+        )
+        self.assertEqual(_artifact_snapshot(wal), before)
+        self.assertIn(
+            {"artifact_role": "wal", "reason": "owned_identity_mismatch"},
+            diagnostics["failures"],
+        )
+
+    def test_observed_journal_in_place_replacement_is_preserved(self) -> None:
+        service = AssetIdentitySchemaInstaller(self.config)
+        _descriptor, source, _target, _facts = self._private_backup_inputs(service)
+        reservation = service._reserve_backup_destination(source, self.backups)
+        service._copy_sqlite_backup(source, reservation, service._clock() + 120)
+        journal = self._create_observed_sidecar(
+            service, reservation, journal_mode="PERSIST"
+        )
+        sealed = reservation.runtime_state.sidecar_observations["journal"][-1]
+        before = os.lstat(journal)
+        replacement = b"unrelated same-inode replacement" * 19
+        with journal.open("wb") as handle:
+            handle.write(replacement)
+            handle.flush()
+            os.fsync(handle.fileno())
+        after = os.lstat(journal)
+        replacement_evidence = installation_module._artifact_stat_evidence(after)
+        self.assertEqual(
+            installation_module._stable_artifact_filesystem_identity(after),
+            sealed.stable_filesystem_identity,
+        )
+        self.assertNotEqual(
+            installation_module._artifact_stat_evidence(after),
+            sealed.stat_evidence,
+        )
+        self.assertEqual(before.st_ino, after.st_ino)
+        self.assertNotEqual(before.st_size, after.st_size)
+
+        diagnostics: dict[str, object] = {}
+        self.assertEqual(
+            service._cleanup_backup_temporary(
+                reservation, diagnostics=diagnostics
+            ),
+            "failed_cleanup_unproven",
+        )
+        self.assertTrue(journal.exists())
+        self.assertEqual(
+            installation_module._artifact_stat_evidence(os.lstat(journal)),
+            replacement_evidence,
+        )
+        self.assertEqual(journal.read_bytes(), replacement)
+        self.assertIn(
+            {"artifact_role": "journal", "reason": "owned_identity_mismatch"},
+            diagnostics["failures"],
+        )
+
+    def test_same_size_in_place_replacement_changes_complete_seal(self) -> None:
+        service = AssetIdentitySchemaInstaller(self.config)
+        _descriptor, source, _target, _facts = self._private_backup_inputs(service)
+        reservation = service._reserve_backup_destination(source, self.backups)
+        service._copy_sqlite_backup(source, reservation, service._clock() + 120)
+        journal = self._create_observed_sidecar(
+            service, reservation, journal_mode="PERSIST"
+        )
+        sealed = reservation.runtime_state.sidecar_observations["journal"][-1]
+        original_size = journal.stat().st_size
+        replacement = b"R" * original_size
+        with journal.open("r+b") as handle:
+            handle.seek(0)
+            handle.write(replacement)
+            handle.truncate(original_size)
+            handle.flush()
+            os.fsync(handle.fileno())
+        changed = os.lstat(journal)
+        if (
+            installation_module._artifact_stat_evidence(changed)
+            == sealed.stat_evidence
+        ):
+            os.utime(
+                journal,
+                ns=(changed.st_atime_ns, changed.st_mtime_ns + 2_000_000_000),
+            )
+            changed = os.lstat(journal)
+        self.assertEqual(changed.st_size, original_size)
+        self.assertEqual(
+            installation_module._stable_artifact_filesystem_identity(changed),
+            sealed.stable_filesystem_identity,
+        )
+        self.assertNotEqual(
+            installation_module._artifact_stat_evidence(changed),
+            sealed.stat_evidence,
+        )
+        replacement_evidence = installation_module._artifact_stat_evidence(
+            changed
+        )
+        self.assertEqual(
+            service._cleanup_backup_temporary(reservation),
+            "failed_cleanup_unproven",
+        )
+        self.assertTrue(journal.exists())
+        self.assertEqual(
+            installation_module._artifact_stat_evidence(os.lstat(journal)),
+            replacement_evidence,
+        )
+        self.assertEqual(journal.read_bytes(), replacement)
+
+    def test_complete_sidecar_seal_includes_available_atime(self) -> None:
+        service = AssetIdentitySchemaInstaller(self.config)
+        _descriptor, source, _target, _facts = self._private_backup_inputs(service)
+        reservation = service._reserve_backup_destination(source, self.backups)
+        service._copy_sqlite_backup(source, reservation, service._clock() + 120)
+        journal = self._create_observed_sidecar(
+            service, reservation, journal_mode="PERSIST"
+        )
+        sealed = reservation.runtime_state.sidecar_observations["journal"][-1]
+        current = os.lstat(journal)
+        self.assertIn("atime_ns", sealed.stat_evidence)
+        self.assertIsInstance(sealed.stat_evidence["atime_ns"], int)
+        # This proves capture/equality without assuming that the filesystem has
+        # enabled access-time updates for ordinary reads.
+        self.assertEqual(
+            installation_module._artifact_stat_evidence(current),
+            sealed.stat_evidence,
+        )
+        self.assertEqual(
+            service._cleanup_backup_temporary(reservation),
+            "failed_cleanup_proven",
+        )
+
+    def test_same_observed_journal_is_removed_after_connection_retirement(self) -> None:
+        service = AssetIdentitySchemaInstaller(self.config)
+        _descriptor, source, _target, _facts = self._private_backup_inputs(service)
+        reservation = service._reserve_backup_destination(source, self.backups)
+        service._copy_sqlite_backup(source, reservation, service._clock() + 120)
+        journal = self._create_observed_sidecar(
+            service, reservation, journal_mode="PERSIST"
+        )
+        self.assertTrue(journal.exists())
+        self.assertEqual(
+            reservation.runtime_state.connection_retirement_failures, 0
+        )
+        self.assertEqual(
+            reservation.runtime_state.sidecar_observation_failures, 0
+        )
+
+        diagnostics: dict[str, object] = {}
+        self.assertEqual(
+            service._cleanup_backup_temporary(
+                reservation, diagnostics=diagnostics
+            ),
+            "failed_cleanup_proven",
+        )
+        self.assertFalse(journal.exists())
+        self.assertIn("journal", diagnostics["removed_roles"])
+
+    def test_observed_sidecar_disappearance_is_safe_absence(self) -> None:
+        service = AssetIdentitySchemaInstaller(self.config)
+        _descriptor, source, _target, _facts = self._private_backup_inputs(service)
+        reservation = service._reserve_backup_destination(source, self.backups)
+        service._copy_sqlite_backup(source, reservation, service._clock() + 120)
+        journal = self._create_observed_sidecar(
+            service, reservation, journal_mode="PERSIST"
+        )
+        journal.unlink()
+        neighbor = self.backups / "disappearance-neighbor.txt"
+        neighbor.write_bytes(b"preserved neighbor")
+        before = _artifact_snapshot(neighbor)
+        complete_before = installation_module._artifact_stat_evidence(
+            os.lstat(neighbor)
+        )
+
+        diagnostics: dict[str, object] = {}
+        self.assertEqual(
+            service._cleanup_backup_temporary(
+                reservation, diagnostics=diagnostics
+            ),
+            "failed_cleanup_proven",
+        )
+        self.assertIn("journal", diagnostics["proven_absent_roles"])
+        self.assertEqual(
+            installation_module._artifact_stat_evidence(os.lstat(neighbor)),
+            complete_before,
+        )
+        self.assertEqual(_artifact_snapshot(neighbor), before)
+
+    def test_real_backup_parent_replacement_prevents_every_unlink(self) -> None:
+        service = AssetIdentitySchemaInstaller(self.config)
+        _descriptor, source, _target, _facts = self._private_backup_inputs(service)
+        reservation = service._reserve_backup_destination(source, self.backups)
+        original_parent = self.backups
+        moved_parent = Path(str(original_parent) + "-moved")
+        try:
+            os.replace(original_parent, moved_parent)
+        except OSError as exc:
+            self.skipTest(f"directory replacement unavailable: {exc}")
+        try:
+            original_parent.mkdir()
+            replacement_database = original_parent / reservation.temporary_path.name
+            replacement_wal = Path(str(replacement_database) + "-wal")
+            replacement_database.write_bytes(b"unrelated database replacement")
+            replacement_wal.write_bytes(b"unrelated wal replacement")
+            before = {
+                path: _artifact_snapshot(path)
+                for path in (replacement_database, replacement_wal)
+            }
+
+            self.assertEqual(
+                service._cleanup_backup_temporary(reservation),
+                "failed_cleanup_unproven",
+            )
+            for path, snapshot in before.items():
+                self.assertEqual(_artifact_snapshot(path), snapshot)
+        finally:
+            shutil.rmtree(original_parent, ignore_errors=True)
+            os.replace(moved_parent, original_parent)
+
+    def test_cleanup_ambiguities_fail_closed_without_touching_owned_or_adjacent_files(self) -> None:
+        service = AssetIdentitySchemaInstaller(self.config)
+        _descriptor, source, _target, _facts = self._private_backup_inputs(service)
+
+        def reserve_with_neighbor():
+            reservation = service._reserve_backup_destination(source, self.backups)
+            neighbor = self.backups / f"neighbor-{reservation.artifact_nonce}.txt"
+            neighbor.write_bytes(b"neighbor")
+            return reservation, neighbor
+
+        for label, mutate in (
+            (
+                "containment",
+                lambda reservation: replace(
+                    reservation,
+                    owned_temporary_artifacts=(
+                        replace(
+                            reservation.owned_temporary_artifacts[0],
+                            path=reservation.parent.parent / reservation.temporary_path.name,
+                        ),
+                        *reservation.owned_temporary_artifacts[1:],
+                    ),
+                ),
+            ),
+            (
+                "canonical_identity",
+                lambda reservation: replace(
+                    reservation,
+                    temporary_canonical_path_key="different-canonical-key",
+                ),
+            ),
+            (
+                "parent_identity",
+                lambda reservation: replace(
+                    reservation,
+                    parent_identity={**reservation.parent_identity, "inode": -1},
+                ),
+            ),
+        ):
+            with self.subTest(label=label):
+                reservation, neighbor = reserve_with_neighbor()
+                changed = mutate(reservation)
+                self.assertEqual(
+                    service._cleanup_backup_temporary(changed),
+                    "failed_cleanup_unproven",
+                )
+                self.assertTrue(reservation.temporary_path.is_file())
+                self.assertEqual(neighbor.read_bytes(), b"neighbor")
+                self.assertEqual(
+                    service._cleanup_backup_temporary(reservation),
+                    "failed_cleanup_proven",
+                )
+                neighbor.unlink()
+
+        reservation, neighbor = reserve_with_neighbor()
+        reservation.temporary_path.unlink()
+        reservation.temporary_path.write_bytes(b"replacement")
+        self.assertEqual(
+            service._cleanup_backup_temporary(reservation),
+            "failed_cleanup_unproven",
+        )
+        self.assertEqual(reservation.temporary_path.read_bytes(), b"replacement")
+        self.assertEqual(neighbor.read_bytes(), b"neighbor")
+        reservation.temporary_path.unlink()
+        neighbor.unlink()
+
+        reservation, neighbor = reserve_with_neighbor()
+        wal = Path(str(reservation.temporary_path) + "-wal")
+        try:
+            os.link(neighbor, wal)
+        except OSError as exc:
+            service._cleanup_backup_temporary(reservation)
+            neighbor.unlink(missing_ok=True)
+            self.skipTest(f"hard-link ambiguity unavailable: {exc}")
+        self.assertEqual(
+            service._cleanup_backup_temporary(reservation),
+            "failed_cleanup_unproven",
+        )
+        self.assertEqual(wal.read_bytes(), b"neighbor")
+        self.assertEqual(neighbor.read_bytes(), b"neighbor")
+        wal.unlink()
+        self.assertEqual(
+            service._cleanup_backup_temporary(reservation),
+            "failed_cleanup_proven",
+        )
+        neighbor.unlink()
+
+    def test_reparse_temporary_sidecar_fails_closed_when_supported(self) -> None:
+        service = AssetIdentitySchemaInstaller(self.config)
+        _descriptor, source, _target, _facts = self._private_backup_inputs(service)
+        reservation = service._reserve_backup_destination(source, self.backups)
+        neighbor = self.backups / "reparse-target.txt"
+        neighbor.write_bytes(b"neighbor")
+        wal = Path(str(reservation.temporary_path) + "-wal")
+        try:
+            os.symlink(neighbor, wal)
+        except OSError as exc:
+            wal.write_bytes(b"simulated-reparse")
+            original_islink = os.path.islink
+            with patch(
+                "library_manager.asset_identity_schema_installation.os.path.islink",
+                side_effect=lambda path: Path(path) == wal or original_islink(path),
+            ):
+                self.assertEqual(
+                    service._cleanup_backup_temporary(reservation),
+                    "failed_cleanup_unproven",
+                    str(exc),
+                )
+            self.assertEqual(wal.read_bytes(), b"simulated-reparse")
+        else:
+            self.assertEqual(
+                service._cleanup_backup_temporary(reservation),
+                "failed_cleanup_unproven",
+            )
+            self.assertTrue(wal.is_symlink())
+        self.assertEqual(neighbor.read_bytes(), b"neighbor")
+        wal.unlink()
+        self.assertEqual(
+            service._cleanup_backup_temporary(reservation),
+            "failed_cleanup_proven",
+        )
+
+    def test_backup_connections_clear_handlers_and_close_before_failure_cleanup(self) -> None:
+        service = AssetIdentitySchemaInstaller(self.config)
+        reservation = service._reserve_backup_destination(self.path, self.backups)
+        events: list[tuple[str, str]] = []
+
+        class ObservedConnection:
+            def __init__(self, label: str, *, fail_backup: bool = False):
+                self.label = label
+                self.fail_backup = fail_backup
+
+            def backup(self, *_args, **_kwargs):
+                events.append((self.label, "backup"))
+                if self.fail_backup:
+                    raise sqlite3.OperationalError("synthetic copy failure")
+
+            def set_progress_handler(self, *_args):
+                events.append((self.label, "progress_removed"))
+
+            def set_trace_callback(self, *_args):
+                events.append((self.label, "trace_removed"))
+
+            def close(self):
+                events.append((self.label, "closed"))
+
+        source_connection = ObservedConnection("source", fail_backup=True)
+        destination_connection = ObservedConnection("destination")
+        with patch.object(
+            service,
+            "_backup_connection",
+            side_effect=(source_connection, destination_connection),
+        ):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "synthetic copy failure"):
+                service._copy_sqlite_backup(
+                    self.path, reservation, service._clock() + 120
+                )
+
+        for label in ("destination", "source"):
+            ordered = [event for observed, event in events if observed == label]
+            self.assertEqual(
+                ordered[-3:],
+                ["progress_removed", "trace_removed", "closed"],
+            )
+        self.assertEqual(
+            service._cleanup_backup_temporary(reservation),
+            "failed_cleanup_proven",
+        )
+
+        unclosed = service._reserve_backup_destination(self.path, self.backups)
+
+        class CloseFailure(ObservedConnection):
+            def close(self):
+                events.append((self.label, "close_failed"))
+                raise OSError("synthetic close failure")
+
+        with patch.object(
+            service,
+            "_backup_connection",
+            side_effect=(
+                ObservedConnection("source-primary", fail_backup=True),
+                CloseFailure("destination-unclosed"),
+            ),
+        ):
+            with self.assertRaisesRegex(
+                sqlite3.OperationalError, "synthetic copy failure"
+            ):
+                service._copy_sqlite_backup(
+                    self.path, unclosed, service._clock() + 120
+                )
+        diagnostics: dict[str, object] = {}
+        self.assertEqual(
+            service._cleanup_backup_temporary(
+                unclosed, diagnostics=diagnostics
+            ),
+            "failed_cleanup_unproven",
+        )
+        self.assertEqual(
+            diagnostics["failures"],
+            [
+                {
+                    "artifact_role": "reservation",
+                    "reason": "connection_retirement_unproven",
+                }
+            ],
+        )
+        self.assertTrue(unclosed.temporary_path.exists())
+
+    def test_callback_or_observation_retirement_failure_prevents_every_unlink(self) -> None:
+        service = AssetIdentitySchemaInstaller(self.config)
+        events: list[str] = []
+
+        class CallbackFailure:
+            def set_progress_handler(self, *_args):
+                events.append("progress_removal_failed")
+                raise OSError("synthetic callback removal failure")
+
+            def set_trace_callback(self, *_args):
+                events.append("trace_removed")
+
+            def close(self):
+                events.append("closed")
+
+        callback_reservation = service._reserve_backup_destination(
+            self.path, self.backups
+        )
+        callback_wal = Path(str(callback_reservation.temporary_path) + "-wal")
+        callback_wal.write_bytes(b"observed before callback failure")
+        callback_before = {
+            path: _artifact_snapshot(path)
+            for path in (callback_reservation.temporary_path, callback_wal)
+        }
+        service._close_backup_connection(
+            CallbackFailure(),
+            callback_reservation,
+            observe_temporary_sidecars=True,
+        )
+        self.assertEqual(
+            events,
+            ["progress_removal_failed", "trace_removed", "closed"],
+        )
+        self.assertEqual(
+            callback_reservation.runtime_state.connection_retirement_failures,
+            1,
+        )
+        self.assertEqual(
+            service._cleanup_backup_temporary(callback_reservation),
+            "failed_cleanup_unproven",
+        )
+        for path, snapshot in callback_before.items():
+            self.assertEqual(_artifact_snapshot(path), snapshot)
+
+        observation_reservation = service._reserve_backup_destination(
+            self.path, self.backups
+        )
+        observation_wal = Path(
+            str(observation_reservation.temporary_path) + "-wal"
+        )
+        observation_wal.write_bytes(b"observation failure")
+        observation_before = {
+            path: _artifact_snapshot(path)
+            for path in (observation_reservation.temporary_path, observation_wal)
+        }
+        class ClosedCleanly:
+            def set_progress_handler(self, *_args):
+                return None
+
+            def set_trace_callback(self, *_args):
+                return None
+
+            def close(self):
+                events.append("observation_connection_closed")
+
+        observed_connection = ClosedCleanly()
+        with patch.object(
+            service,
+            "_observe_owned_temporary_sidecars",
+            side_effect=OSError("synthetic identity capture failure"),
+        ):
+            service._close_backup_connection(
+                observed_connection,
+                observation_reservation,
+                observe_temporary_sidecars=True,
+            )
+        self.assertGreater(
+            observation_reservation.runtime_state.sidecar_observation_failures,
+            0,
+        )
+        self.assertIn("observation_connection_closed", events)
+        self.assertEqual(
+            service._cleanup_backup_temporary(observation_reservation),
+            "failed_cleanup_unproven",
+        )
+        for path, snapshot in observation_before.items():
+            self.assertEqual(_artifact_snapshot(path), snapshot)
+
+    def test_real_tracked_cursor_close_failure_is_attempted_once(self) -> None:
+        service = AssetIdentitySchemaInstaller(self.config)
+        reservation = service._reserve_backup_destination(self.path, self.backups)
+        original_connect = sqlite3.connect
+        cursor_close_calls: list[int] = []
+        connection_close_calls: list[str] = []
+
+        class CursorCloseFailure(sqlite3.Cursor):
+            def close(self):
+                cursor_close_calls.append(id(self))
+                raise OSError("synthetic cursor close failure")
+
+        class TrackedConnection(sqlite3.Connection):
+            def execute(self, sql, parameters=()):
+                cursor = self.cursor(factory=CursorCloseFailure)
+                return cursor.execute(sql, parameters)
+
+            def close(self):
+                connection_close_calls.append("attempted")
+                return super().close()
+
+        def guarded_connect(*args, **kwargs):
+            kwargs["factory"] = TrackedConnection
+            return original_connect(*args, **kwargs)
+
+        with patch.object(
+            installation_module.sqlite3,
+            "connect",
+            side_effect=guarded_connect,
+        ):
+            connection = service._backup_connection(
+                self.path,
+                "ro",
+                service._clock() + 120,
+                "cursor_close_test",
+                reservation=reservation,
+            )
+        service._close_backup_connection(connection, reservation)
+
+        state = reservation.runtime_state
+        self.assertEqual(len(cursor_close_calls), 1)
+        self.assertEqual(connection_close_calls, ["attempted"])
+        self.assertEqual(state.backup_cursors_opened, 1)
+        self.assertEqual(state.backup_cursors_retired, 0)
+        self.assertEqual(len(state.active_backup_cursors), 1)
+        self.assertEqual(state.cursor_close_failures, 1)
+        self.assertEqual(state.backup_connections_opened, 1)
+        self.assertEqual(state.backup_connections_retired, 1)
+        self.assertFalse(service._backup_retirement_is_proven(reservation))
+        self.assertEqual(
+            service._cleanup_backup_temporary(reservation),
+            "failed_cleanup_unproven",
+        )
+        self.assertTrue(reservation.temporary_path.exists())
+
+    def test_multiple_cursor_closes_callbacks_and_connection_are_independent(self) -> None:
+        service = AssetIdentitySchemaInstaller(self.config)
+        reservation = service._reserve_backup_destination(self.path, self.backups)
+        original_connect = sqlite3.connect
+        cursor_count = 0
+        events: list[str] = []
+
+        class ObservedCursor(sqlite3.Cursor):
+            fail_close = False
+
+            def close(self):
+                events.append(
+                    "cursor_close_failed" if self.fail_close else "cursor_closed"
+                )
+                if self.fail_close:
+                    raise OSError("synthetic cursor close failure")
+                return super().close()
+
+        class ObservedConnection(sqlite3.Connection):
+            def cursor(self, *args, **kwargs):
+                nonlocal cursor_count
+                kwargs["factory"] = ObservedCursor
+                cursor = super().cursor(*args, **kwargs)
+                cursor.fail_close = cursor_count == 0
+                cursor_count += 1
+                return cursor
+
+            def execute(self, sql, parameters=()):
+                return self.cursor().execute(sql, parameters)
+
+            def set_progress_handler(self, callback, every):
+                if callback is None:
+                    events.append("progress_removed")
+                return super().set_progress_handler(callback, every)
+
+            def set_trace_callback(self, callback):
+                if callback is None:
+                    events.append("trace_removed")
+                return super().set_trace_callback(callback)
+
+            def close(self):
+                events.append("connection_closed")
+                return super().close()
+
+        def guarded_connect(*args, **kwargs):
+            kwargs["factory"] = ObservedConnection
+            return original_connect(*args, **kwargs)
+
+        with patch.object(
+            installation_module.sqlite3,
+            "connect",
+            side_effect=guarded_connect,
+        ):
+            connection = service._backup_connection(
+                self.path,
+                "ro",
+                service._clock() + 120,
+                "multiple_cursor_close_test",
+                reservation=reservation,
+            )
+        connection.execute("SELECT 1").fetchone()
+        connection.cursor()
+        service._close_backup_connection(connection, reservation)
+
+        state = reservation.runtime_state
+        self.assertEqual(cursor_count, 3)
+        self.assertEqual(events.count("cursor_close_failed"), 1)
+        self.assertEqual(events.count("cursor_closed"), 2)
+        self.assertIn("progress_removed", events)
+        self.assertIn("trace_removed", events)
+        self.assertEqual(events[-1], "connection_closed")
+        self.assertEqual(state.backup_cursors_opened, 3)
+        self.assertEqual(state.backup_cursors_retired, 2)
+        self.assertEqual(len(state.active_backup_cursors), 1)
+        self.assertEqual(state.cursor_close_failures, 1)
+        self.assertEqual(state.backup_connections_retired, 1)
+        self.assertFalse(service._backup_retirement_is_proven(reservation))
+
+    def test_controlled_writer_identity_capture_cursors_are_tracked(self) -> None:
+        service = AssetIdentitySchemaInstaller(self.config)
+        reservation = service._reserve_backup_destination(self.path, self.backups)
+        connection = service._backup_connection(
+            self.path,
+            "ro",
+            service._clock() + 120,
+            "controlled_writer_cursor_test",
+            reservation=reservation,
+        )
+        opened_before_capture = reservation.runtime_state.backup_cursors_opened
+        try:
+            identity = (
+                installation_module.capture_registration_database_identity_connection(
+                    self.path,
+                    connection,
+                    deadline=service._clock() + 120,
+                    clock=service._clock,
+                    connection_progress_handler_managed=True,
+                )
+            )
+            self.assertEqual(identity["regular_file"], True)
+            self.assertGreater(
+                reservation.runtime_state.backup_cursors_opened,
+                opened_before_capture,
+            )
+        finally:
+            service._close_backup_connection(connection, reservation)
+
+        state = reservation.runtime_state
+        self.assertGreater(state.backup_cursors_opened, 1)
+        self.assertEqual(state.backup_cursors_opened, state.backup_cursors_retired)
+        self.assertEqual(len(state.active_backup_cursors), 0)
+        self.assertEqual(state.cursor_close_failures, 0)
+        self.assertTrue(service._backup_retirement_is_proven(reservation))
+        self.assertEqual(
+            service._cleanup_backup_temporary(reservation),
+            "failed_cleanup_proven",
+        )
+
+    def test_successful_backup_retires_every_tracked_cursor(self) -> None:
+        service = AssetIdentitySchemaInstaller(self.config)
+        descriptor, source, _target, facts = self._private_backup_inputs(service)
+        original_reserve = service._reserve_backup_destination
+        reservations = []
+
+        def observed_reserve(*args, **kwargs):
+            reservation = original_reserve(*args, **kwargs)
+            reservations.append(reservation)
+            return reservation
+
+        with patch.object(
+            service,
+            "_reserve_backup_destination",
+            side_effect=observed_reserve,
+        ):
+            published = service._create_verified_backup(
+                source,
+                descriptor,
+                facts,
+                deadline=service._clock() + 120,
+            )
+
+        self.assertEqual(published["backup_state"], "published_verified")
+        self.assertTrue(published["connection_retirement_proven"])
+        self.assertEqual(len(reservations), 1)
+        state = reservations[0].runtime_state
+        self.assertGreater(state.backup_cursors_opened, 0)
+        self.assertEqual(state.backup_cursors_opened, state.backup_cursors_retired)
+        self.assertEqual(len(state.active_backup_cursors), 0)
+        self.assertEqual(state.cursor_close_failures, 0)
+        self.assertTrue(service._backup_retirement_is_proven(reservations[0]))
+
+    def test_cursor_close_failure_gates_complete_success_path(self) -> None:
+        cursor_close_calls: list[int] = []
+
+        class CursorCloseFailure(sqlite3.Cursor):
+            def close(self):
+                cursor_close_calls.append(id(self))
+                raise OSError("synthetic cursor close failure")
+
+        class CursorFailureConnection(sqlite3.Connection):
+            def execute(self, sql, parameters=()):
+                cursor = self.cursor(factory=CursorCloseFailure)
+                return cursor.execute(sql, parameters)
+
+        result = self._apply_with_copy_connection_factory(
+            CursorFailureConnection
+        )
+        self.assertEqual(len(cursor_close_calls), 2)
+        self.assertEqual(
+            result["backup"]["cursor_close_failure_count"], 2
+        )
+        self.assertEqual(
+            result["backup"]["active_backup_cursor_count"], 2
+        )
+        self.assertEqual(
+            result["backup"]["temporary_cleanup"]["removed_count"], 0
+        )
+
+    def test_cursor_retirement_failure_does_not_replace_primary_copy_error(self) -> None:
+        service = AssetIdentitySchemaInstaller(self.config)
+        reservation = service._reserve_backup_destination(self.path, self.backups)
+        original_connect = sqlite3.connect
+        cursor_close_calls: list[int] = []
+
+        class CursorCloseFailure(sqlite3.Cursor):
+            def close(self):
+                cursor_close_calls.append(id(self))
+                raise OSError("synthetic cursor close failure")
+
+        class PrimaryCopyFailureConnection(sqlite3.Connection):
+            def execute(self, sql, parameters=()):
+                cursor = self.cursor(factory=CursorCloseFailure)
+                return cursor.execute(sql, parameters)
+
+            def backup(self, *_args, **_kwargs):
+                raise sqlite3.OperationalError("primary copy failure")
+
+        def guarded_connect(*args, **kwargs):
+            kwargs["factory"] = PrimaryCopyFailureConnection
+            return original_connect(*args, **kwargs)
+
+        with patch.object(
+            installation_module.sqlite3,
+            "connect",
+            side_effect=guarded_connect,
+        ), self.assertRaisesRegex(
+            sqlite3.OperationalError, "primary copy failure"
+        ):
+            service._copy_sqlite_backup(
+                self.path,
+                reservation,
+                service._clock() + 120,
+            )
+
+        self.assertEqual(len(cursor_close_calls), 2)
+        self.assertEqual(reservation.runtime_state.cursor_close_failures, 2)
+        self.assertFalse(service._backup_retirement_is_proven(reservation))
+        self.assertEqual(
+            service._cleanup_backup_temporary(reservation),
+            "failed_cleanup_unproven",
+        )
+        self.assertTrue(reservation.temporary_path.exists())
+
+    def test_two_real_progress_removal_failures_gate_complete_success_path(self) -> None:
+        removal_failures: list[str] = []
+
+        class RemovalFailureConnection(sqlite3.Connection):
+            def set_progress_handler(self, callback, every):
+                if callback is None:
+                    removal_failures.append("raised")
+                    raise OSError("synthetic progress removal failure")
+                return super().set_progress_handler(callback, every)
+
+        result = self._apply_with_copy_connection_factory(
+            RemovalFailureConnection
+        )
+        self.assertEqual(len(removal_failures), 2)
+        cleanup = result["backup"]["temporary_cleanup"]
+        self.assertEqual(cleanup["removed_count"], 0)
+        self.assertEqual(cleanup["proven_absent_count"], 0)
+
+    def test_real_connection_close_failures_gate_complete_success_path(self) -> None:
+        close_failures: list[str] = []
+
+        class CloseFailureConnection(sqlite3.Connection):
+            def close(self):
+                super().close()
+                close_failures.append("raised")
+                raise OSError("synthetic connection close failure")
+
+        result = self._apply_with_copy_connection_factory(CloseFailureConnection)
+        self.assertEqual(len(close_failures), 2)
+        self.assertEqual(
+            result["backup"]["temporary_cleanup"]["removed_count"], 0
+        )
+
+    def test_final_observation_failure_gates_complete_success_path(self) -> None:
+        service = AssetIdentitySchemaInstaller(self.config)
+        original_unlink = Path.unlink
+
+        def observed_unlink(path, *args, **kwargs):
+            return original_unlink(path, *args, **kwargs)
+
+        request = SchemaInstallationRequest(
+            self.path,
+            self.backups,
+            False,
+            None,
+            None,
+            "observation-gate-operation",
+            "observation-gate-operator",
+            "prove observation gates the success path",
+        )
+        preview = service.preview(request)
+        with patch.object(
+            service,
+            "_observe_owned_temporary_sidecars",
+            side_effect=OSError("synthetic final observation failure"),
+        ), patch.object(service, "_hash_and_fsync_backup") as hashing, patch.object(
+            service, "_stream_hash_and_seal_temporary_database"
+        ) as sealing, patch.object(
+            service, "_fsync_backup_directory"
+        ) as fsync_directory, patch.object(
+            service, "_publish_backup"
+        ) as publication, patch.object(
+            service, "_open_writer_connection"
+        ) as writer, patch.object(
+            service, "_begin_writer_transaction"
+        ) as transaction_start, patch.object(
+            installation_module, "install_asset_identity_schema_in_transaction"
+        ) as ddl, patch.object(
+            Path, "unlink", autospec=True, side_effect=observed_unlink
+        ) as unlink:
+            result = service.apply(
+                SchemaInstallationRequest(
+                    self.path,
+                    self.backups,
+                    True,
+                    preview["preview_digest"],
+                    SCHEMA_INSTALL_ACKNOWLEDGEMENT,
+                    "observation-gate-operation",
+                    "observation-gate-operator",
+                    "prove observation gates the success path",
+                )
+            )
+        hashing.assert_not_called()
+        sealing.assert_not_called()
+        fsync_directory.assert_not_called()
+        publication.assert_not_called()
+        unlink.assert_not_called()
+        writer.assert_not_called()
+        transaction_start.assert_not_called()
+        ddl.assert_not_called()
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(
+            result["failure_classification"],
+            "backup_connection_retirement_unproven",
+        )
+        self.assertEqual(result["recovery_status"], "failed_cleanup_unproven")
+        self.assertFalse(result["backup_verified"])
+        self.assertTrue(
+            any(
+                path.name.startswith(".asset_identity_v1_")
+                for path in self.backups.iterdir()
+            )
+        )
+
+    def test_forced_sidecar_cleanup_failure_preserves_primary_failure_and_redacts_public_result(self) -> None:
+        service = AssetIdentitySchemaInstaller(self.config)
+        request = SchemaInstallationRequest(
+            self.path,
+            self.backups,
+            False,
+            None,
+            None,
+            "cleanup-operation",
+            "cleanup-operator",
+            "prove cleanup failure precedence",
+        )
+        preview = service.preview(request)
+        original_unlink = Path.unlink
+
+        def fail_after_temporary_created(reservation, *_args, **_kwargs):
+            raise BackupError(
+                "backup_deadline_exceeded",
+                "logical_verification",
+                recovery_status="failed_cleanup_proven",
+            )
+
+        def fail_temporary_unlink(path: Path, *args, **kwargs):
+            if path.name.endswith(".tmp"):
+                raise PermissionError("synthetic cleanup denial")
+            return original_unlink(path, *args, **kwargs)
+
+        with patch.object(
+            service, "_verify_backup", side_effect=fail_after_temporary_created
+        ), patch.object(Path, "unlink", new=fail_temporary_unlink), patch.object(
+            service, "_open_writer_connection"
+        ) as writer, patch.object(
+            installation_module, "install_asset_identity_schema_in_transaction"
+        ) as schema_ddl:
+            result = service.apply(
+                SchemaInstallationRequest(
+                    self.path,
+                    self.backups,
+                    True,
+                    preview["preview_digest"],
+                    SCHEMA_INSTALL_ACKNOWLEDGEMENT,
+                    "cleanup-operation",
+                    "cleanup-operator",
+                    "prove cleanup failure precedence",
+                )
+            )
+
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["failure_classification"], "backup_deadline_exceeded")
+        self.assertEqual(result["recovery_status"], "failed_cleanup_unproven")
+        self.assertFalse(result["database_written"])
+        self.assertFalse(result["schema_installed"])
+        self.assertEqual(
+            result["backup"]["temporary_cleanup"]["failures"],
+            [{"artifact_role": "database", "reason": "remove_failed"}],
+        )
+        writer.assert_not_called()
+        schema_ddl.assert_not_called()
+        self._assert_public_output_redacted(
+            result,
+            str(self.path),
+            str(self.backups),
+            "cleanup-operation",
+            "cleanup-operator",
+            "prove cleanup failure precedence",
+        )
+        rendered = json.dumps(result, sort_keys=True)
+        self.assertNotIn(".asset_identity_v1_", rendered)
+        self.assertNotIn(str(self.backups), rendered)
+
     def test_publication_never_overwrites_competitor_and_cleanup_state_is_precise(self) -> None:
         service = AssetIdentitySchemaInstaller(self.config)
         _descriptor, source, _target, _facts = self._private_backup_inputs(service)
         reservation = service._reserve_backup_destination(source, self.backups)
         reservation.final_path.write_bytes(b"competitor")
         with self.assertRaises(BackupError) as collision:
-            service._publish_backup(reservation, {"sha256": "0" * 64, "size_bytes": 0, "logical_verification": {}, "directory_fsync": "unsupported"})
+            service._publish_backup(
+                reservation,
+                {
+                    "sha256": "0" * 64,
+                    "size_bytes": 0,
+                    "logical_verification": {},
+                    "directory_fsync": "unsupported",
+                },
+                service._clock() + 120,
+            )
         self.assertEqual(collision.exception.classification, "backup_destination_collision")
         self.assertEqual(reservation.final_path.read_bytes(), b"competitor")
         self.assertEqual(service._cleanup_backup_temporary(reservation), "failed_cleanup_proven")

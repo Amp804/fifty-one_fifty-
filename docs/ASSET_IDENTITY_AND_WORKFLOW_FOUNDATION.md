@@ -293,11 +293,64 @@ is left with foreign-key enforcement on. Compatible concurrent installers
 converge in DELETE and WAL journal modes. Imports, startup, health checks,
 planners, previews, and ordinary reads still never install schema.
 
-Production backup, schema migration, resumable backfill, verification, and
-rollback belong to the next separately authorized PR. The repository had no
-general migration framework, so this foundation provides one explicit
-schema-installation primitive without introducing a competing migration system
-or invoking it automatically.
+Production schema installation is available only through the explicit guarded
+installer and remains separate from the resumable UUID backfill. The repository
+has no general migration framework; this is one schema-only installation
+primitive and is never invoked automatically.
+
+The installer reserves one cryptographically nonced temporary backup basename
+in a separately classified safe directory. On a backup or verification
+failure, cleanup considers exactly four possible candidates derived without a
+directory scan or glob: that temporary database and its exact `-wal`, `-shm`,
+and `-journal` companions. Reserving the nonce and pathname proves ownership of
+the exclusively created temporary database only; it does not prove ownership
+of a sidecar that may appear later. Stable filesystem identity means the device
+and file identity plus file type, Windows attributes, and link count. It is
+deliberately distinct from complete stat evidence, which additionally binds the
+canonical path, safe-parent identity, full mode, size, highest-resolution atime,
+mtime and ctime exposed by Python, and creation/birth time where the platform
+exposes it.
+A sidecar becomes cleanup-eligible only when the installer seals that complete
+evidence after its final controlled SQLite operation while the owning connection
+is still open. Repeated live observations must retain stable identity. Close-time
+disappearance is accepted; a retained artifact must exactly match the sealed
+complete evidence after close and again immediately before pathname unlink.
+Same-inode content or metadata changes therefore block deletion.
+
+The temporary primary database remains mutable during copying and logical
+verification, so its reservation-time metadata is not treated as a final seal.
+After all controlled SQLite handles retire, streaming SHA-256, fsync, and a
+complete stat snapshot establish publication evidence. Publication revalidates
+that seal, rehashes and reseals immediately before the no-overwrite hard link,
+then validates the post-link complete evidence again before unlinking the
+temporary name. A same-inode content or metadata change blocks publication and
+unlink.
+
+One authoritative retirement outcome covers every backup connection, every
+cursor it creates (including cursors created inside database-identity capture),
+and its progress/trace callbacks. Every tracked cursor is explicitly offered one
+independent close attempt before final sidecar observation, callback retirement,
+and connection close. Retirement must be proven before hashing, fsync/final
+sealing, publication, any cleanup or temporary-name unlink, production-writer
+construction, `BEGIN IMMEDIATE`, or schema DDL. Observation, cursor close,
+callback removal, or connection-close failure is permanent for that attempt:
+all temporary artifacts are preserved, the primary failure remains primary,
+and cleanup reports `failed_cleanup_unproven`. Published backups, their
+sidecars, unobserved exact-path files, replacements, and unrelated neighbors
+are preserved. Complete removal or proven absence reports
+`failed_cleanup_proven`.
+
+Windows pathname unlink still has an unavoidable narrow race after the final
+validation. This path-based implementation does not claim handle-relative
+atomic deletion; detected ambiguity fails closed rather than eliminating that
+OS boundary.
+
+Operational evidence from the blocked 2026-08-23 production attempt showed
+that backup copying plus logical verification exceeded the explicitly bound
+120-second timeout before any schema DDL. The default remains 120 seconds. A
+future production preview must explicitly bind a separately reviewed longer
+timeout before any corresponding apply can be authorized; an apply must not
+silently widen the previewed deadline.
 
 ## Identity Versus Location
 

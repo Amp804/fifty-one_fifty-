@@ -86,20 +86,21 @@ class RegistrationDeadlineExceededError(TimeoutError):
         )
 
 
-def capture_registration_database_identity(
+def capture_registration_database_identity_connection(
     db_path: str | Path,
+    connection: sqlite3.Connection,
     *,
-    connection: sqlite3.Connection | None = None,
     include_registration_state: bool = True,
     deadline: float | None = None,
     clock: Callable[[], float] = perf_counter,
     connection_progress_handler_managed: bool = False,
 ) -> dict[str, Any]:
-    """Capture deterministic SQLite identity/readiness evidence.
+    """Capture identity evidence through one caller-owned SQLite connection.
 
     Filesystem identity is evidence about the file currently named by the path;
     schema and registration facts come from the connected SQLite database.  The
-    caller must still recheck this evidence at every write boundary.
+    caller owns connection configuration and closure and must still recheck this
+    evidence at every write boundary.
     """
 
     def check_deadline() -> None:
@@ -120,30 +121,7 @@ def capture_registration_database_identity(
             ["regular_file" if not regular_file else "sqlite_header_valid"],
         )
 
-    owned_connection = connection is None
     conn = connection
-    if conn is None:
-        uri = resolved.as_uri() + "?mode=ro"
-        remaining = None if deadline is None else deadline - clock()
-        if remaining is not None and remaining <= 0:
-            raise RegistrationDeadlineExceededError("database_identity_scan")
-        conn = sqlite3.connect(
-            uri,
-            uri=True,
-            timeout=5.0 if remaining is None else remaining,
-        )
-        conn.row_factory = sqlite3.Row
-        if deadline is not None:
-            remaining = deadline - clock()
-            if remaining <= 0:
-                conn.close()
-                raise RegistrationDeadlineExceededError(
-                    "database_identity_scan"
-                )
-            conn.execute(
-                f"PRAGMA busy_timeout={max(0, math.ceil(remaining * 1000.0))}"
-            )
-        conn.execute("PRAGMA query_only=ON")
     progress_handler_installed = False
     if deadline is not None and not connection_progress_handler_managed:
         conn.set_progress_handler(
@@ -151,8 +129,8 @@ def capture_registration_database_identity(
             1000,
         )
         progress_handler_installed = True
+    primary_error: BaseException | None = None
     try:
-        assert conn is not None
         check_deadline()
         database_rows = conn.execute("PRAGMA database_list").fetchall()
         main_paths = [
@@ -209,16 +187,24 @@ def capture_registration_database_identity(
             )
         check_deadline()
     except sqlite3.OperationalError as exc:
+        primary_error = exc
         if deadline is not None and clock() >= deadline:
-            raise RegistrationDeadlineExceededError(
+            deadline_error = RegistrationDeadlineExceededError(
                 "database_identity_scan"
-            ) from exc
+            )
+            primary_error = deadline_error
+            raise deadline_error from exc
+        raise
+    except BaseException as exc:
+        primary_error = exc
         raise
     finally:
-        if progress_handler_installed and conn is not None:
-            conn.set_progress_handler(None, 0)
-        if owned_connection and conn is not None:
-            conn.close()
+        if progress_handler_installed:
+            try:
+                conn.set_progress_handler(None, 0)
+            except BaseException:
+                if primary_error is None:
+                    raise
 
     check_deadline()
     after = os.lstat(path)
@@ -233,6 +219,76 @@ def capture_registration_database_identity(
         )
     check_deadline()
     return result
+
+
+def capture_registration_database_identity(
+    db_path: str | Path,
+    *,
+    connection: sqlite3.Connection | None = None,
+    include_registration_state: bool = True,
+    deadline: float | None = None,
+    clock: Callable[[], float] = perf_counter,
+    connection_progress_handler_managed: bool = False,
+) -> dict[str, Any]:
+    """Capture deterministic SQLite identity/readiness evidence.
+
+    Supplying ``connection`` preserves the existing caller-owned compatibility
+    path.  Otherwise this wrapper owns the read-only connection and always
+    attempts closure, even when callback retirement or scanning raises.
+    """
+
+    if connection is not None:
+        return capture_registration_database_identity_connection(
+            db_path,
+            connection,
+            include_registration_state=include_registration_state,
+            deadline=deadline,
+            clock=clock,
+            connection_progress_handler_managed=(
+                connection_progress_handler_managed
+            ),
+        )
+
+    path = Path(db_path)
+    resolved = path.resolve(strict=True)
+    remaining = None if deadline is None else deadline - clock()
+    if remaining is not None and remaining <= 0:
+        raise RegistrationDeadlineExceededError("database_identity_scan")
+    conn = sqlite3.connect(
+        resolved.as_uri() + "?mode=ro",
+        uri=True,
+        timeout=5.0 if remaining is None else remaining,
+    )
+    primary_error: BaseException | None = None
+    try:
+        conn.row_factory = sqlite3.Row
+        if deadline is not None:
+            remaining = deadline - clock()
+            if remaining <= 0:
+                raise RegistrationDeadlineExceededError(
+                    "database_identity_scan"
+                )
+            conn.execute(
+                f"PRAGMA busy_timeout={max(0, math.ceil(remaining * 1000.0))}"
+            )
+        conn.execute("PRAGMA query_only=ON")
+        return capture_registration_database_identity_connection(
+            path,
+            conn,
+            include_registration_state=include_registration_state,
+            deadline=deadline,
+            clock=clock,
+            connection_progress_handler_managed=False,
+        )
+    except BaseException as exc:
+        primary_error = exc
+        raise
+    finally:
+        try:
+            conn.close()
+        except BaseException:
+            if primary_error is None:
+                raise
 
 
 def _registration_state_facts(conn: sqlite3.Connection) -> dict[str, Any]:

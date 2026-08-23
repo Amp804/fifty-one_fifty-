@@ -7,7 +7,7 @@ the same bounded target projection as controlled registration.
 from __future__ import annotations
 
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import math
@@ -31,8 +31,9 @@ from library_manager.config import AppConfig, REPO_ROOT, load_config
 from library_manager.db.controlled_writer import (
     RegistrationDeadlineExceededError,
     capture_registration_database_identity,
+    capture_registration_database_identity_connection,
 )
-from library_manager.db.readonly import QueryTimeoutError, ReadOnlySQLite
+from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.ingestion_registration import (
     ControlledFileRegistrationService,
     _normalized_provenance,
@@ -52,6 +53,12 @@ DEFAULT_TIMEOUT_SECONDS = 120
 MAX_TIMEOUT_SECONDS = 900
 BACKUP_HASH_CHUNK_SIZE = 1024 * 1024
 BACKUP_PAGE_BATCH_SIZE = 64
+_OWNED_TEMPORARY_BACKUP_SUFFIXES = (
+    ("database", ""),
+    ("wal", "-wal"),
+    ("shm", "-shm"),
+    ("journal", "-journal"),
+)
 
 
 class SchemaInstallationError(RuntimeError):
@@ -91,14 +98,107 @@ class SchemaInstallationRequest:
 
 
 @dataclass(frozen=True)
+class _OwnedTemporaryBackupArtifact:
+    role: str
+    path: Path
+    canonical_path_key: str
+    reserved_identity: dict[str, int] | None
+    proven_absent_at_reservation: bool
+
+
+@dataclass(frozen=True)
+class _OwnedTemporarySidecarObservation:
+    role: str
+    path: Path
+    canonical_path_key: str
+    parent_identity: dict[str, int]
+    stable_filesystem_identity: dict[str, int]
+    stat_evidence: dict[str, int]
+
+
+@dataclass(frozen=True)
+class _SealedTemporaryDatabaseEvidence:
+    path: Path
+    canonical_path_key: str
+    parent_identity: dict[str, int]
+    stable_filesystem_identity: dict[str, int]
+    stat_evidence: dict[str, int]
+    sha256: str
+
+
+@dataclass
+class _BackupRuntimeState:
+    connection_retirement_failures: int = 0
+    cursor_close_failures: int = 0
+    sidecar_observation_failures: int = 0
+    backup_connections_opened: int = 0
+    backup_connections_retired: int = 0
+    active_backup_connection_ids: set[int] = field(default_factory=set)
+    backup_cursors_opened: int = 0
+    backup_cursors_retired: int = 0
+    active_backup_cursors: dict[int, tuple[int, Any | None]] = field(
+        default_factory=dict
+    )
+    temporary_database_stat_evidence: dict[str, int] | None = None
+    sidecar_observations: dict[
+        str, list[_OwnedTemporarySidecarObservation]
+    ] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class _BackupReservation:
     parent: Path
     resolved_parent: Path
     parent_identity: dict[str, int]
+    artifact_nonce: str
     temporary_path: Path
     final_path: Path
+    temporary_canonical_path_key: str
+    final_canonical_path_key: str
     temporary_identity: dict[str, int]
+    owned_temporary_artifacts: tuple[_OwnedTemporaryBackupArtifact, ...]
+    runtime_state: _BackupRuntimeState
     classification: dict[str, Any]
+
+
+class _TrackedTemporarySQLiteConnection:
+    """Private connection view that registers every cursor it creates."""
+
+    def __init__(
+        self,
+        connection: Any,
+        reservation: _BackupReservation,
+        cursor_tracker: Callable[[_BackupReservation, Any, Any], Any],
+    ) -> None:
+        self._connection = connection
+        self._reservation = reservation
+        self._cursor_tracker = cursor_tracker
+
+    def _track(self, cursor: Any) -> Any:
+        return self._cursor_tracker(self._reservation, self, cursor)
+
+    def cursor(self, *args: Any, **kwargs: Any) -> Any:
+        return self._track(self._connection.cursor(*args, **kwargs))
+
+    def execute(self, *args: Any, **kwargs: Any) -> Any:
+        return self._track(self._connection.execute(*args, **kwargs))
+
+    def executemany(self, *args: Any, **kwargs: Any) -> Any:
+        return self._track(self._connection.executemany(*args, **kwargs))
+
+    def executescript(self, *args: Any, **kwargs: Any) -> Any:
+        return self._track(self._connection.executescript(*args, **kwargs))
+
+    def backup(self, target: Any, *args: Any, **kwargs: Any) -> Any:
+        raw_target = (
+            target._connection
+            if isinstance(target, _TrackedTemporarySQLiteConnection)
+            else target
+        )
+        return self._connection.backup(raw_target, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._connection, name)
 
 
 def _canonical_sha256(value: Any) -> str:
@@ -156,6 +256,79 @@ def _object_identity(details: os.stat_result) -> dict[str, int]:
         "file_type": int(stat.S_IFMT(details.st_mode)),
         "file_attributes": int(getattr(details, "st_file_attributes", 0) or 0),
     }
+
+
+def _artifact_stat_evidence(details: os.stat_result) -> dict[str, int]:
+    """Return every reliably available stat field used to seal an artifact."""
+
+    evidence = {
+        **_object_identity(details),
+        "mode": int(details.st_mode),
+        "link_count": int(getattr(details, "st_nlink", 0) or 0),
+        "size_bytes": int(details.st_size),
+        "atime_ns": int(details.st_atime_ns),
+        "mtime_ns": int(details.st_mtime_ns),
+        "ctime_ns": int(details.st_ctime_ns),
+    }
+    birth_time_ns = getattr(details, "st_birthtime_ns", None)
+    if birth_time_ns is not None:
+        evidence["birth_time_ns"] = int(birth_time_ns)
+    elif os.name == "nt":
+        # Python 3.11 exposes Windows creation time through st_ctime_ns.
+        evidence["creation_time_ns"] = int(details.st_ctime_ns)
+    return evidence
+
+
+def _stable_artifact_filesystem_identity(
+    details: os.stat_result,
+) -> dict[str, int]:
+    """Return stable object identity, deliberately excluding mutable stat state."""
+
+    evidence = _artifact_stat_evidence(details)
+    return {
+        key: evidence[key]
+        for key in (
+            "device",
+            "inode",
+            "file_type",
+            "file_attributes",
+            "link_count",
+        )
+    }
+
+
+def _sidecar_complete_evidence_matches(
+    observation: _OwnedTemporarySidecarObservation,
+    *,
+    path: Path,
+    parent_identity: dict[str, int],
+    details: os.stat_result,
+) -> bool:
+    return (
+        observation.path == path
+        and observation.canonical_path_key == canonical_absolute_path_key(path)
+        and observation.parent_identity == parent_identity
+        and observation.stable_filesystem_identity
+        == _stable_artifact_filesystem_identity(details)
+        and observation.stat_evidence == _artifact_stat_evidence(details)
+    )
+
+
+def _database_seal_matches(
+    seal: _SealedTemporaryDatabaseEvidence,
+    *,
+    path: Path,
+    parent_identity: dict[str, int],
+    details: os.stat_result,
+) -> bool:
+    return (
+        seal.path == path
+        and seal.canonical_path_key == canonical_absolute_path_key(path)
+        and seal.parent_identity == parent_identity
+        and seal.stable_filesystem_identity
+        == _stable_artifact_filesystem_identity(details)
+        and seal.stat_evidence == _artifact_stat_evidence(details)
+    )
 
 
 def _has_reparse_component(path: Path) -> bool:
@@ -417,6 +590,21 @@ class AssetIdentitySchemaInstaller:
             return self._result(status="blocked", target_summary=registration_database_target_summary(target), preview_digest=fresh_digest, failure_classification="target_revalidation_before_writer_failed", schema_facts=facts, provenance=descriptor["provenance"], backup_created=True, backup_verified=True, backup=backup, recovery_status="backup_verified_no_database_write")
         if current_descriptor != descriptor:
             return self._result(status="blocked", target_summary=registration_database_target_summary(target_before_writer), preview_digest=fresh_digest, failure_classification="source_changed_during_backup", schema_facts=current_facts, provenance=descriptor["provenance"], backup_created=True, backup_verified=True, backup=backup, recovery_status="backup_verified_restore_requires_separate_authorization")
+        if backup.get("connection_retirement_proven") is not True:
+            return self._result(
+                status="blocked",
+                target_summary=registration_database_target_summary(
+                    target_before_writer
+                ),
+                preview_digest=fresh_digest,
+                failure_classification="backup_connection_retirement_unproven",
+                schema_facts=current_facts,
+                provenance=descriptor["provenance"],
+                backup_created=True,
+                backup_verified=False,
+                backup=backup,
+                recovery_status="failed_cleanup_unproven",
+            )
         uri = source.resolve().as_uri() + "?mode=rw"
         conn = self._open_writer_connection(
             uri, timeout=max(0.0, deadline - self._clock())
@@ -426,9 +614,13 @@ class AssetIdentitySchemaInstaller:
         commit_transaction_active: bool | None = None
         commit_recovery: dict[str, Any] | None = None
         try:
+            if backup.get("connection_retirement_proven") is not True:
+                raise SchemaInstallationError(
+                    "backup connection retirement is unproven"
+                )
             conn.set_progress_handler(lambda: 1 if self._clock() >= deadline else 0, 1_000)
             conn.execute("PRAGMA foreign_keys=ON")
-            conn.execute("BEGIN IMMEDIATE")
+            self._begin_writer_transaction(conn)
             try:
                 current, _source, current_target, current_facts = self._build_private_descriptor(
                     request, options, stage="after_begin", connection=conn
@@ -441,6 +633,16 @@ class AssetIdentitySchemaInstaller:
                 )
             if current != descriptor:
                 return self._rollback_blocked(conn, target=current_target, digest=fresh_digest, facts=current_facts, provenance=descriptor["provenance"], classification="descriptor_changed_after_begin", backup=backup)
+            if backup.get("connection_retirement_proven") is not True:
+                return self._rollback_blocked(
+                    conn,
+                    target=current_target,
+                    digest=fresh_digest,
+                    facts=current_facts,
+                    provenance=descriptor["provenance"],
+                    classification="backup_connection_retirement_unproven",
+                    backup=backup,
+                )
             installed = install_asset_identity_schema_in_transaction(conn)
             after = _schema_facts_from_connection(conn)
             try:
@@ -643,17 +845,312 @@ class AssetIdentitySchemaInstaller:
             self._check_backup_deadline(deadline, stage)
         return remaining
 
-    def _backup_connection(self, path: Path, mode: str, deadline: float, stage: str) -> sqlite3.Connection:
+    def _observe_owned_temporary_sidecars(
+        self,
+        reservation: _BackupReservation,
+    ) -> tuple[_OwnedTemporarySidecarObservation, ...]:
+        """Seal exact sidecars while the mutating SQLite connection remains open."""
+
+        sealed: list[_OwnedTemporarySidecarObservation] = []
+        try:
+            if not self._cleanup_parent_is_proven(reservation):
+                raise OSError("backup parent identity is not proven")
+            for artifact in reservation.owned_temporary_artifacts[1:]:
+                if (
+                    artifact.path.parent != reservation.parent
+                    or artifact.canonical_path_key
+                    != canonical_absolute_path_key(artifact.path)
+                ):
+                    raise OSError("temporary sidecar path evidence changed")
+                try:
+                    details = os.lstat(artifact.path)
+                except FileNotFoundError:
+                    continue
+                if (
+                    os.path.islink(artifact.path)
+                    or not stat.S_ISREG(details.st_mode)
+                    or int(getattr(details, "st_file_attributes", 0) or 0)
+                    & 0x400
+                    or int(getattr(details, "st_nlink", 0) or 0) != 1
+                    or not self._cleanup_parent_is_proven(reservation)
+                ):
+                    raise OSError("temporary sidecar identity is ambiguous")
+                observation = _OwnedTemporarySidecarObservation(
+                    role=artifact.role,
+                    path=artifact.path,
+                    canonical_path_key=artifact.canonical_path_key,
+                    parent_identity=dict(reservation.parent_identity),
+                    stable_filesystem_identity=(
+                        _stable_artifact_filesystem_identity(details)
+                    ),
+                    stat_evidence=_artifact_stat_evidence(details),
+                )
+                prior = reservation.runtime_state.sidecar_observations.setdefault(
+                    artifact.role, []
+                )
+                if any(
+                    item.stable_filesystem_identity
+                    != observation.stable_filesystem_identity
+                    or item.path != observation.path
+                    or item.canonical_path_key != observation.canonical_path_key
+                    or item.parent_identity != observation.parent_identity
+                    for item in prior
+                ):
+                    raise OSError("temporary sidecar identity changed")
+                prior.append(observation)
+                sealed.append(observation)
+            if not self._cleanup_parent_is_proven(reservation):
+                raise OSError("backup parent identity changed during observation")
+        except BaseException:
+            reservation.runtime_state.sidecar_observation_failures += 1
+            return ()
+        return tuple(sealed)
+
+    def _validate_sidecars_after_connection_close(
+        self,
+        reservation: _BackupReservation,
+        sealed: tuple[_OwnedTemporarySidecarObservation, ...],
+    ) -> None:
+        """Accept close-time disappearance; otherwise require the exact seal."""
+
+        try:
+            if not self._cleanup_parent_is_proven(reservation):
+                raise OSError("backup parent identity is not proven")
+            for observation in sealed:
+                try:
+                    details = os.lstat(observation.path)
+                except FileNotFoundError:
+                    continue
+                if (
+                    os.path.islink(observation.path)
+                    or not stat.S_ISREG(details.st_mode)
+                    or int(getattr(details, "st_file_attributes", 0) or 0)
+                    & 0x400
+                    or int(getattr(details, "st_nlink", 0) or 0) != 1
+                    or not _sidecar_complete_evidence_matches(
+                        observation,
+                        path=observation.path,
+                        parent_identity=reservation.parent_identity,
+                        details=details,
+                    )
+                ):
+                    raise OSError("temporary sidecar changed during close")
+            if not self._cleanup_parent_is_proven(reservation):
+                raise OSError("backup parent identity changed after close")
+        except BaseException:
+            reservation.runtime_state.sidecar_observation_failures += 1
+
+    def _seal_temporary_database_after_connection_close(
+        self,
+        reservation: _BackupReservation,
+    ) -> None:
+        """Capture the mutable database only after a controlled handle retires."""
+
+        try:
+            if not self._cleanup_parent_is_proven(reservation):
+                raise OSError("backup parent identity is not proven")
+            details = os.lstat(reservation.temporary_path)
+            if (
+                not stat.S_ISREG(details.st_mode)
+                or os.path.islink(reservation.temporary_path)
+                or _object_identity(details) != reservation.temporary_identity
+            ):
+                raise OSError("temporary database identity is ambiguous")
+            reservation.runtime_state.temporary_database_stat_evidence = (
+                _artifact_stat_evidence(details)
+            )
+        except BaseException:
+            reservation.runtime_state.sidecar_observation_failures += 1
+
+    @staticmethod
+    def _backup_retirement_is_proven(reservation: _BackupReservation) -> bool:
+        state = reservation.runtime_state
+        return bool(
+            state.connection_retirement_failures == 0
+            and state.cursor_close_failures == 0
+            and state.sidecar_observation_failures == 0
+            and not state.active_backup_connection_ids
+            and not state.active_backup_cursors
+            and state.backup_connections_opened
+            == state.backup_connections_retired
+            and state.backup_cursors_opened == state.backup_cursors_retired
+        )
+
+    def _require_backup_retirement_proven(
+        self,
+        reservation: _BackupReservation,
+        stage: str,
+    ) -> None:
+        if not self._backup_retirement_is_proven(reservation):
+            state = reservation.runtime_state
+            raise BackupError(
+                "backup_connection_retirement_unproven",
+                stage,
+                recovery_status="failed_cleanup_unproven",
+                evidence={
+                    "connection_retirement_failure_count": (
+                        state.connection_retirement_failures
+                    ),
+                    "cursor_close_failure_count": state.cursor_close_failures,
+                    "sidecar_observation_failure_count": (
+                        state.sidecar_observation_failures
+                    ),
+                    "backup_connection_count": state.backup_connections_opened,
+                    "retired_backup_connection_count": (
+                        state.backup_connections_retired
+                    ),
+                    "active_backup_connection_count": len(
+                        state.active_backup_connection_ids
+                    ),
+                    "backup_cursor_count": state.backup_cursors_opened,
+                    "retired_backup_cursor_count": state.backup_cursors_retired,
+                    "active_backup_cursor_count": len(
+                        state.active_backup_cursors
+                    ),
+                },
+            )
+
+    @staticmethod
+    def _register_backup_cursor(
+        reservation: _BackupReservation,
+        connection: Any,
+        cursor: Any,
+    ) -> Any:
+        state = reservation.runtime_state
+        state.backup_cursors_opened += 1
+        cursor_token = state.backup_cursors_opened
+        state.active_backup_cursors[cursor_token] = (id(connection), cursor)
+        return cursor
+
+    @staticmethod
+    def _retire_backup_cursors(
+        connection: Any,
+        reservation: _BackupReservation,
+    ) -> None:
+        """Attempt each cursor close once without short-circuiting retirement."""
+
+        state = reservation.runtime_state
+        connection_id = id(connection)
+        candidates = tuple(
+            (cursor_token, cursor)
+            for cursor_token, (owner_id, cursor) in state.active_backup_cursors.items()
+            if owner_id == connection_id and cursor is not None
+        )
+        for cursor_token, cursor in candidates:
+            try:
+                cursor.close()
+            except BaseException:
+                state.cursor_close_failures += 1
+                continue
+            current = state.active_backup_cursors.get(cursor_token)
+            if current is not None and current[0] == connection_id:
+                del state.active_backup_cursors[cursor_token]
+                state.backup_cursors_retired += 1
+
+    @staticmethod
+    def _release_failed_backup_cursor_references(
+        connection: Any,
+        reservation: _BackupReservation,
+    ) -> None:
+        """Retain unresolved cursor tokens without retaining live OS handles."""
+
+        state = reservation.runtime_state
+        connection_id = id(connection)
+        for cursor_token, (owner_id, cursor) in tuple(
+            state.active_backup_cursors.items()
+        ):
+            if owner_id == connection_id and cursor is not None:
+                state.active_backup_cursors[cursor_token] = (owner_id, None)
+
+    def _close_backup_connection(
+        self,
+        connection: Any,
+        reservation: _BackupReservation | None = None,
+        *,
+        observe_temporary_sidecars: bool = False,
+    ) -> None:
+        """Retire cursors/callbacks and close without replacing a primary error."""
+
+        if reservation is not None:
+            self._retire_backup_cursors(connection, reservation)
+        sealed: tuple[_OwnedTemporarySidecarObservation, ...] = ()
+        if observe_temporary_sidecars:
+            if reservation is not None:
+                try:
+                    sealed = self._observe_owned_temporary_sidecars(reservation)
+                except BaseException:
+                    reservation.runtime_state.sidecar_observation_failures += 1
+        progress_setter = getattr(connection, "set_progress_handler", None)
+        if progress_setter is not None:
+            try:
+                progress_setter(None, 0)
+            except BaseException:
+                if reservation is not None:
+                    reservation.runtime_state.connection_retirement_failures += 1
+        trace_setter = getattr(connection, "set_trace_callback", None)
+        if trace_setter is not None:
+            try:
+                trace_setter(None)
+            except BaseException:
+                if reservation is not None:
+                    reservation.runtime_state.connection_retirement_failures += 1
+        close_succeeded = False
+        try:
+            connection.close()
+            close_succeeded = True
+        except BaseException:
+            if reservation is not None:
+                reservation.runtime_state.connection_retirement_failures += 1
+        finally:
+            if reservation is not None and close_succeeded:
+                connection_id = id(connection)
+                if connection_id in reservation.runtime_state.active_backup_connection_ids:
+                    reservation.runtime_state.active_backup_connection_ids.remove(
+                        connection_id
+                    )
+                    reservation.runtime_state.backup_connections_retired += 1
+            if reservation is not None:
+                self._release_failed_backup_cursor_references(
+                    connection, reservation
+                )
+        if observe_temporary_sidecars and reservation is not None and sealed:
+            self._validate_sidecars_after_connection_close(reservation, sealed)
+        if observe_temporary_sidecars and reservation is not None and close_succeeded:
+            self._seal_temporary_database_after_connection_close(reservation)
+
+    def _backup_connection(
+        self,
+        path: Path,
+        mode: str,
+        deadline: float,
+        stage: str,
+        *,
+        reservation: _BackupReservation | None = None,
+        immutable: bool = False,
+    ) -> Any:
         """Open one backup handle with no wait beyond the absolute deadline."""
 
-        conn: sqlite3.Connection | None = None
+        conn: Any | None = None
         try:
             remaining = self._remaining_backup_seconds(deadline, stage)
-            conn = sqlite3.connect(
-                path.resolve().as_uri() + f"?mode={mode}",
+            uri = path.resolve().as_uri() + f"?mode={mode}"
+            if immutable:
+                uri += "&immutable=1"
+            raw_connection = sqlite3.connect(
+                uri,
                 uri=True,
                 timeout=remaining,
             )
+            if reservation is not None:
+                conn = _TrackedTemporarySQLiteConnection(
+                    raw_connection,
+                    reservation,
+                    self._register_backup_cursor,
+                )
+                reservation.runtime_state.backup_connections_opened += 1
+                reservation.runtime_state.active_backup_connection_ids.add(id(conn))
+            else:
+                conn = raw_connection
             milliseconds = max(1, math.ceil(self._remaining_backup_seconds(deadline, stage) * 1000.0))
             conn.execute(f"PRAGMA busy_timeout={milliseconds}")
             conn.set_progress_handler(
@@ -664,12 +1161,28 @@ class AssetIdentitySchemaInstaller:
             return conn
         except sqlite3.OperationalError as exc:
             if conn is not None:
-                conn.close()
+                self._close_backup_connection(
+                    conn,
+                    reservation,
+                    observe_temporary_sidecars=bool(
+                        reservation is not None
+                        and canonical_absolute_path_key(path)
+                        == reservation.temporary_canonical_path_key
+                    ),
+                )
             self._raise_backup_sqlite_error_if_expired(exc, deadline, stage)
             raise
         except BaseException:
             if conn is not None:
-                conn.close()
+                self._close_backup_connection(
+                    conn,
+                    reservation,
+                    observe_temporary_sidecars=bool(
+                        reservation is not None
+                        and canonical_absolute_path_key(path)
+                        == reservation.temporary_canonical_path_key
+                    ),
+                )
             raise
 
     def _raise_backup_sqlite_error_if_expired(
@@ -683,6 +1196,12 @@ class AssetIdentitySchemaInstaller:
             ) from exc
 
     def _revalidate_backup_reservation(self, reservation: _BackupReservation) -> None:
+        if not self._reservation_namespace_is_proven(reservation):
+            raise BackupError(
+                "backup_reservation_evidence_changed",
+                "temporary_created",
+                recovery_status="failed_cleanup_unproven",
+            )
         if _has_reparse_component(reservation.parent):
             raise BackupError("backup_parent_reparse_detected", "temporary_created", recovery_status="failed_cleanup_proven")
         if reservation.parent.resolve(strict=True) != reservation.resolved_parent:
@@ -697,6 +1216,107 @@ class AssetIdentitySchemaInstaller:
         ):
             raise BackupError("backup_temporary_replaced", "temporary_created", recovery_status="failed_cleanup_unproven")
 
+    @staticmethod
+    def _owned_temporary_paths(temporary: Path) -> tuple[tuple[str, Path], ...]:
+        return tuple(
+            (role, Path(str(temporary) + suffix))
+            for role, suffix in _OWNED_TEMPORARY_BACKUP_SUFFIXES
+        )
+
+    @staticmethod
+    def _reservation_namespace_is_proven(reservation: _BackupReservation) -> bool:
+        nonce = reservation.artifact_nonce
+        if (
+            len(nonce) != 32
+            or nonce != nonce.lower()
+            or any(character not in "0123456789abcdef" for character in nonce)
+        ):
+            return False
+        expected_parent = Path(os.path.abspath(reservation.parent))
+        expected_temporary = expected_parent / f".asset_identity_v1_{nonce}.tmp"
+        expected_final = expected_parent / f"asset_identity_v1_preinstall_{nonce}.sqlite"
+        if (
+            reservation.parent != expected_parent
+            or reservation.temporary_path != expected_temporary
+            or reservation.final_path != expected_final
+            or reservation.temporary_canonical_path_key
+            != canonical_absolute_path_key(expected_temporary)
+            or reservation.final_canonical_path_key
+            != canonical_absolute_path_key(expected_final)
+            or reservation.classification.get("lexical_absolute_parent")
+            != str(expected_parent)
+            or reservation.classification.get("canonical_parent_key")
+            != canonical_absolute_path_key(expected_parent)
+            or reservation.classification.get("resolved_parent")
+            != str(reservation.resolved_parent)
+            or reservation.classification.get("parent_filesystem_identity")
+            != reservation.parent_identity
+            or reservation.classification.get("allowed") is not True
+            or reservation.classification.get("parent_reparse_free") is not True
+            or any(
+                reservation.classification.get(key) is not False
+                for key in (
+                    "repository_overlap",
+                    "source_directory_overlap",
+                    "configured_library_overlap",
+                    "configured_database_or_sidecar_overlap",
+                )
+            )
+        ):
+            return False
+        expected_artifacts = AssetIdentitySchemaInstaller._owned_temporary_paths(
+            expected_temporary
+        )
+        if len(reservation.owned_temporary_artifacts) != len(expected_artifacts):
+            return False
+        for artifact, (role, expected_path) in zip(
+            reservation.owned_temporary_artifacts, expected_artifacts
+        ):
+            if (
+                artifact.role != role
+                or artifact.path != expected_path
+                or artifact.path.parent != expected_parent
+                or artifact.canonical_path_key
+                != canonical_absolute_path_key(expected_path)
+                or not path_is_equal_or_beneath(expected_path, expected_parent)
+                or canonical_absolute_path_key(expected_path)
+                in {
+                    reservation.final_canonical_path_key,
+                    canonical_absolute_path_key(expected_parent),
+                }
+            ):
+                return False
+            if role == "database":
+                if (
+                    artifact.reserved_identity != reservation.temporary_identity
+                    or artifact.proven_absent_at_reservation
+                ):
+                    return False
+            elif artifact.reserved_identity is not None or not artifact.proven_absent_at_reservation:
+                return False
+        return True
+
+    @staticmethod
+    def _cleanup_parent_is_proven(reservation: _BackupReservation) -> bool:
+        try:
+            if not AssetIdentitySchemaInstaller._reservation_namespace_is_proven(
+                reservation
+            ):
+                return False
+            if _has_reparse_component(reservation.parent):
+                return False
+            if reservation.parent.resolve(strict=True) != reservation.resolved_parent:
+                return False
+            details = os.lstat(reservation.parent)
+            return (
+                stat.S_ISDIR(details.st_mode)
+                and _object_identity(details) == reservation.parent_identity
+                and canonical_absolute_path_key(reservation.parent)
+                == reservation.classification["canonical_parent_key"]
+            )
+        except (OSError, KeyError, ValueError):
+            return False
+
     def _reserve_backup_destination(self, source: Path, directory: Path) -> _BackupReservation:
         classification = _safe_backup_directory(source, directory, self.config)
         parent = Path(classification["lexical_absolute_parent"])
@@ -707,7 +1327,10 @@ class AssetIdentitySchemaInstaller:
             artifact_nonce = secrets.token_hex(16)
             temporary = parent / f".asset_identity_v1_{artifact_nonce}.tmp"
             final = parent / f"asset_identity_v1_preinstall_{artifact_nonce}.sqlite"
-            if os.path.lexists(final) or os.path.lexists(temporary):
+            owned_paths = self._owned_temporary_paths(temporary)
+            if os.path.lexists(final) or any(
+                os.path.lexists(path) for _role, path in owned_paths
+            ):
                 continue
             flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | int(getattr(os, "O_BINARY", 0) or 0)
             flags |= int(getattr(os, "O_NOFOLLOW", 0) or 0)
@@ -716,15 +1339,38 @@ class AssetIdentitySchemaInstaller:
             except FileExistsError:
                 continue
             else:
+                temporary_identity = _object_identity(os.fstat(descriptor))
                 os.close(descriptor)
             try:
                 reservation = _BackupReservation(
                     parent=parent,
                     resolved_parent=resolved_parent,
                     parent_identity=parent_identity,
+                    artifact_nonce=artifact_nonce,
                     temporary_path=temporary,
                     final_path=final,
-                    temporary_identity=_object_identity(os.lstat(temporary)),
+                    temporary_canonical_path_key=canonical_absolute_path_key(temporary),
+                    final_canonical_path_key=canonical_absolute_path_key(final),
+                    temporary_identity=temporary_identity,
+                    owned_temporary_artifacts=tuple(
+                        _OwnedTemporaryBackupArtifact(
+                            role=role,
+                            path=path,
+                            canonical_path_key=canonical_absolute_path_key(path),
+                            reserved_identity=(
+                                temporary_identity
+                                if role == "database"
+                                else None
+                            ),
+                            proven_absent_at_reservation=role != "database",
+                        )
+                        for role, path in owned_paths
+                    ),
+                    runtime_state=_BackupRuntimeState(
+                        temporary_database_stat_evidence=(
+                            _artifact_stat_evidence(os.lstat(temporary))
+                        )
+                    ),
                     classification=classification,
                 )
                 self._revalidate_backup_reservation(reservation)
@@ -734,34 +1380,208 @@ class AssetIdentitySchemaInstaller:
                 raise
         raise BackupError("backup_name_reservation_exhausted", "not_started", recovery_status="failed_cleanup_proven")
 
-    def _cleanup_backup_temporary(self, reservation: _BackupReservation | None) -> str:
-        if reservation is None:
-            return "failed_cleanup_proven"
-        try:
-            if (
-                os.path.lexists(reservation.temporary_path)
-                and _object_identity(os.lstat(reservation.temporary_path)) == reservation.temporary_identity
+    def _cleanup_backup_temporary(
+        self,
+        reservation: _BackupReservation | None,
+        *,
+        diagnostics: dict[str, Any] | None = None,
+    ) -> str:
+        """Remove only containment- and ownership-proven temporary artifacts."""
+
+        cleanup_evidence: dict[str, Any] = {
+            "cleanup_version": "asset-identity-backup-temporary-cleanup.v1",
+            "candidate_count": len(_OWNED_TEMPORARY_BACKUP_SUFFIXES),
+            "removed_roles": [],
+            "proven_absent_roles": [],
+            "failures": [],
+            "diagnostics_truncated": False,
+        }
+
+        def fail(role: str, reason: str) -> None:
+            if len(cleanup_evidence["failures"]) < len(
+                _OWNED_TEMPORARY_BACKUP_SUFFIXES
             ):
-                reservation.temporary_path.unlink()
-                return "failed_cleanup_proven"
-            return "failed_cleanup_unproven"
-        except OSError:
-            return "failed_cleanup_unproven"
+                cleanup_evidence["failures"].append(
+                    {"artifact_role": role, "reason": reason}
+                )
+            else:
+                cleanup_evidence["diagnostics_truncated"] = True
+
+        try:
+            if reservation is None:
+                cleanup_evidence["candidate_count"] = 0
+            elif not self._backup_retirement_is_proven(reservation):
+                if reservation.runtime_state.sidecar_observation_failures:
+                    fail("reservation", "sidecar_observation_unproven")
+                else:
+                    fail("reservation", "connection_retirement_unproven")
+            elif not self._cleanup_parent_is_proven(reservation):
+                fail("reservation", "parent_or_namespace_evidence_unproven")
+            else:
+                published_identity_present = False
+                if os.path.lexists(reservation.final_path) and os.path.lexists(
+                    reservation.temporary_path
+                ):
+                    try:
+                        published_identity_present = (
+                            _object_identity(os.lstat(reservation.final_path))
+                            == reservation.temporary_identity
+                        )
+                    except OSError:
+                        fail("reservation", "published_identity_check_failed")
+                        published_identity_present = True
+                if published_identity_present:
+                    fail("reservation", "published_backup_identity_present")
+                elif not cleanup_evidence["failures"]:
+                    # Sidecars are removed before the database.  Every candidate
+                    # is a direct child derived from the exact reserved nonce;
+                    # no directory scan or glob participates.
+                    artifacts = tuple(reservation.owned_temporary_artifacts[1:]) + (
+                        reservation.owned_temporary_artifacts[0],
+                    )
+                    for artifact in artifacts:
+                        try:
+                            details = os.lstat(artifact.path)
+                        except FileNotFoundError:
+                            cleanup_evidence["proven_absent_roles"].append(
+                                artifact.role
+                            )
+                            continue
+                        except OSError:
+                            fail(artifact.role, "identity_read_failed")
+                            continue
+                        if (
+                            os.path.islink(artifact.path)
+                            or not stat.S_ISREG(details.st_mode)
+                            or int(getattr(details, "st_file_attributes", 0) or 0)
+                            & 0x400
+                            or int(getattr(details, "st_nlink", 0) or 0) != 1
+                        ):
+                            fail(artifact.role, "artifact_identity_ambiguous")
+                            continue
+                        if artifact.role == "database":
+                            observed_identity = _artifact_stat_evidence(details)
+                            expected_identity = (
+                                reservation.runtime_state.temporary_database_stat_evidence
+                            )
+                            if (
+                                expected_identity is None
+                                or artifact.reserved_identity
+                                != _object_identity(details)
+                                or observed_identity != expected_identity
+                            ):
+                                fail(artifact.role, "owned_identity_mismatch")
+                                continue
+                        else:
+                            observations = reservation.runtime_state.sidecar_observations.get(
+                                artifact.role, []
+                            )
+                            if not observations:
+                                fail(artifact.role, "ownership_not_observed")
+                                continue
+                            sealed_observation = observations[-1]
+                            if not _sidecar_complete_evidence_matches(
+                                sealed_observation,
+                                path=artifact.path,
+                                parent_identity=reservation.parent_identity,
+                                details=details,
+                            ):
+                                fail(artifact.role, "owned_identity_mismatch")
+                                continue
+                            observed_identity = _artifact_stat_evidence(details)
+                        if (
+                            not self._cleanup_parent_is_proven(reservation)
+                            or artifact.path.parent != reservation.parent
+                            or canonical_absolute_path_key(artifact.path)
+                            != artifact.canonical_path_key
+                        ):
+                            fail(artifact.role, "containment_revalidation_failed")
+                            continue
+                        try:
+                            current = os.lstat(artifact.path)
+                            current_identity = _artifact_stat_evidence(current)
+                            if current_identity != observed_identity:
+                                fail(artifact.role, "identity_changed_before_remove")
+                                continue
+                            artifact.path.unlink()
+                        except OSError:
+                            fail(artifact.role, "remove_failed")
+                            continue
+                        if os.path.lexists(artifact.path):
+                            fail(artifact.role, "removal_not_proven")
+                        else:
+                            cleanup_evidence["removed_roles"].append(artifact.role)
+        except BaseException:
+            fail("cleanup", "cleanup_internal_failure")
+
+        status = (
+            "failed_cleanup_proven"
+            if not cleanup_evidence["failures"]
+            else "failed_cleanup_unproven"
+        )
+        cleanup_evidence["status"] = status
+        cleanup_evidence["removed_count"] = len(cleanup_evidence["removed_roles"])
+        cleanup_evidence["proven_absent_count"] = len(
+            cleanup_evidence["proven_absent_roles"]
+        )
+        cleanup_evidence["failure_count"] = len(cleanup_evidence["failures"])
+        if diagnostics is not None:
+            diagnostics.update(cleanup_evidence)
+        return status
 
     @staticmethod
     def _read_hash_chunk(descriptor: int, size: int) -> bytes:
         return os.read(descriptor, size)
 
+    def _capture_backup_source_identity(
+        self,
+        source: Path,
+        reservation: _BackupReservation,
+        deadline: float,
+    ) -> dict[str, Any]:
+        """Capture source identity through the same tracked retirement state."""
+
+        connection = self._backup_connection(
+            source,
+            "ro",
+            deadline,
+            "source_identity",
+            reservation=reservation,
+        )
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            identity = capture_registration_database_identity_connection(
+                source,
+                connection,
+                deadline=deadline,
+                clock=self._clock,
+                connection_progress_handler_managed=True,
+            )
+        finally:
+            self._close_backup_connection(connection, reservation)
+        self._require_backup_retirement_proven(reservation, "source_identity")
+        return identity
+
     def _copy_sqlite_backup(self, source: Path, reservation: _BackupReservation, deadline: float) -> None:
         self._check_backup_deadline(deadline, "temporary_created")
         self._revalidate_backup_reservation(reservation)
-        source_conn: sqlite3.Connection | None = None
-        destination_conn: sqlite3.Connection | None = None
+        source_conn: Any | None = None
+        destination_conn: Any | None = None
         callback_count = 0
         try:
-            source_conn = self._backup_connection(source, "ro", deadline, "copying")
+            source_conn = self._backup_connection(
+                source,
+                "ro",
+                deadline,
+                "copying",
+                reservation=reservation,
+            )
             destination_conn = self._backup_connection(
-                reservation.temporary_path, "rw", deadline, "copying"
+                reservation.temporary_path,
+                "rw",
+                deadline,
+                "copying",
+                reservation=reservation,
             )
             if _object_identity(os.lstat(reservation.temporary_path)) != reservation.temporary_identity:
                 raise BackupError("backup_temporary_replaced", "temporary_created", recovery_status="failed_cleanup_unproven")
@@ -786,17 +1606,14 @@ class AssetIdentitySchemaInstaller:
             raise
         finally:
             if destination_conn is not None:
-                try:
-                    destination_conn.set_progress_handler(None, 0)
-                except BaseException:
-                    pass
-                destination_conn.close()
+                self._close_backup_connection(
+                    destination_conn,
+                    reservation,
+                    observe_temporary_sidecars=True,
+                )
             if source_conn is not None:
-                try:
-                    source_conn.set_progress_handler(None, 0)
-                except BaseException:
-                    pass
-                source_conn.close()
+                self._close_backup_connection(source_conn, reservation)
+        self._require_backup_retirement_proven(reservation, "copying")
 
     def _verify_backup(self, reservation: _BackupReservation, descriptor: dict[str, Any], facts: dict[str, Any], deadline: float) -> dict[str, Any]:
         self._check_backup_deadline(deadline, "logical_verification")
@@ -813,73 +1630,98 @@ class AssetIdentitySchemaInstaller:
         if header != b"SQLite format 3\x00":
             raise BackupError("backup_header_invalid", "copied", recovery_status="failed_cleanup_proven")
         check = self._backup_connection(
-            reservation.temporary_path, "ro", deadline, "logical_verification"
+            reservation.temporary_path,
+            "ro",
+            deadline,
+            "logical_verification",
+            reservation=reservation,
+            immutable=(
+                str(
+                    descriptor["database_identity"]["schema_facts"][
+                        "journal_mode"
+                    ]
+                ).lower()
+                == "wal"
+            ),
         )
+        backup_identity: dict[str, Any] | None = None
+        backup_facts: dict[str, Any] | None = None
         try:
             check.execute("PRAGMA query_only=ON")
             if check.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                 raise BackupError("backup_integrity_failed", "copied", recovery_status="failed_cleanup_proven")
-        except sqlite3.OperationalError as exc:
-            self._raise_backup_sqlite_error_if_expired(
-                exc, deadline, "logical_verification"
-            )
-            raise
-        finally:
-            check.set_progress_handler(None, 0)
-            check.close()
-        self._check_backup_deadline(deadline, "logical_verification")
-        try:
-            backup_identity = capture_registration_database_identity(
+            backup_identity = capture_registration_database_identity_connection(
                 reservation.temporary_path,
+                check,
                 deadline=deadline,
                 clock=self._clock,
+                connection_progress_handler_managed=True,
             )
+            backup_facts = _schema_facts_from_connection(check)
         except RegistrationDeadlineExceededError as exc:
             raise BackupError(
                 "backup_deadline_exceeded",
                 "logical_verification",
                 recovery_status="failed_cleanup_proven",
             ) from exc
-        self._check_backup_deadline(deadline, "logical_verification")
-        remaining_ms = max(
-            1, math.ceil(self._remaining_backup_seconds(deadline, "logical_verification") * 1000.0)
-        )
-        try:
-            backup_plan = plan_asset_identity_backfill(
-                ReadOnlySQLite(
-                    reservation.temporary_path,
-                    query_timeout_ms=remaining_ms,
-                    operation_deadline=time.monotonic() + (remaining_ms / 1000.0),
-                )
+        except sqlite3.OperationalError as exc:
+            self._raise_backup_sqlite_error_if_expired(
+                exc, deadline, "logical_verification"
             )
-        except QueryTimeoutError as exc:
-            if self._clock() >= deadline:
-                raise BackupError(
-                    "backup_deadline_exceeded",
-                    "logical_verification",
-                    recovery_status="failed_cleanup_proven",
-                ) from exc
             raise
+        finally:
+            self._close_backup_connection(
+                check,
+                reservation,
+                observe_temporary_sidecars=True,
+            )
+        self._require_backup_retirement_proven(
+            reservation, "logical_verification"
+        )
         self._check_backup_deadline(deadline, "logical_verification")
+        if backup_identity is None or backup_facts is None:
+            raise BackupError(
+                "backup_logical_verification_failed",
+                "copied",
+                recovery_status="failed_cleanup_proven",
+            )
         expected_identity = descriptor["database_identity"]
         if (
             backup_identity["schema_fingerprint"] != expected_identity["schema_fingerprint"]
             or backup_identity["registration_state_facts"] != expected_identity["registration_state_facts"]
-            or backup_plan["schema_status"] != facts["schema_status"]
-            or backup_plan["total_registered_records"] != facts["files_rows"]
-            or backup_plan["identity_row_count"] != facts["identity_rows"]
+            or backup_facts["schema_status"] != facts["schema_status"]
+            or backup_facts["files_rows"] != facts["files_rows"]
+            or backup_facts["identity_rows"] != facts["identity_rows"]
         ):
             raise BackupError("backup_logical_verification_failed", "copied", recovery_status="failed_cleanup_proven")
         # Ensure it remains independently reopenable after all prior handles close.
         reopen = self._backup_connection(
-            reservation.temporary_path, "ro", deadline, "reopen_verification"
+            reservation.temporary_path,
+            "ro",
+            deadline,
+            "reopen_verification",
+            reservation=reservation,
+            immutable=(
+                str(
+                    descriptor["database_identity"]["schema_facts"][
+                        "journal_mode"
+                    ]
+                ).lower()
+                == "wal"
+            ),
         )
         try:
             reopen.execute("SELECT 1").fetchone()
             self._check_backup_deadline(deadline, "reopen_verification")
         finally:
-            reopen.set_progress_handler(None, 0)
-            reopen.close()
+            self._close_backup_connection(
+                reopen,
+                reservation,
+                observe_temporary_sidecars=True,
+            )
+        self._require_backup_retirement_proven(
+            reservation, "reopen_verification"
+        )
         self._check_backup_deadline(deadline, "logical_verification")
         return {
             "sqlite_header_valid": True,
@@ -892,37 +1734,99 @@ class AssetIdentitySchemaInstaller:
             "reopen_verified": True,
         }
 
-    def _hash_and_fsync_backup(self, reservation: _BackupReservation, deadline: float) -> dict[str, Any]:
+    def _stream_hash_and_seal_temporary_database(
+        self,
+        reservation: _BackupReservation,
+        deadline: float,
+        *,
+        stage: str,
+        fsync_file: bool,
+    ) -> tuple[_SealedTemporaryDatabaseEvidence, int, int]:
+        self._require_backup_retirement_proven(reservation, stage)
         self._revalidate_backup_reservation(reservation)
         # Windows requires a writable descriptor for fsync even though this
         # method never writes through it.
-        flags = os.O_RDWR | int(getattr(os, "O_BINARY", 0) or 0)
+        flags = (os.O_RDWR if fsync_file else os.O_RDONLY) | int(
+            getattr(os, "O_BINARY", 0) or 0
+        )
         flags |= int(getattr(os, "O_NOFOLLOW", 0) or 0)
         descriptor = os.open(reservation.temporary_path, flags)
         try:
             if _object_identity(os.fstat(descriptor)) != reservation.temporary_identity:
-                raise BackupError("backup_temporary_replaced", "logically_verified", recovery_status="failed_cleanup_unproven")
+                raise BackupError(
+                    "backup_temporary_replaced",
+                    stage,
+                    recovery_status="failed_cleanup_unproven",
+                )
             expected_size = int(os.fstat(descriptor).st_size)
             digest = hashlib.sha256()
             total = 0
             chunks = 0
             while True:
-                self._check_backup_deadline(deadline, "hashing")
+                self._check_backup_deadline(deadline, stage)
                 chunk = self._read_hash_chunk(descriptor, self._hash_chunk_size)
                 if not chunk:
                     break
                 digest.update(chunk)
                 total += len(chunk)
                 chunks += 1
-                self._check_backup_deadline(deadline, "hashing")
+                self._check_backup_deadline(deadline, stage)
             if total != expected_size or int(os.fstat(descriptor).st_size) != expected_size:
-                raise BackupError("backup_size_changed_during_hash", "logically_verified", recovery_status="failed_cleanup_proven")
-            os.fsync(descriptor)
+                raise BackupError(
+                    "backup_size_changed_during_hash",
+                    stage,
+                    recovery_status="failed_cleanup_unproven",
+                )
+            if fsync_file:
+                os.fsync(descriptor)
+            final_details = os.fstat(descriptor)
+            seal = _SealedTemporaryDatabaseEvidence(
+                path=reservation.temporary_path,
+                canonical_path_key=reservation.temporary_canonical_path_key,
+                parent_identity=dict(reservation.parent_identity),
+                stable_filesystem_identity=(
+                    _stable_artifact_filesystem_identity(final_details)
+                ),
+                stat_evidence=_artifact_stat_evidence(final_details),
+                sha256=digest.hexdigest(),
+            )
         finally:
             os.close(descriptor)
+        self._require_backup_retirement_proven(reservation, stage)
         self._revalidate_backup_reservation(reservation)
+        current = os.lstat(reservation.temporary_path)
+        if not _database_seal_matches(
+            seal,
+            path=reservation.temporary_path,
+            parent_identity=reservation.parent_identity,
+            details=current,
+        ):
+            raise BackupError(
+                "backup_temporary_seal_mismatch",
+                stage,
+                recovery_status="failed_cleanup_unproven",
+            )
+        reservation.runtime_state.temporary_database_stat_evidence = dict(
+            seal.stat_evidence
+        )
+        return seal, total, chunks
+
+    def _hash_and_fsync_backup(self, reservation: _BackupReservation, deadline: float) -> dict[str, Any]:
+        seal, total, chunks = self._stream_hash_and_seal_temporary_database(
+            reservation,
+            deadline,
+            stage="hashing",
+            fsync_file=True,
+        )
+        self._require_backup_retirement_proven(reservation, "hashing")
         directory_fsync = self._fsync_backup_directory(reservation.parent)
-        return {"sha256": digest.hexdigest(), "size_bytes": total, "hash_chunks": chunks, "directory_fsync": directory_fsync}
+        return {
+            "sha256": seal.sha256,
+            "size_bytes": total,
+            "hash_chunks": chunks,
+            "directory_fsync": directory_fsync,
+            "publication_seal": seal,
+        }
 
     @staticmethod
     def _fsync_backup_directory(parent: Path) -> str:
@@ -936,18 +1840,98 @@ class AssetIdentitySchemaInstaller:
         except OSError:
             return "unsupported"
 
-    def _publish_backup(self, reservation: _BackupReservation, hash_evidence: dict[str, Any]) -> dict[str, Any]:
+    def _publish_backup(
+        self,
+        reservation: _BackupReservation,
+        hash_evidence: dict[str, Any],
+        deadline: float,
+    ) -> dict[str, Any]:
+        self._require_backup_retirement_proven(reservation, "publication")
         self._revalidate_backup_reservation(reservation)
+        expected_seal = hash_evidence.get("publication_seal")
+        if not isinstance(expected_seal, _SealedTemporaryDatabaseEvidence):
+            raise BackupError(
+                "backup_publication_seal_missing",
+                "hashed",
+                recovery_status="failed_cleanup_unproven",
+            )
+        current = os.lstat(reservation.temporary_path)
+        if not _database_seal_matches(
+            expected_seal,
+            path=reservation.temporary_path,
+            parent_identity=reservation.parent_identity,
+            details=current,
+        ):
+            raise BackupError(
+                "backup_publication_seal_mismatch",
+                "hashed",
+                recovery_status="failed_cleanup_unproven",
+            )
+        # Rehash immediately before publication.  The resulting complete stat
+        # snapshot is the final seal, so atime changes caused by this read are
+        # captured rather than ignored.
+        final_seal, final_size, _chunks = (
+            self._stream_hash_and_seal_temporary_database(
+                reservation,
+                deadline,
+                stage="publication_sealing",
+                fsync_file=False,
+            )
+        )
+        if (
+            final_seal.sha256 != hash_evidence.get("sha256")
+            or final_size != hash_evidence.get("size_bytes")
+        ):
+            raise BackupError(
+                "backup_publication_hash_mismatch",
+                "hashed",
+                recovery_status="failed_cleanup_unproven",
+            )
+        self._require_backup_retirement_proven(reservation, "publication")
+        current = os.lstat(reservation.temporary_path)
+        if not _database_seal_matches(
+            final_seal,
+            path=reservation.temporary_path,
+            parent_identity=reservation.parent_identity,
+            details=current,
+        ):
+            raise BackupError(
+                "backup_publication_seal_mismatch",
+                "hashed",
+                recovery_status="failed_cleanup_unproven",
+            )
         try:
             os.link(reservation.temporary_path, reservation.final_path, follow_symlinks=False)
         except FileExistsError as exc:
             raise BackupError("backup_destination_collision", "hashed", recovery_status="failed_cleanup_proven") from exc
         except OSError as exc:
             raise BackupError("backup_publication_failed", "hashed", recovery_status="failed_cleanup_proven") from exc
-        final_identity = _object_identity(os.lstat(reservation.final_path))
-        if final_identity != reservation.temporary_identity:
+        temporary_after_link = os.lstat(reservation.temporary_path)
+        final_after_link = os.lstat(reservation.final_path)
+        if (
+            _object_identity(temporary_after_link) != reservation.temporary_identity
+            or _object_identity(final_after_link) != reservation.temporary_identity
+            or _artifact_stat_evidence(temporary_after_link)
+            != _artifact_stat_evidence(final_after_link)
+        ):
             raise BackupError("backup_published_identity_mismatch", "hashed", recovery_status="failed_cleanup_unproven")
+        post_link_temporary_evidence = _artifact_stat_evidence(
+            temporary_after_link
+        )
+        post_link_final_evidence = _artifact_stat_evidence(final_after_link)
         directory_fsync = self._fsync_backup_directory(reservation.parent)
+        self._require_backup_retirement_proven(reservation, "publication_unlink")
+        if (
+            _artifact_stat_evidence(os.lstat(reservation.temporary_path))
+            != post_link_temporary_evidence
+            or _artifact_stat_evidence(os.lstat(reservation.final_path))
+            != post_link_final_evidence
+        ):
+            raise BackupError(
+                "backup_published_evidence_changed",
+                "hashed",
+                recovery_status="failed_cleanup_unproven",
+            )
         try:
             reservation.temporary_path.unlink()
         except OSError:
@@ -961,6 +1945,7 @@ class AssetIdentitySchemaInstaller:
             "size_bytes": hash_evidence["size_bytes"],
             "logical_verification": hash_evidence["logical_verification"],
             "directory_fsync": directory_fsync,
+            "connection_retirement_proven": True,
         }
 
     def _create_verified_backup(self, source: Path, descriptor: dict[str, Any], facts: dict[str, Any], *, deadline: float) -> dict[str, Any]:
@@ -971,8 +1956,8 @@ class AssetIdentitySchemaInstaller:
             reservation = self._reserve_backup_destination(source, directory)
             state = "temporary_created"
             try:
-                source_identity = capture_registration_database_identity(
-                    source, deadline=deadline, clock=self._clock
+                source_identity = self._capture_backup_source_identity(
+                    source, reservation, deadline
                 )
             except RegistrationDeadlineExceededError as exc:
                 raise BackupError(
@@ -991,15 +1976,30 @@ class AssetIdentitySchemaInstaller:
             hashed = self._hash_and_fsync_backup(reservation, deadline)
             hashed["logical_verification"] = logical
             state = "hashed"
-            return self._publish_backup(reservation, hashed)
+            return self._publish_backup(reservation, hashed, deadline)
         except BackupError as exc:
-            cleanup = self._cleanup_backup_temporary(reservation)
+            cleanup_evidence: dict[str, Any] = {}
+            cleanup = self._cleanup_backup_temporary(
+                reservation, diagnostics=cleanup_evidence
+            )
             evidence = dict(exc.evidence)
             evidence.setdefault("backup_state", state)
+            evidence["temporary_cleanup"] = cleanup_evidence
             raise BackupError(exc.classification, state, recovery_status=cleanup, evidence=evidence) from exc
         except BaseException as exc:
-            cleanup = self._cleanup_backup_temporary(reservation)
-            raise BackupError("backup_failed", state, recovery_status=cleanup) from exc
+            cleanup_evidence = {}
+            cleanup = self._cleanup_backup_temporary(
+                reservation, diagnostics=cleanup_evidence
+            )
+            raise BackupError(
+                "backup_failed",
+                state,
+                recovery_status=cleanup,
+                evidence={
+                    "backup_state": state,
+                    "temporary_cleanup": cleanup_evidence,
+                },
+            ) from exc
 
     def _rollback_blocked(self, conn: sqlite3.Connection, *, target: dict[str, Any], digest: str, facts: dict[str, Any], provenance: dict[str, Any], classification: str, backup: dict[str, Any]) -> dict[str, Any]:
         conn.rollback()
@@ -1010,6 +2010,12 @@ class AssetIdentitySchemaInstaller:
         """Small controlled seam for no-touch authorization regressions."""
 
         return sqlite3.connect(uri, uri=True, timeout=timeout)
+
+    @staticmethod
+    def _begin_writer_transaction(conn: sqlite3.Connection) -> None:
+        """Execute the production writer transaction boundary."""
+
+        conn.execute("BEGIN IMMEDIATE")
 
     @staticmethod
     def _commit_writer(conn: sqlite3.Connection) -> None:
