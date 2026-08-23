@@ -186,6 +186,10 @@ def capture_registration_database_identity(
             "user_version": int(conn.execute("PRAGMA user_version").fetchone()[0]),
             "application_id": int(conn.execute("PRAGMA application_id").fetchone()[0]),
             "page_size": int(conn.execute("PRAGMA page_size").fetchone()[0]),
+            # This is read from the same SQLite snapshot as the schema and
+            # registration counts, so a WAL-backed reader binds the state it
+            # can actually observe rather than only main-file bytes.
+            "journal_mode": str(conn.execute("PRAGMA journal_mode").fetchone()[0]),
             "schema_object_count": len(schema_payload),
         }
         result: dict[str, Any] = {

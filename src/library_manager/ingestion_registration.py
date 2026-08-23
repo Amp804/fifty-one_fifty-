@@ -3354,9 +3354,15 @@ def _registration_database_path_evidence(path: str | Path) -> dict[str, Any]:
     }
 
 
-def _public_database_target_summary(
+def registration_database_target_summary(
     target: dict[str, Any],
 ) -> dict[str, Any]:
+    """Return the bounded, path-free public target classification.
+
+    This is intentionally shared by every guarded writer.  The classifier
+    contains private path and filesystem evidence needed for revalidation;
+    callers presenting an operator-facing result must use this projection.
+    """
     return {
         "classification_version": target["classification_version"],
         "requested_profile": target["requested_profile"],
@@ -3365,6 +3371,14 @@ def _public_database_target_summary(
         "profile_database_match": target["profile_database_match"],
         "match_basis": target["match_basis"],
     }
+
+
+def _public_database_target_summary(
+    target: dict[str, Any],
+) -> dict[str, Any]:
+    """Backward-compatible private spelling for existing registration code."""
+
+    return registration_database_target_summary(target)
 
 
 def _strict_bool(value: Any, field_name: str) -> bool:

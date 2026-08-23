@@ -9,6 +9,8 @@ decoded-pixel, derivative-family, person, or dataset-membership identity.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
+import json
 from pathlib import Path
 import re
 import sqlite3
@@ -588,6 +590,32 @@ ASSET_IDENTITY_SCHEMA_SQL = ";\n".join(
     )
 ) + ";\n"
 
+
+def asset_identity_schema_definition_fingerprint() -> str:
+    """Return the deterministic fingerprint of the complete v1 DDL contract.
+
+    Guarded installers bind this value into their authorization preview rather
+    than authorizing object names alone.  Keep this beside the canonical DDL so
+    an installer cannot silently grow a second schema definition.
+    """
+
+    definition = {
+        "label": ASSET_IDENTITY_SCHEMA_LABEL,
+        "version": ASSET_IDENTITY_SCHEMA_VERSION,
+        "canonical_schema_sql": ASSET_IDENTITY_SCHEMA_SQL,
+        "expected_objects": list(_EXPECTED_OBJECT_NAMES),
+        "active_columns": list(_EXPECTED_ACTIVE_COLUMNS),
+        "retirement_columns": list(_EXPECTED_RETIREMENT_COLUMNS),
+    }
+    serialized = json.dumps(
+        definition,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(serialized).hexdigest()
+
 _EXPECTED_ACTIVE_COLUMNS = (
     ("file_id", "INTEGER", 0, None, 1, 0),
     ("asset_id", "TEXT", 1, None, 0, 0),
@@ -690,6 +718,33 @@ def validate_retirement_reason(value: Any) -> str:
     return value
 
 
+def install_asset_identity_schema_in_transaction(
+    conn: sqlite3.Connection,
+) -> dict[str, Any]:
+    """Install only canonical DDL inside an already-owned transaction.
+
+    The caller owns BEGIN, validation boundaries, and COMMIT/ROLLBACK.
+    """
+    if not conn.in_transaction:
+        raise RuntimeError("asset identity schema installation requires an active transaction")
+    existing = inspect_asset_identity_schema_connection(conn)
+    if existing["schema_ready"]:
+        return existing
+    if existing["schema_status"] != "absent":
+        raise RuntimeError(
+            "asset identity schema is not absent or ready; "
+            f"status={existing['schema_status']}; an explicit reviewed migration is required"
+        )
+    conn.execute(ASSET_IDENTITY_TABLE_SQL)
+    conn.execute(ASSET_IDENTITY_RETIREMENT_TABLE_SQL)
+    for _, trigger_sql in _EXPECTED_TRIGGER_SQL.values():
+        conn.execute(trigger_sql)
+    result = inspect_asset_identity_schema_connection(conn)
+    if not result["schema_ready"]:
+        raise RuntimeError("asset identity installation failed exact contract verification")
+    return result
+
+
 def install_asset_identity_schema(conn: sqlite3.Connection) -> dict[str, Any]:
     """Explicitly install the additive identity schema under one write lock."""
 
@@ -720,28 +775,11 @@ def install_asset_identity_schema(conn: sqlite3.Connection) -> dict[str, Any]:
         )
     try:
         conn.execute("BEGIN IMMEDIATE")
-        existing = inspect_asset_identity_schema_connection(conn)
-        if existing["schema_ready"]:
+        result = install_asset_identity_schema_in_transaction(conn)
+        if result["schema_ready"]:
             _install_retirement_denial(conn)
             conn.commit()
-            return existing
-        if existing["schema_status"] != "absent":
-            raise RuntimeError(
-                "asset identity schema is not absent or ready; "
-                f"status={existing['schema_status']}; an explicit reviewed migration is required"
-            )
-        conn.execute(ASSET_IDENTITY_TABLE_SQL)
-        conn.execute(ASSET_IDENTITY_RETIREMENT_TABLE_SQL)
-        for _, trigger_sql in _EXPECTED_TRIGGER_SQL.values():
-            conn.execute(trigger_sql)
-        result = inspect_asset_identity_schema_connection(conn)
-        if not result["schema_ready"]:
-            raise RuntimeError(
-                "asset identity installation failed exact contract verification"
-            )
-        _install_retirement_denial(conn)
-        conn.commit()
-        return result
+            return result
     except BaseException as original_error:
         _recover_failed_schema_install(conn, original_error)
         raise
