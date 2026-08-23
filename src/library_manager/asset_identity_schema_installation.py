@@ -704,9 +704,9 @@ class AssetIdentitySchemaInstaller:
         parent_identity = _object_identity(os.lstat(parent))
         reservation: _BackupReservation | None = None
         for _ in range(32):
-            token = secrets.token_hex(16)
-            temporary = parent / f".asset_identity_v1_{token}.tmp"
-            final = parent / f"asset_identity_v1_preinstall_{token}.sqlite"
+            artifact_nonce = secrets.token_hex(16)
+            temporary = parent / f".asset_identity_v1_{artifact_nonce}.tmp"
+            final = parent / f"asset_identity_v1_preinstall_{artifact_nonce}.sqlite"
             if os.path.lexists(final) or os.path.lexists(temporary):
                 continue
             flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | int(getattr(os, "O_BINARY", 0) or 0)
