@@ -1018,8 +1018,8 @@ class AssetIdentitySchemaInstaller:
     ) -> Any:
         state = reservation.runtime_state
         state.backup_cursors_opened += 1
-        cursor_token = state.backup_cursors_opened
-        state.active_backup_cursors[cursor_token] = (id(connection), cursor)
+        cursor_handle_id = state.backup_cursors_opened
+        state.active_backup_cursors[cursor_handle_id] = (id(connection), cursor)
         return cursor
 
     @staticmethod
@@ -1032,19 +1032,19 @@ class AssetIdentitySchemaInstaller:
         state = reservation.runtime_state
         connection_id = id(connection)
         candidates = tuple(
-            (cursor_token, cursor)
-            for cursor_token, (owner_id, cursor) in state.active_backup_cursors.items()
+            (cursor_handle_id, cursor)
+            for cursor_handle_id, (owner_id, cursor) in state.active_backup_cursors.items()
             if owner_id == connection_id and cursor is not None
         )
-        for cursor_token, cursor in candidates:
+        for cursor_handle_id, cursor in candidates:
             try:
                 cursor.close()
             except BaseException:
                 state.cursor_close_failures += 1
                 continue
-            current = state.active_backup_cursors.get(cursor_token)
+            current = state.active_backup_cursors.get(cursor_handle_id)
             if current is not None and current[0] == connection_id:
-                del state.active_backup_cursors[cursor_token]
+                del state.active_backup_cursors[cursor_handle_id]
                 state.backup_cursors_retired += 1
 
     @staticmethod
@@ -1056,11 +1056,11 @@ class AssetIdentitySchemaInstaller:
 
         state = reservation.runtime_state
         connection_id = id(connection)
-        for cursor_token, (owner_id, cursor) in tuple(
+        for cursor_handle_id, (owner_id, cursor) in tuple(
             state.active_backup_cursors.items()
         ):
             if owner_id == connection_id and cursor is not None:
-                state.active_backup_cursors[cursor_token] = (owner_id, None)
+                state.active_backup_cursors[cursor_handle_id] = (owner_id, None)
 
     def _close_backup_connection(
         self,
