@@ -24,6 +24,7 @@ from library_manager.db.controlled_writer import (
     DatabaseIdentityChangedError,
     RegistrationDeadlineExceededError,
     capture_registration_database_identity,
+    capture_registration_database_identity_connection,
 )
 from library_manager.file_location import CurrentFileLocationError
 
@@ -74,6 +75,65 @@ class ControlledSQLiteWriterTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
+
+    def test_connection_identity_capture_matches_compatible_path_helper(self) -> None:
+        expected = capture_registration_database_identity(self.db_path)
+        with closing(
+            sqlite3.connect(self.db_path.resolve().as_uri() + "?mode=ro", uri=True)
+        ) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only=ON")
+            actual = capture_registration_database_identity_connection(
+                self.db_path,
+                conn,
+                connection_progress_handler_managed=True,
+            )
+        self.assertEqual(actual, expected)
+
+    def test_path_identity_helper_closes_after_callback_removal_failure(self) -> None:
+        real_connection = sqlite3.connect(
+            self.db_path.resolve().as_uri() + "?mode=ro", uri=True
+        )
+
+        class RemovalFailureConnection:
+            def __init__(self, wrapped: sqlite3.Connection):
+                self.wrapped = wrapped
+                self.closed = False
+
+            @property
+            def row_factory(self):
+                return self.wrapped.row_factory
+
+            @row_factory.setter
+            def row_factory(self, value):
+                self.wrapped.row_factory = value
+
+            def execute(self, *args, **kwargs):
+                return self.wrapped.execute(*args, **kwargs)
+
+            def set_progress_handler(self, callback, every):
+                if callback is None:
+                    raise OSError("synthetic callback removal failure")
+                return self.wrapped.set_progress_handler(callback, every)
+
+            def close(self):
+                self.closed = True
+                self.wrapped.close()
+
+        observed = RemovalFailureConnection(real_connection)
+        with mock.patch(
+            "library_manager.db.controlled_writer.sqlite3.connect",
+            return_value=observed,
+        ), self.assertRaisesRegex(
+            OSError, "synthetic callback removal failure"
+        ):
+            capture_registration_database_identity(
+                self.db_path,
+                deadline=perf_counter() + 10,
+            )
+        self.assertTrue(observed.closed)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            real_connection.execute("SELECT 1")
 
     def test_skips_existing_row_with_relative_and_separator_variants(self) -> None:
         file_path = self.root / "variant.jpg"

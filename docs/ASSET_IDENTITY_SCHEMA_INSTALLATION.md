@@ -62,9 +62,45 @@ one committed snapshot, including WAL-visible rows, without checkpointing or
 changing the source journal mode. The destination is an exclusively reserved,
 same-directory temporary regular file. Publication uses atomic no-overwrite
 hard-link publication after integrity, logical-state, streaming SHA-256, and
-fsync checks. A failure cleans up only an owned temporary artifact. A verified
-published backup is retained if later schema DDL rolls back; restoration is a
-separate authorization.
+fsync checks. Failure cleanup considers exactly four possible paths derived
+without scanning or globbing: the reserved temporary database and its exact
+`-wal`, `-shm`, and `-journal` companions. Pathname reservation proves
+ownership of the exclusively created temporary database only; it never proves
+ownership of a later sidecar. Stable filesystem identity binds device/file
+identity, file type, Windows attributes, and link count; it is not called
+complete identity. Complete stat evidence additionally binds canonical path,
+safe-parent identity, full mode, size, highest-resolution atime/mtime/ctime,
+and creation/birth time where available. The installer seals a sidecar's complete
+evidence after its final controlled SQLite operation while the connection is
+still open. Repeated observations require stable identity. Close-time absence
+is accepted, but a retained sidecar must exactly match the seal after close and
+again immediately before unlink. Any same-inode content or metadata change is
+therefore preserved as `failed_cleanup_unproven`.
+
+The primary temporary database is mutable during copy and verification. Only
+after every controlled SQLite connection and callback retires does streaming
+SHA-256 plus fsync bind a complete publication seal. The installer revalidates,
+rehashes, and reseals immediately before the atomic no-overwrite hard link, then
+revalidates complete post-link evidence before unlinking the temporary name.
+Same-inode replacement blocks both publication and unlink.
+
+One authoritative retirement outcome covers every backup connection, every
+cursor it creates (including database-identity capture cursors), and every
+progress/trace callback. Every cursor close is attempted independently before
+final sidecar observation, callback retirement, and connection close. Proven
+retirement gates hashing, fsync/final sealing, publication, every cleanup or
+temporary-name unlink, production-writer construction, `BEGIN IMMEDIATE`, and
+schema DDL. Observation, cursor close, progress/trace removal, or
+connection-close failure permanently makes retirement unproven for that
+attempt. All temporary artifacts are preserved, no successful backup state is
+reported, and the original verification/retirement failure remains primary. An
+unobserved exact-path file, changed identity, or ambiguous artifact is also
+preserved. A verified published backup and all of its sidecars are retained if
+later schema DDL rolls back; restoration is a separate authorization.
+
+The final validation-to-pathname-unlink interval remains a narrow unavoidable
+Windows race. The implementation fails closed on detected changes but does not
+claim handle-relative atomic deletion.
 
 The service owns `BEGIN IMMEDIATE`, deadline enforcement, validation, commit,
 and rollback. It reclassifies the target before backup, writer connection,
@@ -80,6 +116,13 @@ indeterminate outcomes retain the verified backup and use the CLI's distinct
 nonzero recovery-required exit code.  Public results expose only
 `provenance_bound: true`; complete normalized provenance remains private
 authorization evidence bound into the preview digest.
+
+The default preview and apply timeout remains 120 seconds. The blocked
+2026-08-23 production attempt established that backup copying plus logical
+verification exceeded that bound before schema DDL began. Any future operation
+using a longer timeout requires a fresh preview that explicitly binds the
+reviewed value and a separately authorized apply using that exact digest and
+timeout; apply never widens the previewed deadline implicitly.
 
 ## Exact installed schema and expected state
 
