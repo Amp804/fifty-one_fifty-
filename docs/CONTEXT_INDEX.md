@@ -24,7 +24,8 @@ For continuity, audit status, current safety boundaries, and the prioritized roa
 - `docs/CONTROLLED_EXACT_HASH_PERSISTENCE.md`: controlled dry-run-first SHA-256 backfill for already-registered files, available through CLI or the separate writer API.
 - `docs/ASSET_IDENTITY_AND_WORKFLOW_FOUNDATION.md`: additive immutable UUID identity, legacy migration boundary, read-only move reconciliation, configurable workflow-stage policy, and deferred embedded-metadata order.
 - `docs/ASSET_IDENTITY_SCHEMA_INSTALLATION.md`: guarded CLI-only `asset_identity.v1` schema installation, preview authorization, verified backup lifecycle, and separately authorized backfill boundary.
-- `docs/IDENTITY_SEMANTICS.md`: authoritative compatibility vocabulary for the existing per-`files.file_id` `asset_id`/`file_record_uuid` and the distinct identity concepts it does not represent.
+- `docs/IDENTITY_SEMANTICS.md`: authoritative compatibility vocabulary for the existing per-`files.file_id` `asset_id`/`file_record_uuid`, including the permanent requirement that newly accepted files ultimately receive both an authoritative SQLite UUID mapping and a verified embedded copy of that UUID.
+- `docs/UUID_INGESTION_AND_MEDIA_EMBEDDING_REQUIREMENTS.md`: permanent project requirement separating the one-time legacy UUID backfill from ongoing post-pruning UUID assignment, format-specific media embedding, verification, reconciliation, and resumable ingestion.
 - `docs/TAG_GAP_AUDITOR.md`: metadata-only audit/proposal schema, read-only runner/reports/API endpoints, and the configured-production quarantine for legacy direct writers.
 - `docs/METADATA_LIFECYCLE_INVENTORY.md`: read-only inventory of metadata, tag storage, relocation readiness, lifecycle gaps, and redacted draft manifest/table options.
 - `docs/MODEL_PIPELINE_INVENTORY.md`: exact-root, read-only inventory of all scoped executables, filtered references, capability variants/duplicates, unsafe writers, known-path model artifacts, four-state artifact validity, bounded newest-file gaps, and proposed workflow boundaries.
@@ -84,3 +85,4 @@ These are historical/task-specific references, not mandatory context for every t
 - FiftyOne work: read `docs/FIFTYONE_PHASE_2.md` and `docs/FIFTYONE_ENVIRONMENT.md`.
 - Face search work: read `docs/FACE_SEARCH_ARCHITECTURE.md`, `docs/FACE_SEARCH_BENCHMARK.md`, and `docs/FACE_SEARCH_REVIEW_UI.md`.
 - Decode/loader work: read `docs/DECODE_FAILURE_AUDIT.md`, `docs/BROKEN_FILE_CLASSIFICATION.md`, and `docs/IMAGE_LOADER_POLICY.md`.
+- UUID identity, ongoing new-file UUID assignment, media embedding, or embedded-identity reconciliation work: read `docs/IDENTITY_SEMANTICS.md`, `docs/UUID_INGESTION_AND_MEDIA_EMBEDDING_REQUIREMENTS.md`, `docs/ASSET_IDENTITY_AND_WORKFLOW_FOUNDATION.md`, and the relevant registration/checkpoint design documents before changing behavior.
