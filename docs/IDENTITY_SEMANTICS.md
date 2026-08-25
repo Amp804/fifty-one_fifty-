@@ -80,6 +80,50 @@ not reuse the current UUID as though it already represented them.
 8. Manual review and provenance are required for any future logical-asset,
    source-photograph, version, pixel-content, or derivative relationship.
 
+## Permanent UUID Assignment And Media Embedding Requirement
+
+The one-time legacy backfill is only the migration path for file records that
+already exist when portable identity is introduced. UUID assignment itself is a
+permanent ingestion requirement.
+
+For newly downloaded media, the intended lifecycle is that a file remains
+provisional while it is in the initial intake/pruning area. Once it passes the
+first pruning gate and becomes an accepted library candidate, the controlled
+ingestion path must assign its immutable `file_record_uuid`, persist the
+corresponding authoritative SQLite mapping, embed that same UUID into the media
+container using the reviewed format-specific metadata contract, and verify that
+the embedded value can be read back exactly.
+
+The embedded value is portable evidence, not a competing catalog. SQLite remains
+authoritative. An embedded UUID must therefore be reconciled against the
+SQLite mapping before it is trusted; it may never silently create, replace,
+merge, or reassign an identity.
+
+Ordinary rename and relocation must preserve the same `file_record_uuid`.
+Metadata-only rewrites that preserve the managed file record must preserve the
+same UUID even though they create different exact bytes. Content-transforming
+operations such as crop, resize, recompression, watermark modification, or other
+derivative creation require a separately reviewed derivative/version policy;
+they must not automatically inherit or replace a file-record UUID merely because
+an input file carried one.
+
+The ongoing ingestion implementation must be resumable around the filesystem
+metadata write and SQLite commit boundary. It must explicitly classify states
+where the media contains a UUID but SQLite has not accepted it, or SQLite has
+accepted a UUID but embedding/verification has not completed. Once a prepared
+UUID assignment has been accepted by the authoritative guarded operation state,
+recovery must preserve that exact UUID rather than generate a replacement.
+
+Format support, exact metadata namespaces/fields, metadata-preservation rules,
+write ordering, atomicity/recovery behavior, and reconciliation remain separate
+implementation contracts. Until those contracts are implemented and reviewed,
+production metadata mutation remains unauthorized. The requirement itself is
+not optional: accepted new files are intended to receive both an authoritative
+SQLite UUID mapping and a verified embedded copy of that UUID.
+
+See `docs/UUID_INGESTION_AND_MEDIA_EMBEDDING_REQUIREMENTS.md` for the dedicated
+lifecycle and scope statement.
+
 ## Compatibility Boundary
 
 `asset_identity.v1` already enforces the 1:1 mapping with `file_id` as the
