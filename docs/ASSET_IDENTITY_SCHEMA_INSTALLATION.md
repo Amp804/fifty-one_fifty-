@@ -57,6 +57,12 @@ Before DDL, the installer creates a pre-install backup through this lifecycle:
 `not_started` -> `temporary_created` -> `copied` -> `logically_verified` ->
 `hashed` -> `published_verified`.
 
+The installer composes the operation-neutral
+`library_manager.db.verified_sqlite_backup` engine for these mechanics. The
+installer retains ownership of asset-identity descriptors, schema/count
+comparisons, authorization, and public result interpretation. Importing or
+constructing the generic engine creates no backup and installs no schema.
+
 The source is opened only with SQLite URI `mode=ro`; SQLite's backup API copies
 one committed snapshot, including WAL-visible rows, without checkpointing or
 changing the source journal mode. The destination is an exclusively reserved,
@@ -82,7 +88,10 @@ after every controlled SQLite connection and callback retires does streaming
 SHA-256 plus fsync bind a complete publication seal. The installer revalidates,
 rehashes, and reseals immediately before the atomic no-overwrite hard link, then
 revalidates complete post-link evidence before unlinking the temporary name.
-Same-inode replacement blocks both publication and unlink.
+Same-inode replacement blocks both publication and unlink. After hard-link
+publication, post-publication verification binds the published pathname to the
+expected filesystem object before and after SQLite reopening and digest reads;
+identical bytes at a different object are not accepted.
 
 One authoritative retirement outcome covers every backup connection, every
 cursor it creates (including database-identity capture cursors), and every
@@ -98,13 +107,29 @@ unobserved exact-path file, changed identity, or ambiguous artifact is also
 preserved. A verified published backup and all of its sidecars are retained if
 later schema DDL rolls back; restoration is a separate authorization.
 
-The final validation-to-pathname-unlink interval remains a narrow unavoidable
-Windows race. The implementation fails closed on detected changes but does not
-claim handle-relative atomic deletion.
+Cleanup uses an identity-bound Windows delete handle after the complete
+candidate evidence check. A pathname replacement therefore cannot turn the
+cleanup operation into deletion of a different object. If that handle-bound
+operation is unavailable, the candidate is retained and cleanup is reported as
+`failed_cleanup_unproven`; the installer never falls back to pathname-only
+unlinking. A verified published backup and cleanup completeness are separate
+facts: a successful result can retain a temporary hard-link name while
+reporting `cleanup_complete: false` and explicit temporary-cleanup evidence.
+The public installer result mirrors that fact as `backup_cleanup_complete`
+and `backup_cleanup_state` whenever a backup result is present.
+When publication has completed but published-name verification raises, the
+adapter reports `backup_postpublication_verification_failed` with the
+published name and retained-backup recovery state; it does not relabel that
+failure as publication failure.
 
 The service owns `BEGIN IMMEDIATE`, deadline enforcement, validation, commit,
-and rollback. It reclassifies the target before backup, writer connection,
-DDL, and commit. If the source changes during backup, no writer is opened.
+and rollback. Destination classification and reservation consume the same
+absolute deadline used by backup execution, and later stages do not begin
+after that budget expires. The deadline cannot forcibly preempt a classifier
+callback or operating-system call already in progress; expiration is detected
+immediately after it returns. The target is reclassified before backup, writer
+connection, DDL, and commit. If the source changes during backup, no writer is
+opened.
 
 If a driver raises during commit, the installer never assumes that rollback or
 no write occurred.  It closes the writer and independently inspects the
