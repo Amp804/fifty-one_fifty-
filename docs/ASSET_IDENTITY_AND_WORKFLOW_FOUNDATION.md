@@ -86,8 +86,17 @@ original `file_id` and `asset_id`.
 ## Identity Retirement Lifecycle
 
 Ordinary update, delete, reassignment, UPSERT, and replacement of an active
-identity are blocked. Authorized removal uses one controlled helper inside a
-caller-owned transaction. For only the duration of its ledger INSERT, that
+identity are blocked. Ordinary raw insertion of a new mapping is also blocked
+by a persistent authorization trigger. The controlled insert helper grants
+that trigger one connection-local use only when all five persisted values
+(`file_id`, `asset_id`, `assigned_at`, `assignment_source`, and
+`schema_version`) exactly match its validated bound values. It temporarily
+enables and then restores `trusted_schema` only when SQLite requires it to run
+the private Python function from the persistent trigger. A future backfill can
+invoke this single-row helper repeatedly within its caller-owned transaction;
+it does not receive a batch-wide authorization grant. Authorized removal uses
+one controlled helper inside a caller-owned transaction. For only the duration
+of its ledger INSERT, that
 helper installs an ephemeral connection-local authorization function and
 invalidates its one-use private state in cleanup, replacing the callable with
 an always-deny connection-local function where cleanup succeeds. The owned
@@ -136,9 +145,9 @@ through SQLite `RAISE(FAIL)`. Rejection occurs before UUID/numeric allocation,
 callback execution, or row mutation and does not end an outer transaction or
 savepoint.
 
-The controlled helper is the only supported retirement protocol. Application
-code must not insert directly into the retirement ledger; without the
-connection-local helper capability, such an INSERT is rejected before its
+The controlled helpers are the only supported identity mutation protocols.
+Application code must not insert directly into either canonical table; without
+the connection-local capability, such an INSERT is rejected before its
 destructive trigger body can run. This boundary is an application integrity
 control, not a sandbox against privileged Python that deliberately registers
 the private function or a privileged caller that changes or drops owned schema

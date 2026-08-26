@@ -18,6 +18,7 @@ from library_manager.asset_identity import (
     ASSET_IDENTITY_DELETE_TRIGGER,
     ASSET_IDENTITY_INSERT_TRIGGER,
     ASSET_IDENTITY_INSERT_TRIGGER_SQL,
+    _execute_authorized_asset_identity_insert,
     ASSET_IDENTITY_RETIREMENT_TABLE,
     ASSET_IDENTITY_RETIREMENT_TABLE_SQL,
     ASSET_IDENTITY_SCHEMA_VERSION,
@@ -1168,7 +1169,15 @@ class AssetIdentityCorrectionTests(unittest.TestCase):
         assigned_at: str = CANONICAL_TIMESTAMP,
         source: str = CANONICAL_SOURCE,
     ) -> None:
-        conn.execute(
+        parameters = (
+            file_id,
+            asset_id,
+            assigned_at,
+            source,
+            ASSET_IDENTITY_SCHEMA_VERSION,
+        )
+        _execute_authorized_asset_identity_insert(
+            conn,
             f"""
             INSERT INTO {ASSET_IDENTITY_TABLE}
                 (
@@ -1180,13 +1189,8 @@ class AssetIdentityCorrectionTests(unittest.TestCase):
                 )
             VALUES (?, ?, ?, ?, ?)
             """,
-            (
-                file_id,
-                asset_id,
-                assigned_at,
-                source,
-                ASSET_IDENTITY_SCHEMA_VERSION,
-            ),
+            parameters,
+            parameters,  # type: ignore[arg-type]
         )
 
     @staticmethod
