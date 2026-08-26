@@ -95,6 +95,13 @@ class AssetIdentityCallerTempTriggerTests(unittest.TestCase):
         shadow_asset_id = self._uuid(2)
         with closing(sqlite3.connect(path)) as conn:
             conn.execute("PRAGMA foreign_keys=ON")
+            # This reproduces an application-integrity breach only: an
+            # ordinary connection never receives this capability function.
+            conn.create_function(
+                asset_identity._ASSET_IDENTITY_INSERT_AUTHORIZATION_FUNCTION,
+                5,
+                lambda _file_id, _asset_id, _assigned_at, _source, _version: 1,
+            )
             conn.execute(
                 f"""
                 CREATE TEMP TRIGGER raw_identity_shadow

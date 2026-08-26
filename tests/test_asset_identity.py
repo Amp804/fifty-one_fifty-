@@ -17,6 +17,8 @@ from library_manager.api.app import create_app
 from library_manager.asset_identity import (
     ASSET_IDENTITY_DELETE_TRIGGER,
     ASSET_IDENTITY_INSERT_TRIGGER,
+    ASSET_IDENTITY_INSERT_AUTHORIZATION_TRIGGER,
+    ASSET_IDENTITY_INSERT_AUTHORIZATION_TRIGGER_SQL,
     ASSET_IDENTITY_INSERT_TRIGGER_SQL,
     ASSET_IDENTITY_SCHEMA_LABEL,
     ASSET_IDENTITY_TABLE_SQL,
@@ -175,7 +177,7 @@ class AssetIdentityTests(unittest.TestCase):
 
             with self.assertRaisesRegex(
                 sqlite3.IntegrityError,
-                "cannot replace an existing mapping",
+                "controlled helper authorization",
             ):
                 conn.execute(
                     f"""
@@ -210,7 +212,7 @@ class AssetIdentityTests(unittest.TestCase):
 
             with self.assertRaisesRegex(
                 sqlite3.IntegrityError,
-                "cannot replace an existing mapping",
+                "controlled helper authorization",
             ):
                 conn.execute(
                     f"""
@@ -533,6 +535,9 @@ class AssetIdentityTests(unittest.TestCase):
                 f"DROP TRIGGER {ASSET_IDENTITY_INSERT_TRIGGER}"
             )
             conn.execute(
+                f"DROP TRIGGER {ASSET_IDENTITY_INSERT_AUTHORIZATION_TRIGGER}"
+            )
+            conn.execute(
                 f"""
                 INSERT INTO {ASSET_IDENTITY_TABLE}
                     (file_id, asset_id, assigned_at, assignment_source, schema_version)
@@ -544,6 +549,7 @@ class AssetIdentityTests(unittest.TestCase):
                 (self._uuid(999),),
             )
             conn.execute(ASSET_IDENTITY_INSERT_TRIGGER_SQL)
+            conn.execute(ASSET_IDENTITY_INSERT_AUTHORIZATION_TRIGGER_SQL)
             conn.commit()
 
         with closing(sqlite3.connect(self.db_path)) as conn:

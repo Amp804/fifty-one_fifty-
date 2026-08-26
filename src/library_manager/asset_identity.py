@@ -9,6 +9,7 @@ decoded-pixel, derivative-family, person, or dataset-membership identity.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
@@ -25,6 +26,9 @@ ASSET_IDENTITY_SCHEMA_LABEL = "asset_identity.v1"
 ASSET_IDENTITY_TABLE = "asset_identities"
 ASSET_IDENTITY_RETIREMENT_TABLE = "asset_identity_retirements"
 ASSET_IDENTITY_INSERT_TRIGGER = "trg_asset_identities_immutable_insert"
+ASSET_IDENTITY_INSERT_AUTHORIZATION_TRIGGER = (
+    "trg_asset_identities_authorize_insert"
+)
 ASSET_IDENTITY_UPDATE_TRIGGER = "trg_asset_identities_immutable_update"
 ASSET_IDENTITY_DELETE_TRIGGER = "trg_asset_identities_immutable_delete"
 ASSET_IDENTITY_RETIREMENT_INSERT_TRIGGER = (
@@ -93,6 +97,9 @@ _SQLITE_ASCII_NAME_TRANSLATION = str.maketrans(
 _RETIREMENT_FOREIGN_KEYS_PRAGMA = "pragma_foreign_keys"
 _RETIREMENT_AUTHORIZATION_FUNCTION = (
     "_library_manager_asset_retirement_authorized"
+)
+_ASSET_IDENTITY_INSERT_AUTHORIZATION_FUNCTION = (
+    "_library_manager_asset_identity_insert_authorized"
 )
 
 ASSET_IDENTITY_COLUMNS = {
@@ -308,6 +315,26 @@ BEGIN
                OR retired_file_id = NEW.file_id
         )
         THEN RAISE(ABORT, 'retired asset identity or file_id cannot be reassigned')
+    END;
+END
+"""
+
+ASSET_IDENTITY_INSERT_AUTHORIZATION_TRIGGER_SQL = f"""
+CREATE TRIGGER {ASSET_IDENTITY_INSERT_AUTHORIZATION_TRIGGER}
+BEFORE INSERT ON {ASSET_IDENTITY_TABLE}
+BEGIN
+    SELECT CASE
+        WHEN COALESCE(
+            {_ASSET_IDENTITY_INSERT_AUTHORIZATION_FUNCTION}(
+                NEW.file_id,
+                NEW.asset_id,
+                NEW.assigned_at,
+                NEW.assignment_source,
+                NEW.schema_version
+            ),
+            0
+        ) <> 1
+        THEN RAISE(ABORT, 'asset identity insert requires controlled helper authorization')
     END;
 END
 """
@@ -534,6 +561,10 @@ _EXPECTED_TRIGGER_SQL = {
     ASSET_IDENTITY_INSERT_TRIGGER: (
         ASSET_IDENTITY_TABLE,
         ASSET_IDENTITY_INSERT_TRIGGER_SQL,
+    ),
+    ASSET_IDENTITY_INSERT_AUTHORIZATION_TRIGGER: (
+        ASSET_IDENTITY_TABLE,
+        ASSET_IDENTITY_INSERT_AUTHORIZATION_TRIGGER_SQL,
     ),
     ASSET_IDENTITY_UPDATE_TRIGGER: (
         ASSET_IDENTITY_TABLE,
@@ -777,6 +808,7 @@ def install_asset_identity_schema(conn: sqlite3.Connection) -> dict[str, Any]:
         conn.execute("BEGIN IMMEDIATE")
         result = install_asset_identity_schema_in_transaction(conn)
         if result["schema_ready"]:
+            _install_asset_identity_insert_denial(conn)
             _install_retirement_denial(conn)
             conn.commit()
             return result
@@ -914,35 +946,44 @@ def _temporary_identity_owned_trigger_conflicts(
         # connection-local function.  The deny implementation permits safe
         # preparation while granting no lifecycle authorization.
         _install_retirement_denial(conn)
+    if any(
+        operation == "identity_insert"
+        for operation, _, _ in compile_units
+    ):
+        # The canonical insert-authorization trigger references this
+        # connection-local function.  Its deny implementation allows the
+        # candidate program to compile without granting an insert.
+        _install_asset_identity_insert_denial(conn)
 
     activated: set[str] = set()
     canonical_main_trigger_keys = _canonical_main_trigger_name_keys(conn)
-    for _, statement, expected_main_triggers in compile_units:
-        try:
-            compiled_rows = [
-                tuple(row)
-                for row in conn.execute(statement).fetchall()
-            ]
-        except sqlite3.DatabaseError as exc:
-            if not _is_schema_definition_compile_error(exc):
-                raise
-            # At least one candidate made the supported caller-local program
-            # impossible to prepare.  No mutation is safe on this connection.
-            return candidates
-        compiled_names = _compiled_trigger_name_occurrences(compiled_rows)
-        expected_main_keys = {
-            _sqlite_name_key(name) for name in expected_main_triggers
-        }
-        for name_key, occurrences in compiled_names.items():
-            if (
-                name_key in expected_main_keys
-                and name_key in canonical_main_trigger_keys
-            ):
-                occurrences -= 1
-            if occurrences <= 0:
-                continue
-            if name_key in candidate_keys:
-                activated.add(candidate_keys[name_key])
+    with _temporarily_enable_trusted_schema(conn):
+        for _, statement, expected_main_triggers in compile_units:
+            try:
+                compiled_rows = [
+                    tuple(row)
+                    for row in conn.execute(statement).fetchall()
+                ]
+            except sqlite3.DatabaseError as exc:
+                if not _is_schema_definition_compile_error(exc):
+                    raise
+                # At least one candidate made the supported caller-local program
+                # impossible to prepare.  No mutation is safe on this connection.
+                return candidates
+            compiled_names = _compiled_trigger_name_occurrences(compiled_rows)
+            expected_main_keys = {
+                _sqlite_name_key(name) for name in expected_main_triggers
+            }
+            for name_key, occurrences in compiled_names.items():
+                if (
+                    name_key in expected_main_keys
+                    and name_key in canonical_main_trigger_keys
+                ):
+                    occurrences -= 1
+                if occurrences <= 0:
+                    continue
+                if name_key in candidate_keys:
+                    activated.add(candidate_keys[name_key])
     return sorted(
         activated,
         key=lambda name: (_sqlite_name_key(name), name),
@@ -988,7 +1029,10 @@ def _identity_owned_write_compile_units(
                     schema_version
                 ) VALUES (NULL, NULL, NULL, NULL, NULL)
                 """,
-                (ASSET_IDENTITY_INSERT_TRIGGER,),
+                (
+                    ASSET_IDENTITY_INSERT_TRIGGER,
+                    ASSET_IDENTITY_INSERT_AUTHORIZATION_TRIGGER,
+                ),
             )
         )
     if _sqlite_name_key(ASSET_IDENTITY_RETIREMENT_TABLE) in present:
@@ -1899,6 +1943,10 @@ def _inspect_asset_identity_schema_connection(
                 FILES_ASSET_IDENTITY_UPDATE_TRIGGER,
             )
         ),
+        "controlled_insert_authorization_ready": trigger_contract.get(
+            ASSET_IDENTITY_INSERT_AUTHORIZATION_TRIGGER,
+            False,
+        ),
         "retirement_lifecycle_ready": bool(
             retirement_table_ready
             and index_contract.get(ASSET_IDENTITY_RETIREMENT_TABLE, False)
@@ -2456,7 +2504,8 @@ def _insert_asset_identity_prevalidated(
         is None
     ):
         raise ValueError("asset identity requires an existing file parent")
-    conn.execute(
+    _execute_authorized_asset_identity_insert(
+        conn,
         f"""
         INSERT INTO main.{ASSET_IDENTITY_TABLE}
             (file_id, asset_id, assigned_at, assignment_source, schema_version)
@@ -2469,8 +2518,120 @@ def _insert_asset_identity_prevalidated(
             normalized_source,
             ASSET_IDENTITY_SCHEMA_VERSION,
         ),
+        (
+            normalized_file_id,
+            asset_id,
+            assigned_at,
+            normalized_source,
+            ASSET_IDENTITY_SCHEMA_VERSION,
+        ),
     )
     return asset_id
+
+
+@contextmanager
+def _temporarily_enable_trusted_schema(
+    conn: sqlite3.Connection,
+) -> Any:
+    """Enable trusted schema only while a canonical trigger needs a Python UDF."""
+
+    row = conn.execute("PRAGMA trusted_schema").fetchone()
+    if row is None or int(row[0]) not in (0, 1):
+        raise RuntimeError("asset identity mutation could not read trusted_schema")
+    original_value = int(row[0])
+    changed = original_value == 0
+    if changed:
+        conn.execute("PRAGMA trusted_schema=ON")
+        verified = conn.execute("PRAGMA trusted_schema").fetchone()
+        if verified is None or int(verified[0]) != 1:
+            raise RuntimeError(
+                "asset identity mutation requires trusted_schema=ON "
+                "while its controlled trigger executes"
+            )
+    try:
+        yield
+    finally:
+        if changed:
+            conn.execute("PRAGMA trusted_schema=OFF")
+            restored = conn.execute("PRAGMA trusted_schema").fetchone()
+            if restored is None or int(restored[0]) != original_value:
+                raise RuntimeError(
+                    "asset identity mutation could not restore trusted_schema"
+                )
+
+
+def _execute_authorized_asset_identity_insert(
+    conn: sqlite3.Connection,
+    sql: str,
+    parameters: Sequence[Any],
+    expected_mapping: tuple[int, str, str, str, int],
+) -> sqlite3.Cursor:
+    """Authorize one exact identity insert statement on this connection.
+
+    The persistent schema trigger is the enforcement boundary.  This helper
+    provides it a one-use, exact-value capability only for the row it has
+    already validated and bound.  It intentionally supports one row at a
+    time: callers performing a future backfill can invoke it once per mapping
+    inside their one caller-owned transaction without receiving batch-wide
+    authorization.
+    """
+
+    authorization = {"active": True, "consumed": False}
+
+    def authorize_once(
+        file_id: Any,
+        asset_id: Any,
+        assigned_at: Any,
+        assignment_source: Any,
+        schema_version: Any,
+    ) -> int:
+        if not authorization["active"] or authorization["consumed"]:
+            return 0
+        authorization["consumed"] = True
+        actual_mapping = (
+            file_id,
+            asset_id,
+            assigned_at,
+            assignment_source,
+            schema_version,
+        )
+        if (
+            type(file_id) is not int
+            or type(asset_id) is not str
+            or type(assigned_at) is not str
+            or type(assignment_source) is not str
+            or type(schema_version) is not int
+        ):
+            return 0
+        return int(actual_mapping == expected_mapping)
+
+    conn.create_function(
+        _ASSET_IDENTITY_INSERT_AUTHORIZATION_FUNCTION,
+        5,
+        authorize_once,
+    )
+    try:
+        with _temporarily_enable_trusted_schema(conn):
+            return conn.execute(sql, parameters)
+    finally:
+        # Invalidate before replacement so a cleanup failure cannot retain a
+        # usable grant on this connection.
+        authorization["active"] = False
+        try:
+            _install_asset_identity_insert_denial(conn)
+        except Exception:
+            # The retained closure has already become an always-deny function.
+            pass
+
+
+def _install_asset_identity_insert_denial(conn: sqlite3.Connection) -> None:
+    """Install the normal connection-local denial for identity inserts."""
+
+    conn.create_function(
+        _ASSET_IDENTITY_INSERT_AUTHORIZATION_FUNCTION,
+        5,
+        lambda _file_id, _asset_id, _assigned_at, _source, _version: 0,
+    )
 
 
 def _execute_authorized_retirement_insert(
@@ -2682,6 +2843,7 @@ def _require_identity_mutation_context(conn: sqlite3.Connection) -> None:
         raise RuntimeError(
             "asset identity mutation requires PRAGMA foreign_keys=ON"
         )
+    _install_asset_identity_insert_denial(conn)
     _install_retirement_denial(conn)
     temp_identity_trigger_conflicts = (
         _temporary_identity_owned_trigger_conflicts(conn)

@@ -832,7 +832,15 @@ class AssetIdentityPass1BSchemaTests(unittest.TestCase):
         *,
         assigned_at: str = CANONICAL_TIMESTAMP,
     ) -> None:
-        conn.execute(
+        parameters = (
+            1,
+            CANONICAL_ASSET_ID,
+            assigned_at,
+            CANONICAL_SOURCE,
+            1,
+        )
+        asset_identity._execute_authorized_asset_identity_insert(
+            conn,
             f"""
             INSERT INTO main.{asset_identity.ASSET_IDENTITY_TABLE}
                 (
@@ -844,13 +852,8 @@ class AssetIdentityPass1BSchemaTests(unittest.TestCase):
                 )
             VALUES (?, ?, ?, ?, ?)
             """,
-            (
-                1,
-                CANONICAL_ASSET_ID,
-                assigned_at,
-                CANONICAL_SOURCE,
-                1,
-            ),
+            parameters,
+            parameters,
         )
 
     @staticmethod

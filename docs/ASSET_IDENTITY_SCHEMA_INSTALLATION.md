@@ -156,9 +156,10 @@ The canonical schema contains these two tables:
 - `asset_identities`
 - `asset_identity_retirements`
 
-It also contains these eleven triggers:
+It also contains these twelve triggers:
 
 - `trg_asset_identities_immutable_insert`
+- `trg_asset_identities_authorize_insert`
 - `trg_asset_identities_immutable_update`
 - `trg_asset_identities_immutable_delete`
 - `trg_asset_identity_retirements_validate_insert`
@@ -174,6 +175,16 @@ Installation creates zero UUIDs and zero identity mappings. The expected
 post-install condition is therefore schema-ready but coverage-incomplete.
 Controlled registration remains blocked until the later, separately authorized
 identity backfill establishes complete coverage.
+
+The authorization trigger requires a connection-local, one-use capability for
+the exact five persisted mapping values: `file_id`, `asset_id`, `assigned_at`,
+`assignment_source`, and `schema_version`. The supported helper binds those
+values, enables `trusted_schema` only while its trigger invokes the private
+SQLite function when necessary, verifies that setting, and restores its prior
+value in cleanup. Raw SQLite INSERT, UPSERT, and replacement syntax therefore
+cannot create a canonical mapping on an ordinary connection. This remains an
+application-integrity control, not a sandbox against privileged code that
+deliberately registers the private function or alters owned schema.
 
 The production readiness audit recorded 715,259 legacy `files` rows requiring
 that later backfill. This schema installer neither performs nor authorizes it.
