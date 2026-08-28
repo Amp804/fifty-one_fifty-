@@ -11,9 +11,11 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import sqlite3
+import time
 from typing import Any, Callable, Iterator, Mapping
 import uuid
 
@@ -67,6 +69,52 @@ class GuardedOperationCommitOutcomeError(GuardedOperationCheckpointError):
         self.classification = classification
 
 
+class GuardedOperationPreconditionError(GuardedOperationCheckpointError):
+    """A writer-held caller predicate did not prove the transition safe."""
+
+
+class GuardedOperationDeadlineError(GuardedOperationCheckpointError):
+    """An absolute guarded-operation deadline expired before a safe stage."""
+
+
+_TRANSACTION_CONTROL_TOKENS = {
+    "BEGIN",
+    "COMMIT",
+    "END",
+    "ROLLBACK",
+    "SAVEPOINT",
+    "RELEASE",
+}
+
+
+def _first_sql_token(sql: str, *, purpose: str) -> str:
+    if type(sql) is not str:
+        raise TypeError(f"{purpose} SQL must be a string")
+    index = 0
+    while True:
+        while index < len(sql) and (sql[index].isspace() or sql[index] == ";"):
+            index += 1
+        if sql.startswith("--", index):
+            newline = sql.find("\n", index + 2)
+            index = len(sql) if newline == -1 else newline + 1
+            continue
+        if sql.startswith("/*", index):
+            end = sql.find("*/", index + 2)
+            if end == -1:
+                raise ValueError(f"{purpose} SQL has an unterminated block comment")
+            index = end + 2
+            continue
+        break
+    if index == len(sql):
+        raise ValueError(f"{purpose} SQL must not be empty")
+    token_end = index
+    while token_end < len(sql) and (
+        sql[token_end].isalnum() or sql[token_end] == "_"
+    ):
+        token_end += 1
+    return sql[index:token_end].upper()
+
+
 class GuardedEffectConnection:
     """Restricted view of the helper-owned transaction for one exact effect.
 
@@ -90,39 +138,8 @@ class GuardedEffectConnection:
 
     @staticmethod
     def _require_effect_sql(sql: str) -> None:
-        if type(sql) is not str:
-            raise TypeError("effect SQL must be a string")
-        index = 0
-        while True:
-            while index < len(sql) and (sql[index].isspace() or sql[index] == ";"):
-                index += 1
-            if sql.startswith("--", index):
-                newline = sql.find("\n", index + 2)
-                index = len(sql) if newline == -1 else newline + 1
-                continue
-            if sql.startswith("/*", index):
-                end = sql.find("*/", index + 2)
-                if end == -1:
-                    raise ValueError("effect SQL has an unterminated block comment")
-                index = end + 2
-                continue
-            break
-        if index == len(sql):
-            raise ValueError("effect SQL must not be empty")
-        token_end = index
-        while token_end < len(sql) and (
-            sql[token_end].isalnum() or sql[token_end] == "_"
-        ):
-            token_end += 1
-        first_token = sql[index:token_end].upper()
-        if first_token in {
-            "BEGIN",
-            "COMMIT",
-            "END",
-            "ROLLBACK",
-            "SAVEPOINT",
-            "RELEASE",
-        }:
+        first_token = _first_sql_token(sql, purpose="effect")
+        if first_token in _TRANSACTION_CONTROL_TOKENS:
             raise GuardedOperationCheckpointError(
                 "mapping effect cannot control the helper-owned transaction"
             )
@@ -147,8 +164,42 @@ class GuardedEffectConnection:
         self.__connection.create_function(*args, **kwargs)
 
 
+class GuardedReadConnection:
+    """Read-only view used by writer-held repository preconditions.
+
+    The facade deliberately exposes only single SELECT statements.  It is a
+    narrow application callback contract, not a sandbox for hostile Python.
+    """
+
+    __slots__ = ("__connection",)
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self.__connection = connection
+
+    @property
+    def in_transaction(self) -> bool:
+        return self.__connection.in_transaction
+
+    def execute(
+        self,
+        sql: str,
+        parameters: tuple[Any, ...] | list[Any] = (),
+    ) -> sqlite3.Cursor:
+        first_token = _first_sql_token(sql, purpose="precondition")
+        if first_token in _TRANSACTION_CONTROL_TOKENS:
+            raise GuardedOperationCheckpointError(
+                "precondition cannot control the helper-owned transaction"
+            )
+        if first_token != "SELECT":
+            raise GuardedOperationCheckpointError(
+                "precondition connection permits SELECT statements only"
+            )
+        return self.__connection.execute(sql, parameters)
+
+
 MappingEffect = Callable[[GuardedEffectConnection], Any]
 MappingEffectPostcondition = Callable[[GuardedEffectConnection, Any], bool]
+GuardedOperationPrecondition = Callable[[GuardedReadConnection], bool]
 
 
 def _sql_uuid(column: str) -> str:
@@ -385,6 +436,127 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def _validated_deadline(deadline: float | None) -> float | None:
+    if deadline is None:
+        return None
+    if type(deadline) not in (int, float) or not math.isfinite(deadline):
+        raise ValueError("deadline must be a finite absolute monotonic time")
+    return float(deadline)
+
+
+def _check_deadline(deadline: float | None, stage: str) -> None:
+    normalized = _validated_deadline(deadline)
+    if normalized is not None and time.monotonic() >= normalized:
+        raise GuardedOperationDeadlineError(
+            f"guarded operation deadline exceeded before {stage}"
+        )
+
+
+@contextmanager
+def _bounded_busy_timeout(
+    conn: sqlite3.Connection,
+    deadline: float | None,
+) -> Iterator[None]:
+    """Cap SQLite busy waiting to one absolute budget and restore the caller."""
+
+    normalized = _validated_deadline(deadline)
+    if normalized is None:
+        yield
+        return
+    _check_deadline(normalized, "deadline setup")
+    row = conn.execute("PRAGMA busy_timeout").fetchone()
+    if row is None or type(row[0]) is not int or int(row[0]) < 0:
+        raise GuardedOperationCheckpointError("could not read busy_timeout")
+    original = int(row[0])
+    remaining_ms = max(1, math.ceil((normalized - time.monotonic()) * 1000))
+    bounded = min(original, remaining_ms)
+    conn.execute(f"PRAGMA busy_timeout={bounded}")
+    observed = conn.execute("PRAGMA busy_timeout").fetchone()
+    if observed is None or int(observed[0]) != bounded:
+        raise GuardedOperationCheckpointError("could not bound busy_timeout")
+    primary_error: BaseException | None = None
+    try:
+        yield
+    except BaseException as exc:
+        primary_error = exc
+        raise
+    finally:
+        try:
+            conn.execute(f"PRAGMA busy_timeout={original}")
+            restored = conn.execute("PRAGMA busy_timeout").fetchone()
+            if restored is None or int(restored[0]) != original:
+                raise GuardedOperationCheckpointError(
+                    "could not restore busy_timeout"
+                )
+        except BaseException:
+            if primary_error is None:
+                raise
+
+
+def _refresh_busy_timeout(
+    conn: sqlite3.Connection,
+    deadline: float | None,
+) -> None:
+    """Shrink the active busy cap to the current remaining budget."""
+
+    normalized = _validated_deadline(deadline)
+    if normalized is None:
+        return
+    _check_deadline(normalized, "busy-time budget refresh")
+    row = conn.execute("PRAGMA busy_timeout").fetchone()
+    if row is None or type(row[0]) is not int or int(row[0]) < 0:
+        raise GuardedOperationCheckpointError("could not read busy_timeout")
+    current = int(row[0])
+    now = time.monotonic()
+    if now >= normalized:
+        raise GuardedOperationDeadlineError(
+            "guarded operation deadline exceeded refreshing busy-time budget"
+        )
+    remaining_ms = max(1, math.ceil((normalized - now) * 1000))
+    bounded = min(current, remaining_ms)
+    if bounded != current:
+        conn.execute(f"PRAGMA busy_timeout={bounded}")
+    observed = conn.execute("PRAGMA busy_timeout").fetchone()
+    if observed is None or int(observed[0]) != bounded:
+        raise GuardedOperationCheckpointError("could not refresh busy_timeout")
+
+
+def _begin_immediate(conn: sqlite3.Connection, deadline: float | None) -> None:
+    _check_deadline(deadline, "writer transaction acquisition")
+    _refresh_busy_timeout(conn, deadline)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError as exc:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise GuardedOperationDeadlineError(
+                "guarded operation deadline exceeded acquiring writer transaction"
+            ) from exc
+        raise
+    _check_deadline(deadline, "writer-held validation")
+
+
+def _require_writer_held_precondition(
+    conn: sqlite3.Connection,
+    callback: GuardedOperationPrecondition | None,
+    deadline: float | None,
+    *,
+    label: str,
+) -> None:
+    if callback is None:
+        return
+    if not callable(callback):
+        raise ValueError(f"{label} must be callable")
+    _check_deadline(deadline, label)
+    accepted = callback(GuardedReadConnection(conn))
+    if not conn.in_transaction:
+        raise GuardedOperationCheckpointError(
+            f"{label} changed helper transaction ownership"
+        )
+    _check_deadline(deadline, f"{label} result")
+    if accepted is not True:
+        raise GuardedOperationPreconditionError(f"{label} was not proven")
+
+
 def _valid_uuid(value: Any) -> bool:
     return type(value) is str and _UUID_RE.fullmatch(value) is not None
 
@@ -563,29 +735,104 @@ def _genesis(operation_id: str, operation_kind: str, scope: str, descriptor: str
     return hashlib.sha256(json.dumps(["guarded-operation-genesis.v1", operation_id, operation_kind, scope, descriptor, identity, expected_batches, provenance, created_at], ensure_ascii=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-def initialize_guarded_operation(conn: sqlite3.Connection, *, operation_id: str, operation_kind: str, protected_scope: str, descriptor_sha256: str, expected_batch_count: int, provenance: str, created_at: str | None = None) -> dict[str, Any]:
-    """Create one active operation with a deterministic sequence-zero head."""
-    _assert_no_temp_trigger_conflicts(conn); facts = require_guarded_operation_checkpoint_schema(conn)
-    if conn.in_transaction: raise GuardedOperationCheckpointError("initialization requires no caller-owned transaction")
-    if not _valid_uuid(operation_id): raise ValueError("operation_id must be a lowercase UUIDv4")
-    kind, scope, descriptor, provenance = _token(operation_kind, "operation_kind"), _scope(protected_scope, "protected_scope"), _hash(descriptor_sha256, "descriptor_sha256"), _scope(provenance, "provenance")
-    if type(expected_batch_count) is not int or expected_batch_count <= 0: raise ValueError("expected_batch_count must be positive")
-    timestamp = _timestamp(created_at, "created_at") if created_at is not None else _utc_now()
-    identity = str(facts["database_identity_sha256"]); genesis = _genesis(operation_id, kind, scope, descriptor, identity, expected_batch_count, provenance, timestamp)
-    values = (operation_id, kind, scope, descriptor, identity, genesis, expected_batch_count, provenance, timestamp, "active", 0, "initialized", 0, genesis, None, GUARDED_OPERATION_CHECKPOINT_SCHEMA_VERSION)
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        _execute_exact(conn, _INITIALIZE_FUNCTION, 16, values, f"INSERT INTO main.{OPERATIONS_TABLE}(operation_id, operation_kind, protected_scope, descriptor_sha256, database_identity_sha256, operation_genesis_sha256, expected_batch_count, provenance, created_at, lifecycle, head_sequence, head_checkpoint_type, head_batch_number, head_checkpoint_sha256, terminal_at, schema_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", values)
-        _verify_operation_head(conn, operation_id, 0, "initialized", 0, genesis)
-        _commit_with_recovery(
-            conn,
-            operation_id,
-            expected_head=("active", 0, "initialized", 0, genesis, None),
-            previous_head=None,
+def initialize_guarded_operation(
+    conn: sqlite3.Connection,
+    *,
+    operation_id: str,
+    operation_kind: str,
+    protected_scope: str,
+    descriptor_sha256: str,
+    expected_batch_count: int,
+    provenance: str,
+    created_at: str | None = None,
+    precondition: GuardedOperationPrecondition | None = None,
+    deadline: float | None = None,
+) -> dict[str, Any]:
+    """Create an operation after an optional writer-held read precondition."""
+
+    _check_deadline(deadline, "initialization validation")
+    if conn.in_transaction:
+        raise GuardedOperationCheckpointError(
+            "initialization requires no caller-owned transaction"
         )
-    except BaseException:
-        conn.rollback(); raise
-    return inspect_guarded_operation(conn, operation_id)
+    if not _valid_uuid(operation_id):
+        raise ValueError("operation_id must be a lowercase UUIDv4")
+    kind = _token(operation_kind, "operation_kind")
+    scope = _scope(protected_scope, "protected_scope")
+    descriptor = _hash(descriptor_sha256, "descriptor_sha256")
+    normalized_provenance = _scope(provenance, "provenance")
+    if type(expected_batch_count) is not int or expected_batch_count <= 0:
+        raise ValueError("expected_batch_count must be positive")
+    if precondition is not None and not callable(precondition):
+        raise ValueError("precondition must be callable")
+    timestamp = (
+        _timestamp(created_at, "created_at")
+        if created_at is not None
+        else _utc_now()
+    )
+    with _bounded_busy_timeout(conn, deadline):
+        try:
+            _begin_immediate(conn, deadline)
+            _assert_no_temp_trigger_conflicts(conn)
+            facts = require_guarded_operation_checkpoint_schema(conn)
+            identity = str(facts["database_identity_sha256"])
+            genesis = _genesis(
+                operation_id,
+                kind,
+                scope,
+                descriptor,
+                identity,
+                expected_batch_count,
+                normalized_provenance,
+                timestamp,
+            )
+            values = (
+                operation_id,
+                kind,
+                scope,
+                descriptor,
+                identity,
+                genesis,
+                expected_batch_count,
+                normalized_provenance,
+                timestamp,
+                "active",
+                0,
+                "initialized",
+                0,
+                genesis,
+                None,
+                GUARDED_OPERATION_CHECKPOINT_SCHEMA_VERSION,
+            )
+            _require_writer_held_precondition(
+                conn,
+                precondition,
+                deadline,
+                label="initialization precondition",
+            )
+            _check_deadline(deadline, "operation initialization")
+            _execute_exact(
+                conn,
+                _INITIALIZE_FUNCTION,
+                16,
+                values,
+                f"INSERT INTO main.{OPERATIONS_TABLE}(operation_id, operation_kind, protected_scope, descriptor_sha256, database_identity_sha256, operation_genesis_sha256, expected_batch_count, provenance, created_at, lifecycle, head_sequence, head_checkpoint_type, head_batch_number, head_checkpoint_sha256, terminal_at, schema_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                values,
+            )
+            _check_deadline(deadline, "initialization postconditions")
+            _verify_operation_head(conn, operation_id, 0, "initialized", 0, genesis)
+            _check_deadline(deadline, "initialization commit")
+            _refresh_busy_timeout(conn, deadline)
+            _commit_with_recovery(
+                conn,
+                operation_id,
+                expected_head=("active", 0, "initialized", 0, genesis, None),
+                previous_head=None,
+            )
+        except BaseException:
+            conn.rollback()
+            raise
+        return inspect_guarded_operation(conn, operation_id)
 
 
 def _checkpoint_body(values: Mapping[str, Any]) -> bytes:
@@ -658,8 +905,7 @@ def _legal_transition(conn: sqlite3.Connection, operation: sqlite3.Row | tuple[A
     else: raise ValueError("unknown checkpoint type")
 
 
-def _append(conn: sqlite3.Connection, *, operation_id: str, checkpoint_type: str, batch_number: int, effect_sha256: str, prepared_payload: bytes | None = None, pair_count: int | None = None, range_start_file_id: int | None = None, range_end_file_id: int | None = None, prepared_payload_sha256: str | None = None, confirmation_evidence_sha256: str | None = None, recovery_material: bytes | None = None, administrative_provenance: str | None = None, administrative_reason: str | None = None, recorded_at: str | None = None, administrative: bool = False, mapping_effect: MappingEffect | None = None, effect_postcondition: MappingEffectPostcondition | None = None) -> dict[str, Any]:
-    _assert_no_temp_trigger_conflicts(conn); require_guarded_operation_checkpoint_schema(conn)
+def _append_transaction(conn: sqlite3.Connection, *, operation_id: str, checkpoint_type: str, batch_number: int, effect_sha256: str, prepared_payload: bytes | None = None, pair_count: int | None = None, range_start_file_id: int | None = None, range_end_file_id: int | None = None, prepared_payload_sha256: str | None = None, confirmation_evidence_sha256: str | None = None, recovery_material: bytes | None = None, administrative_provenance: str | None = None, administrative_reason: str | None = None, recorded_at: str | None = None, administrative: bool = False, mapping_effect: MappingEffect | None = None, effect_postcondition: MappingEffectPostcondition | None = None, terminal_predicate: GuardedOperationPrecondition | None = None, deadline: float | None = None) -> dict[str, Any]:
     if conn.in_transaction: raise GuardedOperationCheckpointError("checkpoint append requires no caller-owned transaction")
     if not _valid_uuid(operation_id): raise ValueError("operation_id must be a lowercase UUIDv4")
     if type(batch_number) is not int or batch_number < 0: raise ValueError("batch_number must be nonnegative")
@@ -683,8 +929,15 @@ def _append(conn: sqlite3.Connection, *, operation_id: str, checkpoint_type: str
         raise ValueError(
             "transactional effects are allowed only for mapping_applied"
         )
+    if checkpoint_type == "complete":
+        if terminal_predicate is not None and not callable(terminal_predicate):
+            raise ValueError("terminal_predicate must be callable")
+    elif terminal_predicate is not None:
+        raise ValueError("terminal_predicate is allowed only for completion")
     try:
-        conn.execute("BEGIN IMMEDIATE")
+        _begin_immediate(conn, deadline)
+        _assert_no_temp_trigger_conflicts(conn)
+        require_guarded_operation_checkpoint_schema(conn)
         operation = conn.execute(f"SELECT operation_id, operation_kind, protected_scope, descriptor_sha256, database_identity_sha256, operation_genesis_sha256, expected_batch_count, provenance, created_at, lifecycle, head_sequence, head_checkpoint_type, head_batch_number, head_checkpoint_sha256, terminal_at, schema_version FROM main.{OPERATIONS_TABLE} WHERE operation_id = ?", (operation_id,)).fetchone()
         if operation is None: raise GuardedOperationCheckpointError("guarded operation does not exist")
         payload_hash = hashlib.sha256(prepared_payload).hexdigest() if prepared_payload is not None else prepared_payload_sha256
@@ -693,6 +946,13 @@ def _append(conn: sqlite3.Connection, *, operation_id: str, checkpoint_type: str
             if prepared_payload is None or pair_count is None or range_start_file_id is None or range_end_file_id is None: raise ValueError("prepared checkpoints require exact payload, pair count, and range")
         elif prepared_payload is not None: raise ValueError("only prepared checkpoints may introduce a payload")
         _legal_transition(conn, operation, checkpoint_type, batch_number, payload_hash)
+        _require_writer_held_precondition(
+            conn,
+            terminal_predicate,
+            deadline,
+            label="terminal predicate",
+        )
+        _check_deadline(deadline, "checkpoint construction")
         sequence = int(operation[10]) + 1; previous = str(operation[13])
         recovery_hash = hashlib.sha256(recovery_material).hexdigest() if recovery_material is not None else None
         values: dict[str, Any] = {"operation_id": operation_id, "sequence_number": sequence, "checkpoint_type": checkpoint_type, "batch_number": batch_number, "previous_checkpoint_sha256": previous, "descriptor_sha256": str(operation[3]), "database_identity_sha256": str(operation[4]), "pair_count": pair_count, "range_start_file_id": range_start_file_id, "range_end_file_id": range_end_file_id, "prepared_payload_sha256": payload_hash, "prepared_payload": prepared_payload, "prepared_payload_length": len(prepared_payload) if prepared_payload is not None else None, "effect_sha256": effect, "confirmation_evidence_sha256": confirmation_evidence_sha256, "recovery_material": recovery_material, "recovery_material_sha256": recovery_hash, "recovery_material_length": len(recovery_material) if recovery_material is not None else None, "administrative_provenance": administrative_provenance, "administrative_reason": administrative_reason, "recorded_at": timestamp}
@@ -704,19 +964,24 @@ def _append(conn: sqlite3.Connection, *, operation_id: str, checkpoint_type: str
         effect_result: Any = None
         if checkpoint_type == "mapping_applied":
             assert mapping_effect is not None
+            _check_deadline(deadline, "mapping effect")
             effect_result = mapping_effect(effect_connection)
             if not conn.in_transaction:
                 raise GuardedOperationCheckpointError(
                     "mapping effect changed helper transaction ownership"
                 )
+            _check_deadline(deadline, "mapping effect result")
+        _check_deadline(deadline, "checkpoint insert")
         _execute_exact(conn, _ADMIN_FUNCTION if administrative else _CHECKPOINT_FUNCTION, 24, checkpoint_values, f"INSERT INTO main.{CHECKPOINTS_TABLE}({', '.join(columns)}) VALUES ({placeholders})", checkpoint_values)
         terminal = timestamp if checkpoint_type in ("complete", "abandoned") else None
         lifecycle = "complete" if checkpoint_type == "complete" else "abandoned" if checkpoint_type == "abandoned" else "active"
         new_operation = tuple(operation[:9]) + (lifecycle, sequence, checkpoint_type, batch_number, values["checkpoint_sha256"], terminal, GUARDED_OPERATION_CHECKPOINT_SCHEMA_VERSION)
         head_expected = (str(operation[0]), str(operation[9]), int(operation[10]), str(operation[11]), int(operation[12]), str(operation[13]), operation[14], *new_operation)
+        _check_deadline(deadline, "operation head advance")
         _execute_exact(conn, _HEAD_FUNCTION, 23, head_expected, f"UPDATE main.{OPERATIONS_TABLE} SET lifecycle=?, head_sequence=?, head_checkpoint_type=?, head_batch_number=?, head_checkpoint_sha256=?, terminal_at=? WHERE operation_id=?", (lifecycle, sequence, checkpoint_type, batch_number, values["checkpoint_sha256"], terminal, operation_id))
         if checkpoint_type == "mapping_applied":
             assert effect_postcondition is not None
+            _check_deadline(deadline, "mapping effect postcondition")
             if effect_postcondition(effect_connection, effect_result) is not True:
                 raise GuardedOperationCheckpointError(
                     "mapping effect postcondition was not proven"
@@ -725,9 +990,13 @@ def _append(conn: sqlite3.Connection, *, operation_id: str, checkpoint_type: str
                 raise GuardedOperationCheckpointError(
                     "mapping effect postcondition changed transaction ownership"
                 )
+            _check_deadline(deadline, "mapping effect postcondition result")
+        _check_deadline(deadline, "checkpoint postconditions")
         _verify_operation_head(conn, operation_id, sequence, checkpoint_type, batch_number, values["checkpoint_sha256"])
         count = conn.execute(f"SELECT COUNT(*) FROM main.{CHECKPOINTS_TABLE} WHERE operation_id=? AND sequence_number=?", (operation_id, sequence)).fetchone()
         if count is None or int(count[0]) != 1: raise GuardedOperationCheckpointError("checkpoint postcondition mismatch")
+        _check_deadline(deadline, "checkpoint commit")
+        _refresh_busy_timeout(conn, deadline)
         _commit_with_recovery(
             conn,
             operation_id,
@@ -753,11 +1022,22 @@ def _append(conn: sqlite3.Connection, *, operation_id: str, checkpoint_type: str
     return inspect_guarded_operation(conn, operation_id)
 
 
-def append_prepared_checkpoint(conn: sqlite3.Connection, *, operation_id: str, batch_number: int, payload: bytes, pair_count: int, range_start_file_id: int, range_end_file_id: int, effect_sha256: str, recorded_at: str | None = None) -> dict[str, Any]:
-    return _append(conn, operation_id=operation_id, checkpoint_type="prepared", batch_number=batch_number, prepared_payload=payload, pair_count=pair_count, range_start_file_id=range_start_file_id, range_end_file_id=range_end_file_id, effect_sha256=effect_sha256, recorded_at=recorded_at)
+def _append(
+    conn: sqlite3.Connection,
+    *,
+    deadline: float | None = None,
+    **arguments: Any,
+) -> dict[str, Any]:
+    _check_deadline(deadline, "checkpoint validation")
+    with _bounded_busy_timeout(conn, deadline):
+        return _append_transaction(conn, deadline=deadline, **arguments)
 
 
-def append_mapping_applied_checkpoint(conn: sqlite3.Connection, *, operation_id: str, batch_number: int, prepared_payload_sha256: str, effect_sha256: str, effect: MappingEffect, verify_effect: MappingEffectPostcondition, confirmation_evidence_sha256: str | None = None, recovery_material: bytes | None = None, recorded_at: str | None = None) -> dict[str, Any]:
+def append_prepared_checkpoint(conn: sqlite3.Connection, *, operation_id: str, batch_number: int, payload: bytes, pair_count: int, range_start_file_id: int, range_end_file_id: int, effect_sha256: str, recorded_at: str | None = None, deadline: float | None = None) -> dict[str, Any]:
+    return _append(conn, operation_id=operation_id, checkpoint_type="prepared", batch_number=batch_number, prepared_payload=payload, pair_count=pair_count, range_start_file_id=range_start_file_id, range_end_file_id=range_end_file_id, effect_sha256=effect_sha256, recorded_at=recorded_at, deadline=deadline)
+
+
+def append_mapping_applied_checkpoint(conn: sqlite3.Connection, *, operation_id: str, batch_number: int, prepared_payload_sha256: str, effect_sha256: str, effect: MappingEffect, verify_effect: MappingEffectPostcondition, confirmation_evidence_sha256: str | None = None, recovery_material: bytes | None = None, recorded_at: str | None = None, deadline: float | None = None) -> dict[str, Any]:
     """Apply one exact caller effect and checkpoint it in one owned transaction."""
 
     return _append(
@@ -772,22 +1052,23 @@ def append_mapping_applied_checkpoint(conn: sqlite3.Connection, *, operation_id:
         recorded_at=recorded_at,
         mapping_effect=effect,
         effect_postcondition=verify_effect,
+        deadline=deadline,
     )
 
 
-def append_committed_checkpoint(conn: sqlite3.Connection, *, operation_id: str, batch_number: int, effect_sha256: str, recorded_at: str | None = None) -> dict[str, Any]:
-    return _append(conn, operation_id=operation_id, checkpoint_type="committed", batch_number=batch_number, effect_sha256=effect_sha256, recorded_at=recorded_at)
+def append_committed_checkpoint(conn: sqlite3.Connection, *, operation_id: str, batch_number: int, effect_sha256: str, recorded_at: str | None = None, deadline: float | None = None) -> dict[str, Any]:
+    return _append(conn, operation_id=operation_id, checkpoint_type="committed", batch_number=batch_number, effect_sha256=effect_sha256, recorded_at=recorded_at, deadline=deadline)
 
 
-def complete_guarded_operation(conn: sqlite3.Connection, *, operation_id: str, effect_sha256: str, recorded_at: str | None = None) -> dict[str, Any]:
-    operation = inspect_guarded_operation(conn, operation_id)
-    return _append(conn, operation_id=operation_id, checkpoint_type="complete", batch_number=int(operation["head_batch_number"]), effect_sha256=effect_sha256, recorded_at=recorded_at)
+def complete_guarded_operation(conn: sqlite3.Connection, *, operation_id: str, effect_sha256: str, recorded_at: str | None = None, terminal_predicate: GuardedOperationPrecondition | None = None, deadline: float | None = None) -> dict[str, Any]:
+    operation = inspect_guarded_operation(conn, operation_id, deadline=deadline)
+    return _append(conn, operation_id=operation_id, checkpoint_type="complete", batch_number=int(operation["head_batch_number"]), effect_sha256=effect_sha256, recorded_at=recorded_at, terminal_predicate=terminal_predicate, deadline=deadline)
 
 
-def abandon_guarded_operation(conn: sqlite3.Connection, *, operation_id: str, administrative_provenance: str, administrative_reason: str, recorded_at: str | None = None) -> dict[str, Any]:
-    operation = inspect_guarded_operation(conn, operation_id)
+def abandon_guarded_operation(conn: sqlite3.Connection, *, operation_id: str, administrative_provenance: str, administrative_reason: str, recorded_at: str | None = None, deadline: float | None = None) -> dict[str, Any]:
+    operation = inspect_guarded_operation(conn, operation_id, deadline=deadline)
     reason = _scope(administrative_reason, "administrative_reason")
-    return _append(conn, operation_id=operation_id, checkpoint_type="abandoned", batch_number=int(operation["head_batch_number"]), effect_sha256=hashlib.sha256(reason.encode("ascii")).hexdigest(), administrative_provenance=administrative_provenance, administrative_reason=reason, recorded_at=recorded_at, administrative=True)
+    return _append(conn, operation_id=operation_id, checkpoint_type="abandoned", batch_number=int(operation["head_batch_number"]), effect_sha256=hashlib.sha256(reason.encode("ascii")).hexdigest(), administrative_provenance=administrative_provenance, administrative_reason=reason, recorded_at=recorded_at, administrative=True, deadline=deadline)
 
 
 def _verify_operation_head(conn: sqlite3.Connection, operation_id: str, sequence: int, checkpoint_type: str, batch: int, checkpoint_hash: str) -> None:
@@ -874,18 +1155,48 @@ def _commit_with_recovery(
         )
 
 
-def inspect_guarded_operation(conn: sqlite3.Connection, operation_id: str) -> dict[str, Any]:
-    if not _valid_uuid(operation_id): raise ValueError("operation_id must be a lowercase UUIDv4")
-    require_guarded_operation_checkpoint_schema(conn)
-    row = conn.execute(f"SELECT operation_id, operation_kind, protected_scope, descriptor_sha256, database_identity_sha256, operation_genesis_sha256, expected_batch_count, provenance, created_at, lifecycle, head_sequence, head_checkpoint_type, head_batch_number, head_checkpoint_sha256, terminal_at FROM main.{OPERATIONS_TABLE} WHERE operation_id=?", (operation_id,)).fetchone()
-    if row is None: raise GuardedOperationCheckpointError("guarded operation does not exist")
-    columns = ("operation_id", "operation_kind", "protected_scope", "descriptor_sha256", "database_identity_sha256", "operation_genesis_sha256", "expected_batch_count", "provenance", "created_at", "lifecycle", "head_sequence", "head_checkpoint_type", "head_batch_number", "head_checkpoint_sha256", "terminal_at")
-    result = dict(zip(columns, row))
-    result["chain_valid"] = verify_guarded_operation_chain(conn, operation_id)
-    return result
+def inspect_guarded_operation(
+    conn: sqlite3.Connection,
+    operation_id: str,
+    *,
+    deadline: float | None = None,
+) -> dict[str, Any]:
+    _check_deadline(deadline, "operation inspection")
+    if not _valid_uuid(operation_id):
+        raise ValueError("operation_id must be a lowercase UUIDv4")
+    with _bounded_busy_timeout(conn, deadline):
+        require_guarded_operation_checkpoint_schema(conn)
+        _check_deadline(deadline, "operation row inspection")
+        row = conn.execute(f"SELECT operation_id, operation_kind, protected_scope, descriptor_sha256, database_identity_sha256, operation_genesis_sha256, expected_batch_count, provenance, created_at, lifecycle, head_sequence, head_checkpoint_type, head_batch_number, head_checkpoint_sha256, terminal_at FROM main.{OPERATIONS_TABLE} WHERE operation_id=?", (operation_id,)).fetchone()
+        if row is None:
+            raise GuardedOperationCheckpointError("guarded operation does not exist")
+        columns = ("operation_id", "operation_kind", "protected_scope", "descriptor_sha256", "database_identity_sha256", "operation_genesis_sha256", "expected_batch_count", "provenance", "created_at", "lifecycle", "head_sequence", "head_checkpoint_type", "head_batch_number", "head_checkpoint_sha256", "terminal_at")
+        result = dict(zip(columns, row))
+        _check_deadline(deadline, "operation chain inspection")
+        result["chain_valid"] = verify_guarded_operation_chain(
+            conn, operation_id, deadline=deadline
+        )
+        _check_deadline(deadline, "operation inspection result")
+        return result
 
 
-def retrieve_prepared_payload(conn: sqlite3.Connection, *, operation_id: str, batch_number: int) -> bytes:
+def retrieve_prepared_payload(
+    conn: sqlite3.Connection,
+    *,
+    operation_id: str,
+    batch_number: int,
+    deadline: float | None = None,
+) -> bytes:
+    _check_deadline(deadline, "prepared payload retrieval")
+    with _bounded_busy_timeout(conn, deadline):
+        payload = _retrieve_prepared_payload(
+            conn, operation_id=operation_id, batch_number=batch_number
+        )
+        _check_deadline(deadline, "prepared payload retrieval result")
+        return payload
+
+
+def _retrieve_prepared_payload(conn: sqlite3.Connection, *, operation_id: str, batch_number: int) -> bytes:
     if type(batch_number) is not int or batch_number <= 0: raise ValueError("batch_number must be positive")
     require_guarded_operation_checkpoint_schema(conn)
     rows = conn.execute(
@@ -915,7 +1226,20 @@ def retrieve_prepared_payload(conn: sqlite3.Connection, *, operation_id: str, ba
     return bytes(row[0])
 
 
-def verify_guarded_operation_chain(conn: sqlite3.Connection, operation_id: str) -> bool:
+def verify_guarded_operation_chain(
+    conn: sqlite3.Connection,
+    operation_id: str,
+    *,
+    deadline: float | None = None,
+) -> bool:
+    _check_deadline(deadline, "guarded operation chain verification")
+    with _bounded_busy_timeout(conn, deadline):
+        verified = _verify_guarded_operation_chain(conn, operation_id)
+        _check_deadline(deadline, "guarded operation chain verification result")
+        return verified
+
+
+def _verify_guarded_operation_chain(conn: sqlite3.Connection, operation_id: str) -> bool:
     facts = require_guarded_operation_checkpoint_schema(conn)
     op = conn.execute(
         f"SELECT operation_id, operation_kind, protected_scope, "

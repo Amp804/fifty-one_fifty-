@@ -6,6 +6,8 @@ from pathlib import Path
 import shutil
 import sqlite3
 import tempfile
+import threading
+import time
 import unittest
 import uuid
 from unittest import mock
@@ -123,6 +125,17 @@ class GuardedOperationCheckpointTests(unittest.TestCase):
             effect=effect,
             verify_effect=verify,
         )
+
+    def _committed_operation(
+        self,
+        path: Path,
+        value: int,
+    ) -> tuple[sqlite3.Connection, str]:
+        conn = self._connection(path)
+        self._install(conn)
+        operation_id = self._initialize(conn, value)
+        self._commit_batch(conn, operation_id)
+        return conn, operation_id
 
     @staticmethod
     def _rewrite_checkpoint(
@@ -523,6 +536,563 @@ class GuardedOperationCheckpointTests(unittest.TestCase):
                         ).fetchone()[0],
                         1,
                     )
+
+    def test_writer_held_initialization_precondition_contract(self) -> None:
+        cases = ("true", "false", "raises", "transaction_control", "mutation")
+        for index, case in enumerate(cases, start=40):
+            with self.subTest(case=case):
+                path = Path(self.tmp.name) / f"initialize-precondition-{case}.sqlite"
+                with closing(self._connection(path)) as conn:
+                    self._install(conn)
+                    conn.execute("PRAGMA busy_timeout=3210")
+
+                    def predicate(read_conn):
+                        self.assertTrue(read_conn.in_transaction)
+                        self.assertEqual(read_conn.execute("SELECT 1").fetchone(), (1,))
+                        if case == "false":
+                            return False
+                        if case == "raises":
+                            raise RuntimeError("synthetic predicate failure")
+                        if case == "transaction_control":
+                            read_conn.execute("/* guarded */ COMMIT")
+                        if case == "mutation":
+                            read_conn.execute("INSERT INTO synthetic_mapping_effects VALUES ('x', 1, 'x')")
+                        return True
+
+                    arguments = dict(
+                        operation_id=self._operation_id(index),
+                        operation_kind="uuid_backfill",
+                        protected_scope=f"precondition:{case}",
+                        descriptor_sha256=self.digest,
+                        expected_batch_count=1,
+                        provenance="test.operator",
+                        precondition=predicate,
+                    )
+                    if case == "true":
+                        result = initialize_guarded_operation(conn, **arguments)
+                        self.assertEqual(result["head_checkpoint_type"], "initialized")
+                    else:
+                        with self.assertRaises(Exception):
+                            initialize_guarded_operation(conn, **arguments)
+                    expected = 1 if case == "true" else 0
+                    self.assertEqual(
+                        conn.execute(f"SELECT COUNT(*) FROM {OPERATIONS_TABLE}").fetchone()[0],
+                        expected,
+                    )
+                    self.assertEqual(
+                        conn.execute("PRAGMA busy_timeout").fetchone(), (3210,)
+                    )
+
+    def test_initialization_precondition_holds_writer_exclusion(self) -> None:
+        with closing(self._connection()) as conn:
+            self._install(conn)
+        predicate_entered = threading.Event()
+        writer_attempting = threading.Event()
+        writer_committed = threading.Event()
+        writer_observed_operation: list[int] = []
+
+        def second_writer() -> None:
+            self.assertTrue(predicate_entered.wait(2))
+            with closing(self._connection()) as other:
+                writer_attempting.set()
+                other.execute(
+                    "INSERT INTO synthetic_mapping_effects VALUES ('other', 1, 'after')"
+                )
+                writer_observed_operation.append(
+                    int(
+                        other.execute(
+                            f"SELECT COUNT(*) FROM {OPERATIONS_TABLE}"
+                        ).fetchone()[0]
+                    )
+                )
+                other.commit()
+                writer_committed.set()
+
+        worker = threading.Thread(target=second_writer)
+        worker.start()
+        with closing(self._connection()) as conn:
+            def predicate(read_conn):
+                self.assertTrue(read_conn.in_transaction)
+                predicate_entered.set()
+                self.assertTrue(writer_attempting.wait(2))
+                self.assertFalse(writer_committed.wait(0.2))
+                return True
+
+            result = initialize_guarded_operation(
+                conn,
+                operation_id=self._operation_id(46),
+                operation_kind="uuid_backfill",
+                protected_scope="precondition:concurrent",
+                descriptor_sha256=self.digest,
+                expected_batch_count=1,
+                provenance="test.operator",
+                precondition=predicate,
+            )
+            self.assertEqual(result["head_checkpoint_type"], "initialized")
+        worker.join(3)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(writer_committed.is_set())
+        self.assertEqual(writer_observed_operation, [1])
+
+    def test_initialization_precondition_can_use_external_observer(self) -> None:
+        with closing(self._connection()) as setup:
+            self._install(setup)
+            setup.execute(
+                "CREATE TABLE external_observation(singleton INTEGER PRIMARY KEY, value INTEGER)"
+            )
+            setup.execute("INSERT INTO external_observation VALUES (1, 0)")
+            setup.commit()
+        with closing(self._connection()) as observer:
+            before = int(
+                observer.execute(
+                    "SELECT value FROM external_observation WHERE singleton=1"
+                ).fetchone()[0]
+            )
+            with closing(self._connection()) as other:
+                other.execute("UPDATE external_observation SET value=1 WHERE singleton=1")
+                other.commit()
+            with closing(self._connection()) as conn:
+                with self.assertRaises(checkpoint.GuardedOperationPreconditionError):
+                    initialize_guarded_operation(
+                        conn,
+                        operation_id=self._operation_id(47),
+                        operation_kind="uuid_backfill",
+                        protected_scope="precondition:external-observer",
+                        descriptor_sha256=self.digest,
+                        expected_batch_count=1,
+                        provenance="test.operator",
+                        precondition=lambda _read_conn: int(
+                            observer.execute(
+                                "SELECT value FROM external_observation WHERE singleton=1"
+                            ).fetchone()[0]
+                        ) == before,
+                    )
+                self.assertEqual(
+                    conn.execute(f"SELECT COUNT(*) FROM {OPERATIONS_TABLE}").fetchone()[0],
+                    0,
+                )
+
+    def test_writer_held_completion_predicate_contract_and_rollback(self) -> None:
+        cases = ("true", "false", "raises", "transaction_control", "mutation", "checkpoint")
+        for index, case in enumerate(cases, start=50):
+            with self.subTest(case=case):
+                path = Path(self.tmp.name) / f"complete-predicate-{case}.sqlite"
+                conn, operation_id = self._committed_operation(path, index)
+                with closing(conn):
+                    conn.execute("PRAGMA busy_timeout=3211")
+                    predicate_called = {"value": False}
+
+                    def predicate(read_conn):
+                        predicate_called["value"] = True
+                        self.assertTrue(read_conn.in_transaction)
+                        self.assertEqual(
+                            read_conn.execute(
+                                f"SELECT head_checkpoint_type FROM {OPERATIONS_TABLE} WHERE operation_id=?",
+                                (operation_id,),
+                            ).fetchone(),
+                            ("committed",),
+                        )
+                        if case == "false":
+                            return False
+                        if case == "raises":
+                            raise RuntimeError("synthetic terminal predicate failure")
+                        if case == "transaction_control":
+                            read_conn.execute("-- guarded\nROLLBACK")
+                        if case == "mutation":
+                            read_conn.execute("DELETE FROM synthetic_mapping_effects")
+                        return True
+
+                    original = checkpoint._execute_exact
+
+                    def execute_exact(*args, **kwargs):
+                        if case == "checkpoint" and args[1] == checkpoint._CHECKPOINT_FUNCTION:
+                            raise RuntimeError("synthetic complete checkpoint failure")
+                        return original(*args, **kwargs)
+
+                    with mock.patch.object(
+                        checkpoint, "_execute_exact", side_effect=execute_exact
+                    ):
+                        if case == "true":
+                            result = complete_guarded_operation(
+                                conn,
+                                operation_id=operation_id,
+                                effect_sha256=self.digest,
+                                terminal_predicate=predicate,
+                            )
+                            self.assertEqual(result["lifecycle"], "complete")
+                        else:
+                            with self.assertRaises(Exception):
+                                complete_guarded_operation(
+                                    conn,
+                                    operation_id=operation_id,
+                                    effect_sha256=self.digest,
+                                    terminal_predicate=predicate,
+                                )
+                    self.assertTrue(predicate_called["value"])
+                    state = inspect_guarded_operation(conn, operation_id)
+                    self.assertEqual(
+                        state["lifecycle"], "complete" if case == "true" else "active"
+                    )
+                    self.assertEqual(
+                        state["head_checkpoint_type"],
+                        "complete" if case == "true" else "committed",
+                    )
+                    self.assertEqual(
+                        conn.execute("PRAGMA busy_timeout").fetchone(), (3211,)
+                    )
+
+    def test_completion_predicate_holds_writer_exclusion(self) -> None:
+        conn, operation_id = self._committed_operation(self.path, 60)
+        predicate_entered = threading.Event()
+        writer_attempting = threading.Event()
+        writer_committed = threading.Event()
+        writer_observed_lifecycle: list[str] = []
+
+        def second_writer() -> None:
+            self.assertTrue(predicate_entered.wait(2))
+            with closing(self._connection()) as other:
+                writer_attempting.set()
+                other.execute(
+                    "INSERT INTO synthetic_mapping_effects VALUES ('other', 2, 'after')"
+                )
+                writer_observed_lifecycle.append(
+                    str(
+                        other.execute(
+                            f"SELECT lifecycle FROM {OPERATIONS_TABLE} WHERE operation_id=?",
+                            (operation_id,),
+                        ).fetchone()[0]
+                    )
+                )
+                other.commit()
+                writer_committed.set()
+
+        worker = threading.Thread(target=second_writer)
+        worker.start()
+        with closing(conn):
+            def predicate(read_conn):
+                self.assertTrue(read_conn.in_transaction)
+                predicate_entered.set()
+                self.assertTrue(writer_attempting.wait(2))
+                self.assertFalse(writer_committed.wait(0.2))
+                return True
+
+            result = complete_guarded_operation(
+                conn,
+                operation_id=operation_id,
+                effect_sha256=self.digest,
+                terminal_predicate=predicate,
+            )
+            self.assertEqual(result["lifecycle"], "complete")
+        worker.join(3)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(writer_committed.is_set())
+        self.assertEqual(writer_observed_lifecycle, ["complete"])
+
+    def test_deadline_bounds_lock_wait_and_restores_busy_timeout(self) -> None:
+        with closing(self._connection()) as setup:
+            self._install(setup)
+        blocker = self._connection()
+        blocker.execute("BEGIN IMMEDIATE")
+        try:
+            with closing(self._connection()) as conn:
+                conn.execute("PRAGMA busy_timeout=4321")
+                started = time.monotonic()
+                with self.assertRaises(checkpoint.GuardedOperationDeadlineError):
+                    initialize_guarded_operation(
+                        conn,
+                        operation_id=self._operation_id(61),
+                        operation_kind="uuid_backfill",
+                        protected_scope="deadline:busy",
+                        descriptor_sha256=self.digest,
+                        expected_batch_count=1,
+                        provenance="test.operator",
+                        deadline=time.monotonic() + 0.15,
+                    )
+                elapsed = time.monotonic() - started
+                self.assertLess(elapsed, 1.0)
+                self.assertGreater(elapsed, 0.05)
+                self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone(), (4321,))
+        finally:
+            blocker.rollback()
+            blocker.close()
+        with closing(self._connection()) as conn:
+            self.assertEqual(
+                conn.execute(f"SELECT COUNT(*) FROM {OPERATIONS_TABLE}").fetchone()[0],
+                0,
+            )
+
+    def test_deadline_refreshes_busy_cap_before_commit(self) -> None:
+        with closing(self._connection()) as conn:
+            self._install(conn)
+            conn.execute("PRAGMA busy_timeout=5000")
+            clock = {"now": 0.0}
+            observed_commit_timeouts: list[int] = []
+            real_commit = checkpoint._commit_with_recovery
+
+            def observe_commit(inner, *args, **kwargs):
+                observed_commit_timeouts.append(
+                    int(inner.execute("PRAGMA busy_timeout").fetchone()[0])
+                )
+                return real_commit(inner, *args, **kwargs)
+
+            def consume_budget(_read):
+                clock["now"] = 9.0
+                return True
+
+            with mock.patch.object(
+                checkpoint.time, "monotonic", side_effect=lambda: clock["now"]
+            ), mock.patch.object(
+                checkpoint,
+                "_commit_with_recovery",
+                side_effect=observe_commit,
+            ):
+                result = initialize_guarded_operation(
+                    conn,
+                    operation_id=self._operation_id(68),
+                    operation_kind="uuid_backfill",
+                    protected_scope="deadline:commit-refresh",
+                    descriptor_sha256=self.digest,
+                    expected_batch_count=1,
+                    provenance="test.operator",
+                    precondition=consume_budget,
+                    deadline=10.0,
+                )
+            self.assertEqual(result["head_checkpoint_type"], "initialized")
+            self.assertEqual(observed_commit_timeouts, [1000])
+            self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone(), (5000,))
+
+    def test_deadline_stages_block_before_transition_and_restore_timeout(self) -> None:
+        with closing(self._connection()) as conn:
+            self._install(conn)
+            conn.execute("PRAGMA busy_timeout=3456")
+            expired = time.monotonic() - 1
+            with self.assertRaises(checkpoint.GuardedOperationDeadlineError):
+                initialize_guarded_operation(
+                    conn,
+                    operation_id=self._operation_id(62),
+                    operation_kind="uuid_backfill",
+                    protected_scope="deadline:expired",
+                    descriptor_sha256=self.digest,
+                    expected_batch_count=1,
+                    provenance="test.operator",
+                    deadline=expired,
+                )
+            self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone(), (3456,))
+
+            clock = {"now": 0.0}
+            predicate_called = {"value": False}
+            real_require = checkpoint.require_guarded_operation_checkpoint_schema
+
+            def expire_after_lock(inner):
+                facts = real_require(inner)
+                clock["now"] = 2.0
+                return facts
+
+            with mock.patch.object(
+                checkpoint.time, "monotonic", side_effect=lambda: clock["now"]
+            ), mock.patch.object(
+                checkpoint,
+                "require_guarded_operation_checkpoint_schema",
+                side_effect=expire_after_lock,
+            ):
+                with self.assertRaises(checkpoint.GuardedOperationDeadlineError):
+                    initialize_guarded_operation(
+                        conn,
+                        operation_id=self._operation_id(63),
+                        operation_kind="uuid_backfill",
+                        protected_scope="deadline:after-lock",
+                        descriptor_sha256=self.digest,
+                        expected_batch_count=1,
+                        provenance="test.operator",
+                        precondition=lambda _read: predicate_called.update(value=True) or True,
+                        deadline=1.0,
+                    )
+            self.assertFalse(predicate_called["value"])
+            self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone(), (3456,))
+
+            clock["now"] = 0.0
+
+            def expires_in_callback(_read):
+                clock["now"] = 2.0
+                return True
+
+            with mock.patch.object(
+                checkpoint.time, "monotonic", side_effect=lambda: clock["now"]
+            ):
+                with self.assertRaises(checkpoint.GuardedOperationDeadlineError):
+                    initialize_guarded_operation(
+                        conn,
+                        operation_id=self._operation_id(64),
+                        operation_kind="uuid_backfill",
+                        protected_scope="deadline:after-predicate",
+                        descriptor_sha256=self.digest,
+                        expected_batch_count=1,
+                        provenance="test.operator",
+                        precondition=expires_in_callback,
+                        deadline=1.0,
+                    )
+            self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone(), (3456,))
+            self.assertEqual(
+                conn.execute(f"SELECT COUNT(*) FROM {OPERATIONS_TABLE}").fetchone()[0],
+                0,
+            )
+
+    def test_deadline_covers_completion_and_batch_transitions(self) -> None:
+        conn, operation_id = self._committed_operation(self.path, 65)
+        with closing(conn):
+            conn.execute("PRAGMA busy_timeout=2345")
+            clock = {"now": 0.0}
+
+            def expire_terminal(_read):
+                clock["now"] = 2.0
+                return True
+
+            with mock.patch.object(
+                checkpoint.time, "monotonic", side_effect=lambda: clock["now"]
+            ):
+                with self.assertRaises(checkpoint.GuardedOperationDeadlineError):
+                    complete_guarded_operation(
+                        conn,
+                        operation_id=operation_id,
+                        effect_sha256=self.digest,
+                        terminal_predicate=expire_terminal,
+                        deadline=1.0,
+                    )
+            self.assertEqual(
+                inspect_guarded_operation(conn, operation_id)["head_checkpoint_type"],
+                "committed",
+            )
+            self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone(), (2345,))
+            with self.assertRaises(checkpoint.GuardedOperationDeadlineError):
+                abandon_guarded_operation(
+                    conn,
+                    operation_id=operation_id,
+                    administrative_provenance="test.admin",
+                    administrative_reason="expired abandonment must not proceed",
+                    deadline=time.monotonic() - 1,
+                )
+            self.assertEqual(
+                inspect_guarded_operation(conn, operation_id)["head_checkpoint_type"],
+                "committed",
+            )
+
+        path = Path(self.tmp.name) / "deadline-transitions.sqlite"
+        with closing(self._connection(path)) as conn:
+            self._install(conn)
+            operation_id = self._initialize(conn, 66)
+            expired = time.monotonic() - 1
+            with self.assertRaises(checkpoint.GuardedOperationDeadlineError):
+                inspect_guarded_operation(conn, operation_id, deadline=expired)
+            with self.assertRaises(checkpoint.GuardedOperationDeadlineError):
+                append_prepared_checkpoint(
+                    conn,
+                    operation_id=operation_id,
+                    batch_number=1,
+                    payload=b"payload",
+                    pair_count=1,
+                    range_start_file_id=1,
+                    range_end_file_id=1,
+                    effect_sha256=self.digest,
+                    deadline=expired,
+                )
+            self.assertEqual(inspect_guarded_operation(conn, operation_id)["head_checkpoint_type"], "initialized")
+            payload = self._prepared(conn, operation_id)
+            with self.assertRaises(checkpoint.GuardedOperationDeadlineError):
+                retrieve_prepared_payload(
+                    conn,
+                    operation_id=operation_id,
+                    batch_number=1,
+                    deadline=expired,
+                )
+            with self.assertRaises(checkpoint.GuardedOperationDeadlineError):
+                verify_guarded_operation_chain(
+                    conn, operation_id, deadline=expired
+                )
+            with self.assertRaises(checkpoint.GuardedOperationDeadlineError):
+                append_mapping_applied_checkpoint(
+                    conn,
+                    operation_id=operation_id,
+                    batch_number=1,
+                    prepared_payload_sha256=hashlib.sha256(payload).hexdigest(),
+                    effect_sha256=self.digest,
+                    effect=lambda _effect_conn: 1,
+                    verify_effect=lambda _effect_conn, _result: True,
+                    deadline=expired,
+                )
+            self.assertEqual(inspect_guarded_operation(conn, operation_id)["head_checkpoint_type"], "prepared")
+            self._mapping_applied(conn, operation_id, 1, payload)
+            with self.assertRaises(checkpoint.GuardedOperationDeadlineError):
+                append_committed_checkpoint(
+                    conn,
+                    operation_id=operation_id,
+                    batch_number=1,
+                    effect_sha256=self.digest,
+                    deadline=expired,
+                )
+            self.assertEqual(inspect_guarded_operation(conn, operation_id)["head_checkpoint_type"], "mapping_applied")
+
+    def test_sufficient_deadline_preserves_full_operation(self) -> None:
+        with closing(self._connection()) as conn:
+            self._install(conn)
+            deadline = time.monotonic() + 10
+            operation_id = initialize_guarded_operation(
+                conn,
+                operation_id=self._operation_id(67),
+                operation_kind="uuid_backfill",
+                protected_scope="deadline:sufficient",
+                descriptor_sha256=self.digest,
+                expected_batch_count=1,
+                provenance="test.operator",
+                precondition=lambda read_conn: read_conn.execute("SELECT 1").fetchone() == (1,),
+                deadline=deadline,
+            )["operation_id"]
+            payload = b"deadline-payload"
+            append_prepared_checkpoint(
+                conn,
+                operation_id=operation_id,
+                batch_number=1,
+                payload=payload,
+                pair_count=1,
+                range_start_file_id=1,
+                range_end_file_id=1,
+                effect_sha256=self.digest,
+                deadline=deadline,
+            )
+            append_mapping_applied_checkpoint(
+                conn,
+                operation_id=operation_id,
+                batch_number=1,
+                prepared_payload_sha256=hashlib.sha256(payload).hexdigest(),
+                effect_sha256=self.digest,
+                effect=lambda effect_conn: effect_conn.execute(
+                    "INSERT INTO synthetic_mapping_effects VALUES (?, 1, 'done')",
+                    (operation_id,),
+                ).rowcount,
+                verify_effect=lambda effect_conn, result: result == 1 and effect_conn.execute(
+                    "SELECT COUNT(*) FROM synthetic_mapping_effects WHERE operation_id=?",
+                    (operation_id,),
+                ).fetchone() == (1,),
+                deadline=deadline,
+            )
+            append_committed_checkpoint(
+                conn,
+                operation_id=operation_id,
+                batch_number=1,
+                effect_sha256=self.digest,
+                deadline=deadline,
+            )
+            result = complete_guarded_operation(
+                conn,
+                operation_id=operation_id,
+                effect_sha256=self.digest,
+                terminal_predicate=lambda read_conn: read_conn.execute(
+                    "SELECT COUNT(*) FROM synthetic_mapping_effects WHERE operation_id=?",
+                    (operation_id,),
+                ).fetchone() == (1,),
+                deadline=deadline,
+            )
+            self.assertEqual(result["lifecycle"], "complete")
+            self.assertTrue(result["chain_valid"])
 
     def test_verifier_reconstructs_operation_bound_state(self) -> None:
         cases = ("descriptor", "database_identity", "batch", "genesis", "lifecycle")

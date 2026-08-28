@@ -86,6 +86,31 @@ commit the helper verifies the exact row, head, and sequence. Any exception
 rolls back the transaction. Caller-local TEMP triggers targeting a protected
 table are rejected before the transaction begins.
 
+`initialize_guarded_operation` accepts an optional `precondition`. The helper
+first obtains its `BEGIN IMMEDIATE` writer transaction, revalidates the exact
+checkpoint schema while writer exclusion is held, and then invokes the
+precondition immediately before the authorized operation insert. A result of
+exactly `True` permits initialization. False, another value, a callback
+exception, or a callback contract violation rolls back without an operation
+row. The callback may close over an already-open external read-only observer;
+the foundation deliberately does not interpret that observer's facts.
+
+`complete_guarded_operation` similarly accepts an optional
+`terminal_predicate`. The helper obtains writer exclusion, proves the operation
+is legally eligible for complete coverage, invokes the predicate, and only
+then inserts the complete checkpoint and advances the terminal head in the
+same transaction. No second SQLite writer can commit between a successful
+predicate and the complete transition. Predicate failure or any later
+checkpoint/head/postcondition failure rolls the entire transition back to the
+prior committed head.
+
+Both callbacks receive `GuardedReadConnection`, a narrower facade than the
+mapping-effect connection. It exposes only single `SELECT` execution and the
+transaction-state observation. Mutation and transaction-control statements,
+including whitespace/comment-prefixed `BEGIN`, `COMMIT`, `END`, `ROLLBACK`,
+`SAVEPOINT`, and `RELEASE`, are rejected. This remains a contract for
+repository-controlled callbacks rather than a hostile-code sandbox.
+
 `mapping_applied` additionally requires an effect callback and an effect
 postcondition. The helper invokes the effect through a deliberately restricted
 connection facade inside that same transaction, appends the checkpoint and
@@ -117,6 +142,31 @@ verified is reported as `postcommit_verification_indeterminate`.
 Database-path discovery (`PRAGMA database_list`) is part of that protected
 inspection path, so its failure is likewise an inspection failure rather than
 an unclassified SQLite exception.
+
+## Absolute deadlines
+
+Controlled initialization, prepared, mapping-applied, committed, complete, and
+abandonment transitions accept an optional absolute `time.monotonic()`
+`deadline`. Operation inspection, chain verification, and prepared-payload
+retrieval accept the same representation so a caller can carry one budget
+through recovery. Each controlled mutation checks the deadline before writer
+transaction acquisition and between callback, checkpoint, head, postcondition,
+and commit stages.
+
+For a deadline-bound call, the helper reads the caller connection's current
+`PRAGMA busy_timeout`, caps it to the smaller of that value and the remaining
+absolute budget, and restores and verifies the original value in `finally`.
+The cap is reduced again from the then-current remaining budget before writer
+acquisition and commit, and uses SQLite's millisecond granularity. The helper
+does not claim to preempt an OS, SQLite, or repository callback already
+executing; when such a call returns after the deadline, no later transition
+stage begins.
+
+The deadline is checked immediately before commit. Once commit has started,
+durable-state recovery and independent head inspection retain precedence over
+timeout reporting: the helper continues to classify applied, proven-not-
+applied, contradictory, and indeterminate outcomes instead of guessing that an
+expired budget means rollback.
 
 Schema inspection is strict: all three tables, three indexes, nine triggers,
 singleton facts, and canonical definitions must match exactly. Missing,
