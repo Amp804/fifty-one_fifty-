@@ -138,8 +138,8 @@ class GuardedEffectConnection:
 
     @staticmethod
     def _require_effect_sql(sql: str) -> None:
-        first_token = _first_sql_token(sql, purpose="effect")
-        if first_token in _TRANSACTION_CONTROL_TOKENS:
+        sql_keyword = _first_sql_token(sql, purpose="effect")
+        if sql_keyword in _TRANSACTION_CONTROL_TOKENS:
             raise GuardedOperationCheckpointError(
                 "mapping effect cannot control the helper-owned transaction"
             )
@@ -185,12 +185,12 @@ class GuardedReadConnection:
         sql: str,
         parameters: tuple[Any, ...] | list[Any] = (),
     ) -> sqlite3.Cursor:
-        first_token = _first_sql_token(sql, purpose="precondition")
-        if first_token in _TRANSACTION_CONTROL_TOKENS:
+        sql_keyword = _first_sql_token(sql, purpose="precondition")
+        if sql_keyword in _TRANSACTION_CONTROL_TOKENS:
             raise GuardedOperationCheckpointError(
                 "precondition cannot control the helper-owned transaction"
             )
-        if first_token != "SELECT":
+        if sql_keyword != "SELECT":
             raise GuardedOperationCheckpointError(
                 "precondition connection permits SELECT statements only"
             )
