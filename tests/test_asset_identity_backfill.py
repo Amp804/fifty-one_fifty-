@@ -152,8 +152,8 @@ class AssetIdentityBackfillTests(unittest.TestCase):
     def test_authorization_options_and_schema_trigger_drift_block_before_backup(self) -> None:
         request = self._request(batch_size=2)
         preview = AssetIdentityBackfillExecutor().preview(request)
-        wrong_token = AssetIdentityBackfillExecutor().apply(request.__class__(**{**request.__dict__, "apply": True, "preview_digest": preview["preview_digest"], "acknowledgement": "WRONG"}))
-        self.assertEqual(wrong_token["failure_classification"], "acknowledgement_invalid")
+        wrong_ack_result = AssetIdentityBackfillExecutor().apply(request.__class__(**{**request.__dict__, "apply": True, "preview_digest": preview["preview_digest"], "acknowledgement": "WRONG"}))
+        self.assertEqual(wrong_ack_result["failure_classification"], "acknowledgement_invalid")
         changed_options = AssetIdentityBackfillExecutor().apply(request.__class__(**{**request.__dict__, "apply": True, "batch_size": 3, "preview_digest": preview["preview_digest"], "acknowledgement": BACKFILL_ACKNOWLEDGEMENT}))
         self.assertEqual(changed_options["failure_classification"], "stale_preview")
         changed_target = AssetIdentityBackfillExecutor().preview(self._request(profile="production"))
