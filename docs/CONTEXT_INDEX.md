@@ -26,6 +26,7 @@ For continuity, audit status, current safety boundaries, and the prioritized roa
 - `docs/GUARDED_OPERATION_CHECKPOINT.md`: database-owned guarded-operation history, immutable logical database identity, exact prepared-payload recovery, and the future UUID-backfill integration boundary.
 - `docs/ASSET_IDENTITY_SCHEMA_INSTALLATION.md`: guarded CLI-only `asset_identity.v1` schema installation, preview authorization, verified backup lifecycle, and separately authorized backfill boundary.
 - `docs/VERIFIED_SQLITE_BACKUP.md`: operation-neutral verified SQLite backup engine, composition API, strict artifact ownership, publication, cleanup, deadline, and authorization boundaries.
+- `docs/ASSET_IDENTITY_UUID_BACKFILL.md`: one-time preview-first legacy UUID backfill, PR 0/0A/1 composition, SQLite-authoritative prepared recovery, drift checks, and explicit production boundary.
 - `docs/IDENTITY_SEMANTICS.md`: authoritative compatibility vocabulary for the existing per-`files.file_id` `asset_id`/`file_record_uuid` and the distinct identity concepts it does not represent.
 - `docs/TAG_GAP_AUDITOR.md`: metadata-only audit/proposal schema, read-only runner/reports/API endpoints, and the configured-production quarantine for legacy direct writers.
 - `docs/METADATA_LIFECYCLE_INVENTORY.md`: read-only inventory of metadata, tag storage, relocation readiness, lifecycle gaps, and redacted draft manifest/table options.
