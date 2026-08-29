@@ -25,6 +25,7 @@ For continuity, audit status, current safety boundaries, and the prioritized roa
 - `docs/ASSET_IDENTITY_AND_WORKFLOW_FOUNDATION.md`: additive immutable UUID identity, legacy migration boundary, read-only move reconciliation, configurable workflow-stage policy, and deferred embedded-metadata order.
 - `docs/GUARDED_OPERATION_CHECKPOINT.md`: database-owned guarded-operation history, immutable logical database identity, exact prepared-payload recovery, and the future UUID-backfill integration boundary.
 - `docs/ASSET_IDENTITY_SCHEMA_INSTALLATION.md`: guarded CLI-only `asset_identity.v1` schema installation, preview authorization, verified backup lifecycle, and separately authorized backfill boundary.
+- `docs/ASSET_IDENTITY_SCHEMA_RECONCILIATION.md`: narrow preview-first reconciliation of the repository-proven pre-authorization `asset_identity.v1` state by adding only the canonical INSERT-authorization trigger after a verified backup and writer-held revalidation.
 - `docs/VERIFIED_SQLITE_BACKUP.md`: operation-neutral verified SQLite backup engine, composition API, strict artifact ownership, publication, cleanup, deadline, and authorization boundaries.
 - `docs/ASSET_IDENTITY_UUID_BACKFILL.md`: one-time preview-first legacy UUID backfill, PR 0/0A/1 composition, SQLite-authoritative prepared recovery, drift checks, and explicit production boundary.
 - `docs/IDENTITY_SEMANTICS.md`: authoritative compatibility vocabulary for the existing per-`files.file_id` `asset_id`/`file_record_uuid` and the distinct identity concepts it does not represent.
