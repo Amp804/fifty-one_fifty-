@@ -559,16 +559,48 @@ class AssetIdentityBackfillExecutor:
 
     @staticmethod
     def _verify_pairs(conn: Any, pairs: Sequence[tuple[int, str]], *, deadline: float | None = None, clock: Callable[[], float] = time.monotonic) -> bool:
+        """Prove every accepted pair with one ordered, bounded-parameter scan.
+
+        Prepared payloads are canonical ascending file-id sequences.  Comparing
+        that sequence to authoritative rows in file-id order avoids both an
+        N-point-query loop and an ``IN`` list proportional to the operation.
+        """
+        if not pairs:
+            return False
+        previous_file_id = 0
+        accepted_asset_ids: set[str] = set()
         for file_id, asset_id in pairs:
             if deadline is not None and clock() >= deadline:
                 raise GuardedOperationDeadlineError("backfill deadline exceeded before mapping verification")
-            row = conn.execute(f"SELECT asset_id FROM main.{ASSET_IDENTITY_TABLE} WHERE file_id=?", (file_id,)).fetchone()
-            if row is None or str(row[0]) != asset_id:
+            if type(file_id) is not int or file_id <= previous_file_id:
                 return False
-        count = conn.execute(f"SELECT COUNT(*) FROM main.{ASSET_IDENTITY_TABLE} WHERE asset_id IN ({','.join('?' for _ in pairs)})", tuple(asset_id for _, asset_id in pairs)).fetchone()
+            try:
+                normalized_asset_id = validate_asset_id(asset_id)
+            except ValueError:
+                return False
+            if normalized_asset_id != asset_id or asset_id in accepted_asset_ids:
+                return False
+            previous_file_id = file_id
+            accepted_asset_ids.add(asset_id)
+
+        expected_index = 0
+        for row in conn.execute(
+            f"SELECT file_id, asset_id FROM main.{ASSET_IDENTITY_TABLE} "
+            "WHERE file_id BETWEEN ? AND ? ORDER BY file_id",
+            (pairs[0][0], pairs[-1][0]),
+        ):
+            if deadline is not None and clock() >= deadline:
+                raise GuardedOperationDeadlineError("backfill deadline exceeded during mapping verification")
+            file_id, asset_id = int(row[0]), str(row[1])
+            while expected_index < len(pairs) and pairs[expected_index][0] < file_id:
+                return False
+            if expected_index < len(pairs) and pairs[expected_index][0] == file_id:
+                if asset_id != pairs[expected_index][1]:
+                    return False
+                expected_index += 1
         if deadline is not None and clock() >= deadline:
             raise GuardedOperationDeadlineError("backfill deadline exceeded after mapping verification")
-        return count is not None and int(count[0]) == len(pairs)
+        return expected_index == len(pairs)
 
     def _apply_mapping(self, conn: sqlite3.Connection, operation_id: str, batch: int, pairs: tuple[tuple[int, str], ...], *, deadline: float | None = None) -> None:
         payload = encode_prepared_payload(pairs)
