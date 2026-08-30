@@ -1,9 +1,47 @@
 # Guarded Operation Checkpoint v1
 
-`guarded_operation_checkpoint.v1` is an internal SQLite capability for a
-future guarded UUID backfill. It makes accepted operation state and prepared
-recovery material database-owned. It does not install into production, create
-UUID mappings, invoke a backup, or expose an HTTP/service route.
+`guarded_operation_checkpoint.v1` is an internal SQLite capability for guarded
+operations. It makes accepted operation state and prepared recovery material
+database-owned. The foundation does not itself access production, create UUID
+mappings, invoke a backup, or expose an HTTP/service route. A separate CLI-only
+installer composes the foundation with production authorization and the shared
+verified-backup engine.
+
+## Guarded schema installation
+
+`tools/install_guarded_operation_checkpoint_schema.py` is preview-first and
+requires an explicit `--profile production` (or the exact configured fixture
+target for disposable tests), explicit config, database, and backup-directory
+arguments. Apply additionally requires the exact preview digest, normalized
+operation provenance, and this dedicated acknowledgement:
+
+```text
+INSTALL_GUARDED_OPERATION_CHECKPOINT_SCHEMA
+```
+
+Preview opens the target read-only, accepts only fully absent or exact-ready
+checkpoint state, validates exact `asset_identity.v1` as a prerequisite, and
+binds the target, physical/database identity, current row facts, canonical
+schema fingerprint, backup policy, provenance, timeout, and profile into a
+deterministic descriptor. It creates no backup, UUID, DDL, operation, or
+authority artifact. Partial, altered, or incompatible checkpoint objects are
+blocked; this capability never repairs them.
+
+For an authorized absent-state apply, a read-only `PRAGMA data_version`
+observer is retained across creation and publication of a new verified backup.
+The installer then acquires `BEGIN IMMEDIATE` and, while writer exclusion is
+held, revalidates the exact target and descriptor and proves that the observer
+has seen no intervening commit. Only after those predicates pass does it
+generate the installation UUIDv4 and call the caller-transaction installation
+primitive. The three tables, three indexes, nine triggers, singleton, empty
+operation/checkpoint tables, and unchanged asset-identity facts are verified
+before commit. A fresh query-only connection verifies the durable outcome.
+
+Any pre-commit failure rolls back and retains the verified backup. A commit
+exception is never retried: fresh inspection classifies exact durable install,
+exact non-application, or an indeterminate outcome. A second invocation of an
+exact installed schema is a no-op that preserves its singleton UUID and creates
+no additional backup.
 
 ## Logical database identity
 
@@ -186,8 +224,8 @@ metadata, malformed values, or any other mismatch.
 
 ## Future integration
 
-PR 2 may combine this foundation with PR 0A's separately guarded
-`asset_identities` insert mechanism to apply exact UUID mapping effects. That
-work must still define backfill selection, batching, backups, post-commit
-recovery classification, and any production installation workflow. This module
-does not weaken or bypass either prerequisite.
+The UUID backfill integration combines this foundation with the separately
+guarded `asset_identities` insert mechanism to apply exact UUID mapping effects.
+Schema installation remains a separate, explicitly authorized operation; it
+does not generate mappings or run the backfill. Neither capability weakens or
+bypasses the other's prerequisites.
