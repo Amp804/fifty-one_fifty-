@@ -653,6 +653,60 @@ def _assert_no_temp_trigger_conflicts(conn: sqlite3.Connection) -> None:
         raise GuardedOperationTempTriggerError("caller-local TEMP trigger targets guarded checkpoint tables: " + ", ".join(str(row[0]) for row in rows))
 
 
+def install_guarded_operation_checkpoint_schema_in_transaction(
+    conn: sqlite3.Connection,
+    *,
+    installer_implementation: str = "library_manager.guarded_operation_checkpoint",
+    database_instance_id: str | None = None,
+    installed_at: str | None = None,
+) -> Mapping[str, Any]:
+    """Install exact v1 while preserving caller-owned transaction control."""
+
+    _token(installer_implementation, "installer_implementation")
+    if not conn.in_transaction:
+        raise GuardedOperationCheckpointError(
+            "in-transaction schema installation requires an active caller-owned transaction"
+        )
+    _assert_no_temp_trigger_conflicts(conn)
+    facts = inspect_guarded_operation_checkpoint_schema_connection(conn)
+    if facts["schema_ready"]:
+        return facts
+    expected_names = tuple({**_TABLE_SQL, **_INDEX_SQL, **_TRIGGER_SQL})
+    placeholders = ", ".join("?" for _ in expected_names)
+    existing = conn.execute(
+        "SELECT COUNT(*) FROM main.sqlite_schema "
+        f"WHERE name COLLATE NOCASE IN ({placeholders})",
+        expected_names,
+    ).fetchone()
+    if existing is not None and int(existing[0]) != 0:
+        raise GuardedOperationSchemaError("partial or incompatible guarded checkpoint schema requires reconciliation")
+    instance_id = (
+        str(uuid.uuid4())
+        if database_instance_id is None
+        else database_instance_id
+    )
+    if not _valid_uuid(instance_id):
+        raise ValueError("database_instance_id must be a lowercase UUIDv4")
+    installation_time = _utc_now() if installed_at is None else _timestamp(
+        installed_at, "installed_at"
+    )
+    fingerprint = guarded_operation_checkpoint_schema_definition_fingerprint()
+    expected = (1, GUARDED_OPERATION_CHECKPOINT_SCHEMA_LABEL, GUARDED_OPERATION_CHECKPOINT_SCHEMA_VERSION, instance_id, installation_time, installer_implementation, fingerprint)
+    for sql in _TABLE_SQL.values(): conn.execute(sql)
+    for sql in _INDEX_SQL.values(): conn.execute(sql)
+    for sql in _TRIGGER_SQL.values(): conn.execute(sql)
+    _execute_exact(conn, _INSTALL_FUNCTION, 7, expected, f"INSERT INTO main.{INSTALLATION_TABLE}(singleton, schema_label, schema_version, database_instance_id, installed_at, installer_implementation, definition_sha256) VALUES (?, ?, ?, ?, ?, ?, ?)", expected)
+    installed = inspect_guarded_operation_checkpoint_schema_connection(conn)
+    if (
+        not installed["schema_ready"]
+        or installed["database_instance_id"] != instance_id
+    ):
+        raise GuardedOperationSchemaError(
+            "guarded checkpoint schema post-install verification failed"
+        )
+    return installed
+
+
 def install_guarded_operation_checkpoint_schema(conn: sqlite3.Connection, *, installer_implementation: str = "library_manager.guarded_operation_checkpoint") -> Mapping[str, Any]:
     """Install v1 into a disposable/new DB, or inspect an exact existing v1."""
     _token(installer_implementation, "installer_implementation")
@@ -662,19 +716,12 @@ def install_guarded_operation_checkpoint_schema(conn: sqlite3.Connection, *, ins
     facts = inspect_guarded_operation_checkpoint_schema_connection(conn)
     if facts["schema_ready"]:
         return facts
-    existing = conn.execute("SELECT COUNT(*) FROM main.sqlite_schema WHERE name COLLATE NOCASE IN (?, ?, ?)", (INSTALLATION_TABLE, OPERATIONS_TABLE, CHECKPOINTS_TABLE)).fetchone()
-    if existing is not None and int(existing[0]) != 0:
-        raise GuardedOperationSchemaError("partial or incompatible guarded checkpoint schema requires reconciliation")
-    instance_id = str(uuid.uuid4())
-    installed_at = _utc_now()
-    fingerprint = guarded_operation_checkpoint_schema_definition_fingerprint()
-    expected = (1, GUARDED_OPERATION_CHECKPOINT_SCHEMA_LABEL, GUARDED_OPERATION_CHECKPOINT_SCHEMA_VERSION, instance_id, installed_at, installer_implementation, fingerprint)
     try:
         conn.execute("BEGIN IMMEDIATE")
-        for sql in _TABLE_SQL.values(): conn.execute(sql)
-        for sql in _INDEX_SQL.values(): conn.execute(sql)
-        for sql in _TRIGGER_SQL.values(): conn.execute(sql)
-        _execute_exact(conn, _INSTALL_FUNCTION, 7, expected, f"INSERT INTO main.{INSTALLATION_TABLE}(singleton, schema_label, schema_version, database_instance_id, installed_at, installer_implementation, definition_sha256) VALUES (?, ?, ?, ?, ?, ?, ?)", expected)
+        install_guarded_operation_checkpoint_schema_in_transaction(
+            conn,
+            installer_implementation=installer_implementation,
+        )
         conn.commit()
     except BaseException:
         conn.rollback()
