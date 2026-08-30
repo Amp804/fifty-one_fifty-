@@ -73,6 +73,20 @@ DEFAULT_TIMEOUT_SECONDS = 24 * 60 * 60
 MAX_TIMEOUT_SECONDS = 7 * 24 * 60 * 60
 
 
+def _source_journal_mode(conn: sqlite3.Connection) -> str:
+    """Return the live source journal mode as a descriptor-bound fact."""
+
+    row = conn.execute("PRAGMA journal_mode").fetchone()
+    if (
+        row is None
+        or len(row) != 1
+        or not isinstance(row[0], str)
+        or not row[0].strip()
+    ):
+        raise ValueError("source journal mode inspection failed")
+    return row[0].strip().lower()
+
+
 class AssetIdentityBackfillError(RuntimeError):
     """A bounded, fail-closed backfill error suitable for machine output."""
 
@@ -200,6 +214,7 @@ def _state_snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
     return {
         "asset_identity_schema_ready": True,
         "checkpoint_schema_ready": True,
+        "sqlite": {"journal_mode": _source_journal_mode(conn)},
         "asset_identity_schema_fingerprint": asset_identity_schema_definition_fingerprint(),
         "checkpoint_database_identity_sha256": checkpoint_schema["database_identity_sha256"],
         "candidate_count": candidate_count,
@@ -209,6 +224,17 @@ def _state_snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
         "retirement_count": retirement_count,
         "retirement_sha256": retirement_digest,
     }
+
+
+def _backup_logical_state_matches_source(
+    backup_state: Mapping[str, Any], source_state: Mapping[str, Any]
+) -> bool:
+    """Compare copied application content, excluding source-only journal mode."""
+
+    return (
+        {key: value for key, value in backup_state.items() if key != "sqlite"}
+        == {key: value for key, value in source_state.items() if key != "sqlite"}
+    )
 
 
 def _candidate_file_ids(conn: sqlite3.Connection) -> list[int]:
@@ -561,17 +587,44 @@ class AssetIdentityBackfillExecutor:
         try:
             watcher.execute("PRAGMA query_only=ON")
             before = int(watcher.execute("PRAGMA data_version").fetchone()[0])
+            sqlite_state = snapshot.get("sqlite")
+            source_journal_mode = (
+                sqlite_state.get("journal_mode")
+                if isinstance(sqlite_state, Mapping)
+                else None
+            )
+            if not isinstance(source_journal_mode, str):
+                raise AssetIdentityBackfillError(
+                    "source journal mode descriptor is invalid"
+                )
             self._check_deadline(deadline, "backup creation")
             backup = self._backup.create_verified_backup(
                 path, directory, deadline=deadline, expected_source_evidence=dict(snapshot),
                 capture_source_evidence=lambda _path, conn, _deadline: _state_snapshot(conn),
-                logical_verifier=lambda conn, _deadline: {"state": _state_snapshot(conn)},
+                logical_verifier=lambda conn, _deadline: self._verify_backup_state(
+                    conn, snapshot
+                ),
+                # The source fact is already authorized by the descriptor.
+                # Immutable mode applies only after copy completion and
+                # destination connection retirement inside the shared engine.
+                immutable_verification=source_journal_mode == "wal",
             )
             self._check_deadline(deadline, "backup freshness postcondition")
             return backup, watcher, before
         except BaseException:
             watcher.close()
             raise
+
+    @staticmethod
+    def _verify_backup_state(
+        conn: sqlite3.Connection, source_snapshot: Mapping[str, Any]
+    ) -> Mapping[str, Any]:
+        backup_snapshot = _state_snapshot(conn)
+        if not _backup_logical_state_matches_source(
+            backup_snapshot, source_snapshot
+        ):
+            raise AssetIdentityBackfillError("backup logical state differs from source")
+        return {"state": backup_snapshot, "logical_state_exact": True}
 
     def apply(self, request: BackfillRequest) -> dict[str, Any]:
         if not request.apply:

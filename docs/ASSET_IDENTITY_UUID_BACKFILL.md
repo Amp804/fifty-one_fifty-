@@ -24,6 +24,22 @@ re-inspects the database and rejects a changed descriptor before backup or UUID
 generation.  `--yes` and a generic write flag are deliberately not an
 authorization mechanism.
 
+The descriptor's `state.sqlite.journal_mode` is an observational, lowercase
+`PRAGMA journal_mode` fact captured from the source.  It remains part of the
+existing `asset-identity-uuid-backfill-descriptor.v1` digest and is therefore
+revalidated before backup and during resume.  The descriptor version remains
+v1 because this is a compatible strengthening of the pre-first-production
+authorization state, not a change to operation semantics or prepared payloads.
+
+For an authorized `wal` source only, the completed temporary backup is opened
+with the shared engine's existing immutable verification mode after the
+`sqlite3_backup` copy and destination connection retirement.  The source,
+backup copy connections, `data_version` watcher, and backfill writer remain
+ordinary connections; DELETE and every other non-WAL mode retain normal
+verification.  The source journal mode is excluded only from the copied
+destination's logical-state equality because SQLite materializes committed WAL
+frames into the destination and may report a different destination mode.
+
 ## PR 0, PR 0A, and PR 1 composition
 
 Before the first mutation, PR 2 uses PR 0's `VerifiedSQLiteBackup` engine.  It
