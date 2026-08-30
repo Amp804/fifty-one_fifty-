@@ -107,6 +107,58 @@ class AssetIdentityBackfillTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM guarded_operations").fetchone()[0], 0)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM guarded_operation_checkpoints").fetchone()[0], 0)
 
+    def test_pair_verification_uses_bounded_parameters_for_terminal_scale(self) -> None:
+        """A normal 5,000-row batch cannot grow terminal SQL parameters."""
+        with closing(sqlite3.connect(self.path)) as conn:
+            conn.executemany(
+                "INSERT INTO files(file_id,path) VALUES (?,?)",
+                [(number, f"{number}.jpg") for number in range(40, 5_040)],
+            )
+            conn.commit()
+        request = self._request(batch_size=5_000)
+        preview = AssetIdentityBackfillExecutor().preview(request)
+        result = AssetIdentityBackfillExecutor().apply(request.__class__(**{
+            **request.__dict__, "apply": True,
+            "preview_digest": preview["preview_digest"],
+            "acknowledgement": BACKFILL_ACKNOWLEDGEMENT,
+        }))
+        self.assertEqual(result["status"], "complete")
+        with closing(sqlite3.connect(self.path)) as conn:
+            pairs = tuple((int(row[0]), str(row[1])) for row in conn.execute(
+                f"SELECT file_id,asset_id FROM {ASSET_IDENTITY_TABLE} ORDER BY file_id"
+            ))
+            class VariableBoundConnection:
+                def execute(self, sql: str, parameters: object = ()) -> object:
+                    self_outer.assertLessEqual(len(tuple(parameters)), 2)
+                    return conn.execute(sql, parameters)
+            self_outer = self
+            self.assertTrue(AssetIdentityBackfillExecutor._verify_pairs(
+                VariableBoundConnection(), pairs
+            ))
+
+    def test_pair_verification_rejects_missing_wrong_and_duplicate_prepared_evidence(self) -> None:
+        first = "00000000-0000-4000-8000-000000000010"
+        second = "00000000-0000-4000-8000-000000000020"
+        pairs = ((10, first), (20, second))
+        class Rows:
+            def __init__(self, rows: list[tuple[int, str]]) -> None:
+                self.rows = rows
+            def execute(self, _sql: str, parameters: object = ()) -> list[tuple[int, str]]:
+                self_outer.assertLessEqual(len(tuple(parameters)), 2)
+                return self.rows
+        self_outer = self
+        self.assertTrue(AssetIdentityBackfillExecutor._verify_pairs(Rows(list(pairs)), pairs))
+        self.assertFalse(AssetIdentityBackfillExecutor._verify_pairs(Rows([(10, first)]), pairs))
+        self.assertFalse(AssetIdentityBackfillExecutor._verify_pairs(
+            Rows([(10, first), (20, first)]), pairs
+        ))
+        self.assertFalse(AssetIdentityBackfillExecutor._verify_pairs(
+            Rows(list(pairs)), ((10, first), (10, second))
+        ))
+        self.assertFalse(AssetIdentityBackfillExecutor._verify_pairs(
+            Rows(list(pairs)), ((10, first), (20, first))
+        ))
+
     def test_preview_binds_journal_mode_and_mode_drift_stales_authorization(self) -> None:
         preview = self._preview()
         self.assertEqual(
@@ -508,6 +560,36 @@ class AssetIdentityBackfillTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT head_checkpoint_type FROM guarded_operations").fetchone()[0], "committed")
         resumed = AssetIdentityBackfillExecutor().resume(committed_request.__class__(**{**committed_request.__dict__, "resume": True, "operation_id": operation_id, "preview_digest": committed_preview["preview_digest"]}))
         self.assertEqual(resumed["status"], "complete")
+
+    def test_terminal_committed_recovery_completes_without_backup_or_uuid_regeneration(self) -> None:
+        request = self._request(batch_size=2)
+        preview = AssetIdentityBackfillExecutor().preview(request)
+        paused = AssetIdentityBackfillExecutor()
+        with mock.patch.object(paused, "_verify_completion", side_effect=RuntimeError("pause at terminal proof")), self.assertRaisesRegex(RuntimeError, "terminal proof"):
+            paused.apply(request.__class__(**{
+                **request.__dict__, "apply": True,
+                "preview_digest": preview["preview_digest"],
+                "acknowledgement": BACKFILL_ACKNOWLEDGEMENT,
+            }))
+        with closing(sqlite3.connect(self.path)) as conn:
+            operation_id = str(conn.execute("SELECT operation_id FROM guarded_operations").fetchone()[0])
+            self.assertEqual(conn.execute("SELECT lifecycle FROM guarded_operations").fetchone()[0], "active")
+            self.assertEqual(conn.execute("SELECT head_checkpoint_type FROM guarded_operations").fetchone()[0], "committed")
+            self.assertEqual(conn.execute("SELECT head_batch_number FROM guarded_operations").fetchone()[0], 2)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM guarded_operation_checkpoints WHERE checkpoint_type='prepared'").fetchone()[0], 2)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM guarded_operation_checkpoints WHERE checkpoint_type='mapping_applied'").fetchone()[0], 2)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM guarded_operation_checkpoints WHERE checkpoint_type='committed'").fetchone()[0], 2)
+            before = conn.execute("SELECT COUNT(*) FROM guarded_operation_checkpoints").fetchone()[0]
+        resumed = AssetIdentityBackfillExecutor(uuid_factory=lambda: (_ for _ in ()).throw(AssertionError("terminal resume regenerated UUID"))).resume(request.__class__(**{
+            **request.__dict__, "resume": True, "operation_id": operation_id,
+            "preview_digest": preview["preview_digest"],
+        }))
+        self.assertEqual(resumed["status"], "complete")
+        self.assertFalse(resumed["backup_created"])
+        with closing(sqlite3.connect(self.path)) as conn:
+            self.assertEqual(conn.execute("SELECT lifecycle FROM guarded_operations WHERE operation_id=?", (operation_id,)).fetchone()[0], "complete")
+            self.assertEqual(conn.execute("SELECT descriptor_sha256 FROM guarded_operations WHERE operation_id=?", (operation_id,)).fetchone()[0], preview["preview_digest"])
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM guarded_operation_checkpoints").fetchone()[0], before + 1)
 
     def test_checkpoint_head_and_postcondition_failures_rollback_mapping_effect(self) -> None:
         checkpoint = __import__("library_manager.guarded_operation_checkpoint", fromlist=["_execute_exact"])

@@ -88,6 +88,15 @@ executes inside PR 1's writer-held terminal predicate; only a durable
 and committed operations remain resumable, while abandoned operations remain
 explicitly blocked.
 
+Terminal mapping proof compares the canonical prepared `(file_id, asset_id)`
+sequence with authoritative `asset_identities` rows in ascending `file_id`
+order.  It validates globally increasing prepared file IDs and distinct
+prepared UUIDs, then uses a two-parameter bounded range query and merge-style
+comparison.  Thus terminal recovery verifies every accepted mapping without
+one point query per pair or an SQLite `IN` list sized to the full operation.
+This verifier implementation detail does not change the descriptor, accepted
+prepared payloads, or recovery authority.
+
 One absolute monotonic deadline is created per apply or resume invocation and
 is passed through backup, guarded checkpoint transitions, inspection, payload
 recovery, mapping verification, and terminal coverage.  Local stages check the
