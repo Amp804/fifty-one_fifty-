@@ -78,6 +78,19 @@ class AssetIdentityBackfillTests(unittest.TestCase):
             install_guarded_operation_checkpoint_schema(conn)
         return path
 
+    def _wal_writer(self, path: Path | None = None) -> sqlite3.Connection:
+        """Open a disposable WAL fixture while retaining committed WAL frames."""
+
+        writer = sqlite3.connect(path or self.path)
+        self.assertEqual(writer.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("CREATE TABLE IF NOT EXISTS wal_marker(value TEXT NOT NULL)")
+        writer.commit()
+        writer.execute("INSERT INTO wal_marker(value) VALUES ('committed-through-wal')")
+        writer.commit()
+        self.assertGreater(Path(str(path or self.path) + "-wal").stat().st_size, 0)
+        return writer
+
     def _preview(self) -> dict[str, object]:
         result = AssetIdentityBackfillExecutor().preview(self._request())
         self.assertEqual(result["status"], "preview")
@@ -93,6 +106,134 @@ class AssetIdentityBackfillTests(unittest.TestCase):
             self.assertEqual(conn.execute(f"SELECT COUNT(*) FROM {ASSET_IDENTITY_TABLE}").fetchone()[0], 0)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM guarded_operations").fetchone()[0], 0)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM guarded_operation_checkpoints").fetchone()[0], 0)
+
+    def test_preview_binds_journal_mode_and_mode_drift_stales_authorization(self) -> None:
+        preview = self._preview()
+        self.assertEqual(
+            preview["descriptor"]["state"]["sqlite"]["journal_mode"], "delete"
+        )
+        with closing(sqlite3.connect(self.path)) as writer:
+            self.assertEqual(
+                writer.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal"
+            )
+        result = AssetIdentityBackfillExecutor().apply(
+            self._request(
+                apply=True,
+                preview_digest=preview["preview_digest"],
+                acknowledgement=BACKFILL_ACKNOWLEDGEMENT,
+            )
+        )
+        self.assertEqual(result["failure_classification"], "stale_preview")
+        self.assertEqual(result["uuid_values_generated"], 0)
+        self.assertFalse(result["backup_created"])
+        with closing(sqlite3.connect(self.path)) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM guarded_operations").fetchone()[0], 0)
+            self.assertEqual(conn.execute(f"SELECT COUNT(*) FROM {ASSET_IDENTITY_TABLE}").fetchone()[0], 0)
+
+    def test_delete_backfill_uses_normal_destination_verification(self) -> None:
+        executor = AssetIdentityBackfillExecutor()
+        preview = self._preview()
+        with mock.patch.object(
+            executor._backup,
+            "create_verified_backup",
+            wraps=executor._backup.create_verified_backup,
+        ) as backup:
+            result = executor.apply(
+                self._request(
+                    apply=True,
+                    preview_digest=preview["preview_digest"],
+                    acknowledgement=BACKFILL_ACKNOWLEDGEMENT,
+                )
+            )
+        self.assertEqual(result["status"], "complete")
+        self.assertIs(backup.call_args.kwargs["immutable_verification"], False)
+
+    def test_committed_wal_backup_uses_immutable_verification_and_preserves_rows(self) -> None:
+        writer = self._wal_writer()
+        try:
+            executor = AssetIdentityBackfillExecutor()
+            preview = executor.preview(self._request())
+            self.assertEqual(
+                preview["descriptor"]["state"]["sqlite"]["journal_mode"], "wal"
+            )
+            with mock.patch.object(
+                executor._backup,
+                "create_verified_backup",
+                wraps=executor._backup.create_verified_backup,
+            ) as backup:
+                result = executor.apply(
+                    self._request(
+                        apply=True,
+                        preview_digest=preview["preview_digest"],
+                        acknowledgement=BACKFILL_ACKNOWLEDGEMENT,
+                    )
+                )
+        finally:
+            writer.close()
+        self.assertEqual(result["status"], "complete")
+        self.assertIs(backup.call_args.kwargs["immutable_verification"], True)
+        self.assertTrue(result["backup"]["postpublication_verified"])
+        self.assertTrue(result["backup"]["logical_verification"]["integrity_check_ok"])
+        published = self.backups / str(result["backup"]["name"])
+        with closing(sqlite3.connect(published)) as copied:
+            self.assertEqual(
+                copied.execute(
+                    "SELECT value FROM wal_marker ORDER BY rowid"
+                ).fetchall(),
+                [("committed-through-wal",)],
+            )
+
+    def test_wal_backup_freshness_race_still_blocks_before_mapping(self) -> None:
+        writer = self._wal_writer()
+        try:
+            preview = self._preview()
+            executor = AssetIdentityBackfillExecutor()
+            original = executor._backup_with_freshness
+
+            def stale(*args: object, **kwargs: object):
+                backup, watcher, version = original(*args, **kwargs)  # type: ignore[misc]
+                with closing(sqlite3.connect(self.path)) as other:
+                    other.execute("INSERT INTO wal_marker(value) VALUES ('intervening')")
+                    other.commit()
+                return backup, watcher, version
+
+            with mock.patch.object(executor, "_backup_with_freshness", side_effect=stale):
+                result = executor.apply(
+                    self._request(
+                        apply=True,
+                        preview_digest=preview["preview_digest"],
+                        acknowledgement=BACKFILL_ACKNOWLEDGEMENT,
+                    )
+                )
+        finally:
+            writer.close()
+        self.assertEqual(result["failure_classification"], "backup_stale_before_first_writer")
+        self.assertEqual(result["uuid_values_generated"], 0)
+        with closing(sqlite3.connect(self.path)) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM guarded_operations").fetchone()[0], 0)
+
+    def test_non_wal_journal_values_keep_immutable_verification_disabled(self) -> None:
+        executor = AssetIdentityBackfillExecutor()
+        for mode in ("delete", "truncate", "persist", "memory", "off"):
+            with self.subTest(mode=mode):
+                snapshot = {
+                    "asset_identity_schema_ready": True,
+                    "checkpoint_schema_ready": True,
+                    "sqlite": {"journal_mode": mode},
+                }
+                with mock.patch.object(
+                    executor._backup,
+                    "create_verified_backup",
+                    return_value={"name": "synthetic.sqlite"},
+                ) as backup:
+                    _backup, watcher, _version = executor._backup_with_freshness(
+                        self.path,
+                        self.backups,
+                        snapshot,
+                        time.monotonic() + 60,
+                    )
+                watcher.close()
+                self.assertIs(backup.call_args.kwargs["immutable_verification"], False)
 
     def test_preview_does_not_create_backup_parent_or_filesystem_artifacts(self) -> None:
         missing_parent = Path(self.backup_tmp.name) / "preview-only" / "nested"
