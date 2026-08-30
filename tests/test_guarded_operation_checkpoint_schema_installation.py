@@ -92,6 +92,18 @@ class CheckpointSchemaInstallerTests(unittest.TestCase):
         with closing(sqlite3.connect(self.path)) as conn:
             return checkpoint.inspect_guarded_operation_checkpoint_schema_connection(conn)
 
+    def wal_writer(self, *, checkpoint_wal: bool = False) -> sqlite3.Connection:
+        """Create a committed WAL-mode fixture and retain its source handle."""
+
+        writer = sqlite3.connect(self.path)
+        self.assertEqual(writer.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("INSERT INTO unrelated VALUES ('wal-visible')")
+        writer.commit()
+        if checkpoint_wal:
+            writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        return writer
+
     def test_preview_is_deterministic_read_only_and_generates_no_uuid(self) -> None:
         service = self.service()
         first = service.preview(self.request())
@@ -101,8 +113,128 @@ class CheckpointSchemaInstallerTests(unittest.TestCase):
         self.assertEqual(self.uuid_calls, 0)
         self.assertEqual(list(self.backups.iterdir()), [])
         self.assertEqual(first["descriptor"]["source_state"]["checkpoint_classification"], "absent")
+        self.assertEqual(
+            first["descriptor"]["source_state"]["sqlite"]["journal_mode"],
+            "delete",
+        )
         self.assertNotIn("database_instance_id", first["descriptor"]["schema"])
         self.assertFalse(self.schema()["schema_ready"])
+
+    def test_preview_binds_wal_journal_mode_deterministically(self) -> None:
+        writer = self.wal_writer()
+        try:
+            first = self.service().preview(self.request())
+            second = self.service().preview(self.request())
+        finally:
+            writer.close()
+        self.assertEqual(first["status"], "installable")
+        self.assertEqual(
+            first["descriptor"]["source_state"]["sqlite"]["journal_mode"],
+            "wal",
+        )
+        self.assertEqual(first["preview_digest"], second["preview_digest"])
+        self.assertEqual(self.uuid_calls, 0)
+
+    def test_journal_mode_change_makes_authorized_preview_stale_without_backup(self) -> None:
+        service = self.service()
+        preview = service.preview(self.request())
+        with closing(sqlite3.connect(self.path)) as writer:
+            self.assertEqual(
+                writer.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal"
+            )
+        result = service.apply(self.apply_request(preview["preview_digest"]))
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["failure_classification"], "stale_preview")
+        self.assertEqual(list(self.backups.iterdir()), [])
+        self.assertEqual(self.uuid_calls, 0)
+
+    def test_delete_source_uses_normal_temporary_verification(self) -> None:
+        service = self.service()
+        preview = service.preview(self.request())
+        with patch.object(
+            service._verified_backup,
+            "create_verified_backup",
+            wraps=service._verified_backup.create_verified_backup,
+        ) as backup:
+            result = service.apply(self.apply_request(preview["preview_digest"]))
+        self.assertEqual(result["status"], "installed")
+        self.assertIs(backup.call_args.kwargs["immutable_verification"], False)
+        self.assertEqual(self.uuid_calls, 1)
+
+    def test_empty_wal_source_uses_immutable_destination_verification(self) -> None:
+        writer = self.wal_writer(checkpoint_wal=True)
+        try:
+            wal_path = Path(str(self.path) + "-wal")
+            self.assertTrue(wal_path.exists())
+            self.assertEqual(wal_path.stat().st_size, 0)
+            service = self.service()
+            preview = service.preview(self.request())
+            with patch.object(
+                service._verified_backup,
+                "create_verified_backup",
+                wraps=service._verified_backup.create_verified_backup,
+            ) as backup:
+                result = service.apply(self.apply_request(preview["preview_digest"]))
+        finally:
+            writer.close()
+        self.assertEqual(result["status"], "installed")
+        self.assertTrue(result["backup_verified"])
+        self.assertIs(backup.call_args.kwargs["immutable_verification"], True)
+        self.assertEqual(self.uuid_calls, 1)
+
+    def test_committed_wal_frames_are_backed_up_with_immutable_destination_verification(self) -> None:
+        writer = self.wal_writer()
+        try:
+            wal_path = Path(str(self.path) + "-wal")
+            self.assertGreater(wal_path.stat().st_size, 0)
+            service = self.service()
+            preview = service.preview(self.request())
+            with patch.object(
+                service._verified_backup,
+                "create_verified_backup",
+                wraps=service._verified_backup.create_verified_backup,
+            ) as backup:
+                result = service.apply(self.apply_request(preview["preview_digest"]))
+        finally:
+            writer.close()
+        self.assertEqual(result["status"], "installed")
+        self.assertIs(backup.call_args.kwargs["immutable_verification"], True)
+        published = self.backups / str(result["backup"]["name"])
+        with closing(sqlite3.connect(published)) as copied:
+            self.assertEqual(
+                copied.execute("SELECT COUNT(*) FROM unrelated").fetchone()[0], 2
+            )
+            self.assertEqual(
+                copied.execute(
+                    "SELECT COUNT(*) FROM unrelated WHERE value='wal-visible'"
+                ).fetchone()[0],
+                1,
+            )
+        self.assertEqual(self.uuid_calls, 1)
+
+    def test_wal_backup_keeps_data_version_watcher_race_proof(self) -> None:
+        class InterveningWriter(GuardedOperationCheckpointSchemaInstaller):
+            def _after_backup(inner) -> None:
+                with closing(sqlite3.connect(self.path)) as writer:
+                    writer.execute("INSERT INTO unrelated VALUES ('intervening')")
+                    writer.commit()
+
+        source_writer = self.wal_writer()
+        try:
+            service = self.service(InterveningWriter)
+            preview = service.preview(self.request())
+            with patch.object(
+                service._verified_backup,
+                "create_verified_backup",
+                wraps=service._verified_backup.create_verified_backup,
+            ) as backup:
+                result = service.apply(self.apply_request(preview["preview_digest"]))
+        finally:
+            source_writer.close()
+        self.assertEqual(result["failure_classification"], "backup_stale_after_concurrent_commit")
+        self.assertIs(backup.call_args.kwargs["immutable_verification"], True)
+        self.assertFalse(self.schema()["schema_ready"])
+        self.assertEqual(self.uuid_calls, 0)
 
     def test_apply_installs_exact_schema_and_is_idempotent(self) -> None:
         service = self.service()

@@ -27,6 +27,14 @@ deterministic descriptor. It creates no backup, UUID, DDL, operation, or
 authority artifact. Partial, altered, or incompatible checkpoint objects are
 blocked; this capability never repairs them.
 
+The descriptor also binds the source connection's read-only `journal_mode`.
+For a descriptor-proven `wal` source only, temporary-destination logical and
+reopen verification use SQLite's immutable mode after `sqlite3_backup` has
+finished and the destination copy connection has retired. SQLite's backup API
+has already materialized committed source WAL frames at that point. Immutable
+mode is never used for the live source, copying, or the retained
+`data_version` freshness observer; non-WAL sources retain normal verification.
+
 For an authorized absent-state apply, a read-only `PRAGMA data_version`
 observer is retained across creation and publication of a new verified backup.
 The installer then acquires `BEGIN IMMEDIATE` and, while writer exclusion is

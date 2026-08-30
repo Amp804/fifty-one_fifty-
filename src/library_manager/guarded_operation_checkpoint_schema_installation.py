@@ -75,6 +75,20 @@ MAX_TIMEOUT_SECONDS = 86_400
 EXPECTED_OBJECT_COUNTS = {"table": 3, "index": 3, "trigger": 9}
 
 
+def _source_journal_mode(conn: sqlite3.Connection) -> str:
+    """Return the source connection's current journal mode as a descriptor fact."""
+
+    row = conn.execute("PRAGMA journal_mode").fetchone()
+    if (
+        row is None
+        or len(row) != 1
+        or not isinstance(row[0], str)
+        or not row[0].strip()
+    ):
+        raise SchemaInstallationError("source journal mode inspection failed")
+    return row[0].strip().lower()
+
+
 @dataclass(frozen=True)
 class CheckpointSchemaInstallationRequest:
     database_path: Path
@@ -169,6 +183,7 @@ def _logical_state(conn: sqlite3.Connection) -> dict[str, Any]:
     asset = inspect_asset_identity_coverage_connection(conn)
     object_counts = _object_counts(conn)
     return {
+        "sqlite": {"journal_mode": _source_journal_mode(conn)},
         "checkpoint": checkpoint,
         "checkpoint_classification": _checkpoint_source_classification(
             checkpoint, object_counts
@@ -185,6 +200,31 @@ def _logical_state(conn: sqlite3.Connection) -> dict[str, Any]:
             "retirement_rows": asset["retirement_row_count"],
         },
     }
+
+
+def _backup_logical_state_matches_source(
+    backup_logical_state: Mapping[str, Any], source_logical_state: Mapping[str, Any]
+) -> bool:
+    """Compare copied content while excluding the source-only journal-mode fact.
+
+    ``sqlite3_backup`` materializes committed WAL frames into the temporary
+    destination database. Its post-copy journal mode is therefore not an
+    assertion about the source connection's journal mode. The latter remains
+    an authorization and writer-held source fact in the descriptor.
+    """
+
+    return (
+        {
+            key: value
+            for key, value in backup_logical_state.items()
+            if key != "sqlite"
+        }
+        == {
+            key: value
+            for key, value in source_logical_state.items()
+            if key != "sqlite"
+        }
+    )
 
 
 def _backup_classification(
@@ -428,7 +468,9 @@ class GuardedOperationCheckpointSchemaInstaller:
 
         def verify(conn: sqlite3.Connection, _deadline: float) -> Mapping[str, Any]:
             logical = _logical_state(conn)
-            if logical != descriptor["source_state"]:
+            if not _backup_logical_state_matches_source(
+                logical, descriptor["source_state"]
+            ):
                 raise SchemaInstallationError("backup logical state differs from source")
             return {
                 "logical_state_exact": True,
@@ -441,6 +483,9 @@ class GuardedOperationCheckpointSchemaInstaller:
                 "registration_state_exact": True,
             }
 
+        source_journal_mode = descriptor["source_state"]["sqlite"]["journal_mode"]
+        if not isinstance(source_journal_mode, str):
+            raise SchemaInstallationError("source journal mode descriptor is invalid")
         return self._verified_backup.create_verified_backup(
             source,
             directory,
@@ -448,6 +493,10 @@ class GuardedOperationCheckpointSchemaInstaller:
             expected_source_evidence=expected,
             capture_source_evidence=capture,
             logical_verifier=verify,
+            # This applies only after sqlite3_backup has completed and its
+            # destination connection has retired. It never affects the live
+            # source copy or the retained source freshness observer.
+            immutable_verification=source_journal_mode == "wal",
         )
 
     def _after_backup(self) -> None:
