@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import closing
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,9 @@ from types import SimpleNamespace
 import tempfile
 import unittest
 from unittest import mock
+
+if os.name == "nt":
+    from ctypes import wintypes
 
 import library_manager.managed_file_move as move_module
 from library_manager.asset_identity import (
@@ -70,9 +74,55 @@ CREATE TABLE files (
 """
 
 
+def _windows_long_path(path: Path) -> Path:
+    """Return an existing directory's canonical long Windows pathname."""
+    resolved = path.resolve(strict=True)
+    if os.name != "nt":
+        return resolved
+    get_long_path_name = ctypes.WinDLL("kernel32", use_last_error=True).GetLongPathNameW
+    get_long_path_name.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    get_long_path_name.restype = wintypes.DWORD
+    source = str(resolved)
+    capacity = 512
+    while True:
+        buffer = ctypes.create_unicode_buffer(capacity)
+        length = int(get_long_path_name(source, buffer, capacity))
+        if length == 0:
+            error = ctypes.get_last_error()
+            raise OSError(error, f"GetLongPathNameW failed for {source!r}")
+        if length < capacity - 1:
+            return Path(buffer.value)
+        capacity = length + 1
+
+
+def _windows_short_path(path: Path) -> Path | None:
+    """Return a real 8.3 alias when the filesystem provides one."""
+    if os.name != "nt":
+        return None
+    get_short_path_name = ctypes.WinDLL("kernel32", use_last_error=True).GetShortPathNameW
+    get_short_path_name.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    get_short_path_name.restype = wintypes.DWORD
+    source = str(path.resolve(strict=True))
+    capacity = 512
+    while True:
+        buffer = ctypes.create_unicode_buffer(capacity)
+        length = int(get_short_path_name(source, buffer, capacity))
+        if length == 0:
+            return None
+        if length < capacity - 1:
+            alias = Path(buffer.value)
+            return alias if os.path.normcase(str(alias)) != os.path.normcase(source) else None
+        capacity = length + 1
+
+
 class ManagedFileMoveTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
+        # GitHub-hosted Windows runners can expose %TEMP% through an 8.3
+        # alias (for example ``C:\\Users\\RUNNER~1``).  The mover correctly
+        # rejects such configured roots, so create fixtures beneath the
+        # canonical long-form parent instead of weakening product validation.
+        temp_parent = _windows_long_path(Path(tempfile.gettempdir()))
+        self.tmp = tempfile.TemporaryDirectory(dir=str(temp_parent))
         self.base = Path(self.tmp.name)
         self.source_root = self.base / "source"
         self.destination_root = self.base / "decided"
@@ -203,6 +253,17 @@ class ManagedFileMoveTests(unittest.TestCase):
         self.assertTrue(self.source.exists())
         self.assertFalse((self.destination_root / "people" / "example" / "image.jpg").exists())
         self.assertEqual(self.db.read_bytes(), before)
+
+    def test_configured_short_alias_root_is_rejected(self) -> None:
+        alias = _windows_short_path(self.source_root)
+        if alias is None:
+            self.skipTest("filesystem does not provide a distinct 8.3 alias")
+        payload = json.loads(self.config.read_text(encoding="utf-8"))
+        payload["library_roots"][0]["path"] = str(alias)
+        self.config.write_text(json.dumps(payload), encoding="utf-8")
+        result = ManagedFileMoveExecutor().preview(self._request())
+        self.assertEqual(result["status"], "blocked", result)
+        self.assertEqual(result["failure_classification"], "filesystem_root_alias", result)
 
     def test_apply_moves_one_file_updates_location_and_preserves_identity(self) -> None:
         preview = self._preview()
