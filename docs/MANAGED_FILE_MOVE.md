@@ -75,6 +75,13 @@ bindings are retained in prepared evidence and rechecked while SQLite writer
 exclusion is held. Distinct manifest destinations are also compared by canonical
 absolute Windows identity.
 
+Configured physical ancestors that have no explicit database-root intent and no
+current SQLite namespace evidence are treated as containers and omitted from
+these database bindings. An explicit-but-unproven mapping or ambiguous evidence
+still blocks the move, and every proven overlapping database root remains bound
+and collision-checked. A container cannot be selected as the direct destination
+root; direct destinations require a proven database namespace.
+
 There is no copy/delete fallback. On Windows, the source object is opened with
 `GENERIC_READ | DELETE | SYNCHRONIZE` and only `FILE_SHARE_READ`; its final SHA-256
 is read through that retained object. The verified destination parent is opened

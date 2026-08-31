@@ -226,6 +226,23 @@ class ManagedFileMoveTests(unittest.TestCase):
             conn.commit()
         return nested
 
+    def _add_container_root(
+        self, *, root_id: str = "working_sets", name: str = "working sets",
+        database_root_name: str | None = None,
+    ) -> Path:
+        payload = json.loads(self.config.read_text(encoding="utf-8"))
+        root: dict[str, object] = {
+            "root_id": root_id,
+            "name": name,
+            "path": str(self.base),
+            "role": "library",
+        }
+        if database_root_name is not None:
+            root["database_root_name"] = database_root_name
+        payload["library_roots"].append(root)
+        self.config.write_text(json.dumps(payload), encoding="utf-8")
+        return self.base
+
     def _request(self, **changes: object) -> ManagedFileMoveRequest:
         values: dict[str, object] = {
             "database_path": self.db,
@@ -499,6 +516,48 @@ class ManagedFileMoveTests(unittest.TestCase):
         self.assertEqual(result["failure_classification"], "destination_database_collision")
         self.assertEqual(nested, self.destination_root / "people")
 
+    def test_unmapped_container_ancestor_is_omitted_from_physical_bindings(self) -> None:
+        self._add_container_root()
+        result = self._preview()
+        bindings = result["descriptor"]["moves"][0]["destination"]["physical_database_bindings"]  # type: ignore[index]
+        self.assertEqual(
+            {(row["logical_root_id"], row["database_root_name"]) for row in bindings},
+            {("decided_good", "decided_db")},
+        )
+
+    def test_explicit_unproven_container_database_intent_blocks(self) -> None:
+        self._add_container_root(database_root_name="missing_db")
+        result = ManagedFileMoveExecutor().preview(self._request())
+        self.assertEqual(result["status"], "blocked", result)
+        self.assertEqual(result["failure_classification"], "overlapping_database_root_unproven", result)
+
+    def test_ambiguous_container_database_evidence_blocks(self) -> None:
+        self._add_container_root(root_id="source_db", name="decided_db")
+        result = ManagedFileMoveExecutor().preview(self._request())
+        self.assertEqual(result["status"], "blocked", result)
+        self.assertEqual(result["failure_classification"], "ambiguous_database_root", result)
+
+    def test_container_root_cannot_be_direct_destination(self) -> None:
+        self._add_container_root()
+        self._write_manifest(relative="container-target.jpg")
+        payload = json.loads(self.manifest.read_text(encoding="utf-8"))
+        payload["moves"][0]["destination_root_id"] = "working_sets"
+        self.manifest.write_text(json.dumps(payload), encoding="utf-8")
+        result = ManagedFileMoveExecutor().preview(self._request())
+        self.assertEqual(result["status"], "blocked", result)
+        self.assertEqual(result["failure_classification"], "unresolved_database_root", result)
+
+    def test_container_ancestor_does_not_hide_nested_database_collision(self) -> None:
+        self._add_container_root()
+        nested = self._add_nested_destination_root()
+        occupied = self._add_registered_file(
+            2, nested, "decided_nested_db", r"example\image.jpg", b"occupied"
+        )
+        occupied.unlink()
+        result = ManagedFileMoveExecutor().preview(self._request())
+        self.assertEqual(result["status"], "blocked", result)
+        self.assertEqual(result["failure_classification"], "destination_database_collision", result)
+
     def test_overlapping_root_nested_row_blocks_outer_destination_case_insensitively(self) -> None:
         nested = self._add_nested_destination_root()
         occupied = self._add_registered_file(
@@ -766,6 +825,7 @@ class ManagedFileMoveTests(unittest.TestCase):
         self.assertEqual(calls, [])
 
     def test_terminal_completion_blocks_late_cross_root_collision_and_resumes_without_rename(self) -> None:
+        self._add_container_root()
         self._add_nested_destination_root()
         preview = self._preview()
         operation_id = "00000000-0000-4000-8000-000000000665"
