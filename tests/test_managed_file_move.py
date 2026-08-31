@@ -182,6 +182,11 @@ class ManagedFileMoveTests(unittest.TestCase):
             encoding="utf-8",
         )
 
+    def _set_stored_path(self, path: str) -> None:
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.execute("UPDATE files SET path=? WHERE file_id=1", (path,))
+            conn.commit()
+
     def _add_registered_file(
         self, file_id: int, root: Path, database_root: str, relative: str, content: bytes
     ) -> Path:
@@ -270,6 +275,85 @@ class ManagedFileMoveTests(unittest.TestCase):
         self.assertTrue(self.source.exists())
         self.assertFalse((self.destination_root / "people" / "example" / "image.jpg").exists())
         self.assertEqual(self.db.read_bytes(), before)
+
+    def test_legacy_stored_path_preview_binds_database_and_physical_facts(self) -> None:
+        legacy = r"G:\old_root\decided\good\image.jpg"
+        self._set_stored_path(legacy)
+        result = self._preview()
+        move = result["descriptor"]["moves"][0]  # type: ignore[index]
+        self.assertEqual(move["source"]["stored_path"], legacy)
+        self.assertEqual(move["source"]["absolute_path"], str(self.source))
+        self.assertNotEqual(move["source"]["stored_path"], move["source"]["absolute_path"])
+
+    def test_legacy_stored_path_apply_updates_destination_path_and_preserves_identity(self) -> None:
+        self._set_stored_path(r"G:\old_root\decided\good\image.jpg")
+        preview = self._preview()
+        before_identity = (self.source.stat().st_dev, self.source.stat().st_ino)
+        result = ManagedFileMoveExecutor().apply(
+            self._request(
+                apply=True, preview_digest=preview["preview_digest"],
+                acknowledgement=MOVE_ACKNOWLEDGEMENT,
+                operation_id="00000000-0000-4000-8000-000000000113",
+            )
+        )
+        self.assertEqual(result["status"], "complete", result)
+        destination = self.destination_root / "people" / "example" / "image.jpg"
+        self.assertFalse(self.source.exists())
+        self.assertTrue(destination.exists())
+        self.assertEqual((destination.stat().st_dev, destination.stat().st_ino), before_identity)
+        with closing(sqlite3.connect(self.db)) as conn:
+            row = conn.execute(
+                f"SELECT file_id,path,root_name,relative_path,asset_id FROM files JOIN {ASSET_IDENTITY_TABLE} USING(file_id)"
+            ).fetchone()
+            chain = conn.execute(
+                "SELECT checkpoint_type,batch_number FROM guarded_operation_checkpoints ORDER BY sequence_number"
+            ).fetchall()
+        self.assertEqual(row, (1, str(destination), "decided_db", r"people\example\image.jpg", self.asset_id))
+        self.assertEqual(chain, [("prepared", 1), ("mapping_applied", 1), ("committed", 1), ("complete", 1)])
+
+    def test_legacy_stored_path_resume_after_rename_uses_database_fact(self) -> None:
+        self._set_stored_path(r"G:\old_root\decided\good\image.jpg")
+        preview = self._preview()
+        destination = self.destination_root / "people" / "example" / "image.jpg"
+
+        def rename_then_interrupt(source: Path, target: Path) -> None:
+            os.rename(source, target)
+            raise OSError("synthetic interruption after rename")
+
+        operation_id = "00000000-0000-4000-8000-000000000114"
+        first = ManagedFileMoveExecutor(rename_no_replace=rename_then_interrupt).apply(
+            self._request(
+                apply=True, preview_digest=preview["preview_digest"],
+                acknowledgement=MOVE_ACKNOWLEDGEMENT, operation_id=operation_id,
+            )
+        )
+        self.assertEqual(first["status"], "blocked", first)
+        self.assertFalse(self.source.exists())
+        self.assertTrue(destination.exists())
+        resumed = ManagedFileMoveExecutor().resume(
+            self._request(
+                apply=True, resume=True, preview_digest=preview["preview_digest"],
+                acknowledgement=MOVE_ACKNOWLEDGEMENT, operation_id=operation_id,
+            )
+        )
+        self.assertEqual(resumed["status"], "complete", resumed)
+        self.assertEqual(resumed["operation_id"], operation_id)
+        self.assertEqual(resumed["files_moved"], 1)
+        self.assertEqual(resumed["uuid_values_changed"], 0)
+
+    def test_legacy_stored_path_drift_after_preview_blocks(self) -> None:
+        self._set_stored_path(r"G:\old_root\decided\good\image.jpg")
+        preview = self._preview()
+        self._set_stored_path(r"G:\different\image.jpg")
+        result = ManagedFileMoveExecutor().apply(
+            self._request(
+                apply=True, preview_digest=preview["preview_digest"],
+                acknowledgement=MOVE_ACKNOWLEDGEMENT,
+            )
+        )
+        self.assertEqual(result["status"], "blocked", result)
+        self.assertEqual(result["failure_classification"], "stale_preview", result)
+        self.assertTrue(self.source.exists())
 
     def test_configured_short_alias_root_is_rejected(self) -> None:
         alias = _windows_short_path(self.source_root)
