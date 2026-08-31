@@ -13,6 +13,13 @@ For continuity, audit status, current safety boundaries, and the prioritized roa
 ## Current Implementation
 
 - `docs/CURRENT_HANDOFF_AND_ROADMAP.md`: current-session handoff, evidence-backed audit reconciliation, safe-use summary, image-anchor search architecture, hierarchical person/folder/group/file metadata design, troubleshooting, prioritized roadmap, and the single recommended next PR.
+- `docs/MANAGED_FILE_MOVE.md`: preview/apply/resume contract for registered-file moves, including operation-wide configuration stability, cross-root physical-namespace collision checks, Windows handle-bound same-volume no-replace rename, database-authoritative checkpoint recovery, identity invariants, and CLI use.
+
+Move/model routing:
+
+- Moving or renaming an existing managed image: `docs/MANAGED_FILE_MOVE.md`, then `docs/IDENTITY_SEMANTICS.md` and `docs/ROOT_CONFIGURATION.md`.
+- Diagnosing an interrupted move: `docs/MANAGED_FILE_MOVE.md` recovery table and operator rules, then `docs/GUARDED_OPERATION_CHECKPOINT.md`.
+- Starting embeddings or scoring after relocation: `docs/MANAGED_FILE_MOVE.md` model-work boundary, then `docs/MODEL_PIPELINE_INVENTORY.md`; historical producers remain unauthorized.
 - `docs/API_CONTRACT_DRAFT.md`: current read-only API surface, separate controlled writer API boundary, write-safety contracts, provider, and relocation endpoints.
 - `docs/OPERATOR_RUNBOOK.md`: current PowerShell commands and safety sequence for read-only API startup, explicitly enabled localhost writer startup, search, ingestion preflight, controlled registration, exact-hash persistence, backups, and operator handoff.
 - `docs/SEARCH_CAPABILITY_INVENTORY.md`: read-only registry for available, partial, and blocked search modes based on live SQLite schema inspection.

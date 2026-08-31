@@ -4,64 +4,22 @@
 
 This repository contains the local Image Library Manager application through Phase 2.
 
-The authoritative cross-session summary, audit reconciliation, safety boundaries, and prioritized roadmap are in `docs/CURRENT_HANDOFF_AND_ROADMAP.md`. At the 2026-07-19 reconciliation, current `main` was `d3b6eae` (PR #35), not the earlier PR #34 merge `7955522`. The original H/M/L audit-label source was not preserved in reachable repository/GitHub evidence, so reconstructed mappings are identified and unverifiable L1/L2 labels remain `needs_verification`.
+The authoritative cross-session summary, safety boundaries, production identity
+state, and roadmap are in `docs/CURRENT_HANDOFF_AND_ROADMAP.md`. The
+managed-file-move worktree was created from verified `origin/main`
+`7e936c48b925dc25f8e9299cb4e438eb075eba6b` on 2026-08-30.
 
-### Uncommitted asset-identity correction state
-
-The working tree on `codex/immutable-asset-workflow-foundation` at
-`c4afaa47030db70c3c7028d7338f2b631f94f0b6` contains the uncommitted
-correction-pass-1E asset-identity foundation. It remains
-`asset_identity.v1`/schema version `1` because no production version has been
-installed. It is not part of the merged capability baseline and does not
-authorize production installation or backfill.
-
-The corrected uncommitted contract provides:
-
-- helper-only retirement through an ephemeral connection-local capability;
-  ordinary raw ledger SQL cannot activate the destructive transition, while
-  deliberately privileged Python and schema replacement are explicitly outside
-  the application-integrity guarantee;
-- permanent numeric allocation above active IDs, retired reservations, and the
-  case-insensitively matched main `sqlite_sequence` high-water mark for
-  `files`, without consulting TEMP/attached catalogs or manually changing the
-  sequence;
-- exact parent readiness requiring a true `INTEGER PRIMARY KEY` rowid alias,
-  rejecting `WITHOUT ROWID` and indexed primary-key variants, using
-  deterministic typed discovery, and applying explicit BINARY path comparisons.
-  Every non-primary-key UNIQUE key retains the non-partial, ascending,
-  single-column BINARY `files.path` contract. Separately, every maintained
-  `main.files` index key term must use SQLite's built-in BINARY, NOCASE, or
-  RTRIM collation, and its write program must not require a custom collation.
-  A custom declared/default collation remains acceptable when no maintained
-  index depends on it. A maintained index whose program cannot compile on a
-  fresh supported connection is also incompatible rather than failing later
-  inside a write. Every persistent trigger targeting `main.files` must be one
-  of the exact canonical owned triggers; non-owned triggers are incompatible.
-  A data-free schema clone separately compiles the controlled INSERT, an
-  all-writable-column UPDATE, and DELETE on a fresh query-only connection.
-  CHECK constraints, generated columns, trigger expressions, and equivalent
-  stored write dependencies that need an unavailable function or collation,
-  contain a malformed definition, or otherwise cannot compile now fail closed
-  before allocation or mutation. Caller-local TEMP triggers that actually
-  compile for `main.files` writes, the supported identity INSERT, or the
-  retirement INSERT and its nested active-identity DELETE are rejected at
-  installer and mutation boundaries. Inert identity-owned events and
-  TEMP/attached lookalikes absent from those programs remain harmless and
-  outside persistent-main diagnostics;
-- pre-inspection rejection of an attached alias matching `pragma`, plus
-  installer emergency rollback that first disables persistent cancellation and
-  reports recovery as unproven when atomic rollback cannot be demonstrated;
-- one absolute planner-CLI deadline through the final pre-write check, small
-  busy-retry quanta, primary-error precedence over cleanup errors, and honest
-  limits for process startup, OS/SQLite scheduling granularity, and blocking
-  stdout after a write begins; and
-- complete private inspection facts for decisions with separately bounded
-  public samples, and fail-closed normal CLI output of exactly one JSON line no
-  larger than 32,768 UTF-8 bytes. Human-readable `--help` is the argparse
-  exception; `--db-path` accepts only ordinary filesystem paths, not SQLite URI
-  syntax.
+`asset_identity.v1` and `guarded_operation_checkpoint.v1` are installed in
+production. The guarded legacy UUID backfill is complete with 715,259 active
+distinct file-record UUIDs and no unmapped files, retirements, or conflicts.
+The current isolated branch implements but does not authorize
+`managed_file_move.v1`; see `docs/MANAGED_FILE_MOVE.md`.
 
 Implemented:
+
+- production `asset_identity.v1` installation and completed guarded legacy UUID backfill: 715,259 registered files, active identities, and distinct UUIDs; zero unmapped files, retirements, or conflicts; recovered operation `451aabed-2658-4165-a626-14af08dda8b6` is complete with 144 prepared/mapping-applied/committed batches and a valid chain;
+- production `guarded_operation_checkpoint.v1` installation, still schema version 1;
+- an isolated, fixture-tested `managed_file_move.v1` candidate with database-authoritative source resolution, deterministic preview authorization, an operation-wide Windows config lease, cross-root physical-namespace collision checks, handle-bound same-volume no-replace rename, one-file checkpoint batches, guarded location updates, and resume recovery; this is implementation evidence, not production authorization;
 
 - read-only FastAPI/OpenAPI service over authoritative SQLite;
 - separate explicitly enabled, localhost-only controlled writer API for ingestion preflight, file registration, and exact-hash persistence;
@@ -112,12 +70,13 @@ Implemented:
 Not implemented:
 
 - production migrations or general production writes beyond the narrowly controlled registration and exact-hash operations;
-- production installation, backup, migration, resumable backfill, verification,
-  or rollback for the uncommitted `asset_identity.v1` foundation;
+- production authorization or execution of `managed_file_move.v1`;
+- durable location history or compensation after a fully committed move;
+- metadata UUID embedding/readback/reconciliation; SQLite remains authoritative and embedded claims remain untrusted;
 - applying Tag Gap Auditor proposals to existing tag tables;
 - write-enabled FiftyOne operators;
-- production relocation apply/rollback;
-- source-image move/delete/rename/repair/quarantine;
+- general production relocation/copy/delete/rollback beyond the narrow move candidate;
+- source-image delete/repair/quarantine;
 - EXIF writeback;
 - caption rewrites;
 - universal model inference;
@@ -153,9 +112,9 @@ Not implemented:
 ## Safety Rules
 
 - SQLite production data remains authoritative and read-only by default.
-- The uncommitted asset-identity installer and any future backfill remain
-  development-only until correction pass 2 supplies explicit production
-  authorization, backup, verification, and rollback.
+- Installed identity/checkpoint schemas remain immutable unless a separately
+  reviewed migration is explicitly authorized. The move candidate does not
+  change either schema.
 - The normal API is structurally read-only. Controlled registration and exact-hash API routes exist only in the separately enabled writer application.
 - The writer API is unauthenticated, accepts only loopback startup hosts, and must never be exposed to a LAN or the internet.
 - Legacy tag-audit schema/proposal tools cannot write the configured production database; their old acknowledgement is retained only as an additional fixture/test safeguard and cannot bypass the production quarantine.
