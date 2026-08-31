@@ -66,8 +66,8 @@ from library_manager.root_resolution import LibraryRootResolutionError, LibraryR
 
 MOVE_ACKNOWLEDGEMENT = "MOVE_MANAGED_FILES"
 MOVE_OPERATION_KIND = "managed_file_move.v1"
-MOVE_DESCRIPTOR_VERSION = "managed-file-move-descriptor.v2"
-MOVE_PREPARED_PAYLOAD_VERSION = "managed-file-move-prepared-payload.v2"
+MOVE_DESCRIPTOR_VERSION = "managed-file-move-descriptor.v3"
+MOVE_PREPARED_PAYLOAD_VERSION = "managed-file-move-prepared-payload.v3"
 MOVE_EFFECT_VERSION = "managed-file-location-effect.v1"
 MAX_MOVE_COUNT = 1_000
 DEFAULT_TIMEOUT_SECONDS = 3_600
@@ -529,7 +529,7 @@ def _location_values(move: Mapping[str, Any]) -> tuple[Any, ...]:
         destination["absolute_path"], destination["database_root_name"], destination["relative_path"],
         str(relative.parent) if str(relative.parent) != "." else "", parts[0] if len(parts) > 1 else "",
         relative.name, relative.stem, relative.suffix.lower(), move["file_id"],
-        move["source"]["database_root_name"], move["source"]["relative_path"], move["source"]["absolute_path"],
+        move["source"]["database_root_name"], move["source"]["relative_path"], move["source"]["stored_path"],
     )
 
 
@@ -849,11 +849,17 @@ class ManagedFileMoveExecutor:
     ) -> dict[str, Any]:
         database = ReadOnlySQLite(db_path)
         source = source_location or CurrentFileLocationResolver(database, config).resolve_file_id(int(raw["file_id"]))
-        if known_asset_id is None:
-            with closing(_open_readonly(db_path)) as conn:
-                asset_id = _asset_id(conn, source.file_id)
-        else:
-            asset_id = known_asset_id
+        with closing(_open_readonly(db_path)) as conn:
+            row = conn.execute(
+                "SELECT f.path, ai.asset_id FROM main.files f "
+                f"JOIN main.{ASSET_IDENTITY_TABLE} ai ON ai.file_id=f.file_id "
+                "WHERE f.file_id=?",
+                (source.file_id,),
+            ).fetchone()
+        if row is None:
+            raise ManagedFileMoveError("asset_identity_missing")
+        stored_path = str(row[0])
+        asset_id = str(row[1]) if known_asset_id is None else known_asset_id
         root = destination_root_resolution or LibraryRootResolver(database, config).resolve(
             str(raw["destination_root_id"]), require_database=True, require_enabled=True)
         destination_root, root_safety = _safe_root(Path(root.filesystem_root))
@@ -879,6 +885,10 @@ class ManagedFileMoveExecutor:
                 "logical_root_id": source.logical_root_id,
                 "database_root_name": source.database_root_name,
                 "relative_path": source.canonical_relative_path,
+                # ``stored_path`` is the exact legacy/database compatibility
+                # fact. It is distinct from ``absolute_path``, which is
+                # reconstructed from the current configured root.
+                "stored_path": stored_path,
                 "absolute_path": str(source.path),
                 "filesystem_root": str(source.filesystem_root),
                 "filesystem_identity": _stat_evidence(source_details),
@@ -1247,7 +1257,7 @@ class ManagedFileMoveExecutor:
         if row is None or str(row[3]) != str(move["asset_id"]):
             raise ManagedFileMoveError("recovery_identity_mismatch")
         current = (str(row[0]), str(row[1]), str(row[2]))
-        source = (str(move["source"]["absolute_path"]), str(move["source"]["database_root_name"]), str(move["source"]["relative_path"]))
+        source = (str(move["source"]["stored_path"]), str(move["source"]["database_root_name"]), str(move["source"]["relative_path"]))
         destination = (str(move["destination"]["absolute_path"]), str(move["destination"]["database_root_name"]), str(move["destination"]["relative_path"]))
         if current == source:
             return "source"

@@ -36,6 +36,15 @@ file_id -> files.root_name + files.relative_path
 `files.path` participates only as an exact compatibility fact in the guarded DB
 update; it never overrides root-relative resolution.
 
+The prepared source keeps that compatibility fact separately as `stored_path`.
+It is the exact `files.path` value observed during preview and is used for
+guarded database-state and update comparisons. The source `absolute_path` is
+independently reconstructed from the current configured root and relative path
+and is used only for filesystem containment, identity, hashing, and rename
+operations. After a verified relocation, a legacy `files.path` may therefore
+differ from the current physical source path; a successful managed move writes
+the new resolved destination path into `files.path`.
+
 The destination root must be enabled, configured, and proven by current SQLite
 evidence. The canonical relative path must remain beneath it. Root and existing
 parents must be stable ordinary reparse-free directories. Parents are not created.
@@ -109,6 +118,9 @@ recovery authority. It stores both locations, immutable IDs, and exact source
 filesystem identity. The location update changes only `path`, `root_name`,
 `relative_path`, `parent_folder`, `top_folder`, `filename`, `stem`, and
 `extension`, and only if the row still matches all prepared source facts.
+Those facts include the exact prepared source `stored_path` separately from
+the prepared physical filesystem identity. Recovery uses the same distinction
+when recognizing a source row after a rename.
 `file_id`, `asset_id`, content evidence, UUIDs, and retirement state never change.
 
 `committed` requires matching destination filesystem and DB facts. `complete`
