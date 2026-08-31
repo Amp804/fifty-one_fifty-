@@ -27,7 +27,7 @@ from library_manager.asset_identity import (
     asset_identity_schema_definition_fingerprint,
     inspect_asset_identity_schema_connection,
 )
-from library_manager.config import AppConfig, load_config, resolve_config_path
+from library_manager.config import AppConfig, LibraryRootConfig, load_config, resolve_config_path
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.file_location import (
     CurrentFileLocationResolver,
@@ -61,7 +61,7 @@ from library_manager.path_identity import (
     path_is_equal_or_beneath,
 )
 from library_manager.relocation_compare import inspect_comparison_root
-from library_manager.root_resolution import LibraryRootResolver
+from library_manager.root_resolution import LibraryRootResolutionError, LibraryRootResolver
 
 
 MOVE_ACKNOWLEDGEMENT = "MOVE_MANAGED_FILES"
@@ -84,6 +84,11 @@ class ManagedFileMoveError(RuntimeError):
     def __init__(self, classification: str) -> None:
         self.classification = classification
         super().__init__(classification)
+
+
+_PHYSICAL_ROOT_PROVEN = "proven_db_namespace"
+_PHYSICAL_ROOT_CONTAINER_ONLY = "container_only"
+_PHYSICAL_ROOT_UNPROVEN = "explicit_or_observed_unproven"
 
 
 if os.name == "nt":
@@ -528,6 +533,34 @@ def _location_values(move: Mapping[str, Any]) -> tuple[Any, ...]:
     )
 
 
+def _classify_physical_root_database_namespace(
+    resolver: LibraryRootResolver,
+    configured: LibraryRootConfig,
+) -> tuple[str, Any | None]:
+    """Classify a configured physical root without inferring namespaces.
+
+    A root with an explicit database declaration, or with ambiguous/conflicting
+    SQLite evidence, remains unproven and must fail closed.  Only a root with
+    neither declaration nor any current evidence is a physical container; it
+    is intentionally omitted from database collision bindings.
+    """
+
+    explicit_database_name = bool(str(configured.database_root_name or "").strip())
+    try:
+        resolved = resolver.resolve(
+            configured.root_id,
+            require_database=explicit_database_name,
+            require_enabled=False,
+        )
+    except LibraryRootResolutionError:
+        return _PHYSICAL_ROOT_UNPROVEN, None
+    if resolved.database_mapping_proven and resolved.database_root_name:
+        return _PHYSICAL_ROOT_PROVEN, resolved
+    if explicit_database_name:
+        return _PHYSICAL_ROOT_UNPROVEN, None
+    return _PHYSICAL_ROOT_CONTAINER_ONLY, None
+
+
 def _physical_namespace_bindings(
     db_path: Path,
     config: AppConfig,
@@ -539,21 +572,16 @@ def _physical_namespace_bindings(
 
     database = ReadOnlySQLite(db_path)
     resolver = LibraryRootResolver(database, config)
-    configured_roots: list[tuple[str, Path, Any | None]] = []
+    configured_roots: list[tuple[str, Path, str, Any | None]] = []
     for configured in config.library_roots:
         try:
             safe_root, _evidence = _safe_root(Path(configured.path))
         except ManagedFileMoveError:
             continue
-        try:
-            resolved = resolver.resolve(
-                configured.root_id,
-                require_database=True,
-                require_enabled=False,
-            )
-        except Exception:
-            resolved = None
-        configured_roots.append((configured.root_id, safe_root, resolved))
+        classification, resolved = _classify_physical_root_database_namespace(
+            resolver, configured
+        )
+        configured_roots.append((configured.root_id, safe_root, classification, resolved))
 
     requests: list[tuple[int, str, str]] = []
     physical_destinations: dict[str, int] = {}
@@ -566,10 +594,12 @@ def _physical_namespace_bindings(
             raise ManagedFileMoveError("duplicate_physical_destination")
         physical_destinations[destination_key] = file_id
         bindings: list[dict[str, str]] = []
-        for root_id, root_path, resolved in configured_roots:
+        for root_id, root_path, classification, resolved in configured_roots:
             if not path_is_equal_or_beneath(destination, root_path):
                 continue
             if resolved is None:
+                if classification == _PHYSICAL_ROOT_CONTAINER_ONLY:
+                    continue
                 raise ManagedFileMoveError("overlapping_database_root_unproven")
             relative_text = os.path.relpath(destination, root_path)
             relative = canonicalize_relative_path(relative_text)
