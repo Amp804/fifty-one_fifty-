@@ -1,6 +1,6 @@
 # Fifty One Fifty — Current Handoff and System Skeleton
 
-Updated: 2026-08-20
+Updated: 2026-08-30
 
 This is the compact continuity map for future Codex and ChatGPT sessions.
 It records boundaries and routes readers to detailed evidence; it is not a substitute
@@ -10,8 +10,8 @@ for the repository, implementation, tests, or focused design documents.
 
 - Repository: `G:\Programs\library_manager`
 - GitHub: `Amp804/fifty-one_fifty-`
-- Verified `origin/main` during this work:
-  `09997866b43103c4bf9e2ac29087940b06fd9834`
+- Verified `origin/main` used for the managed-file-move branch:
+  `7e936c48b925dc25f8e9299cb4e438eb075eba6b`
 - New work must always re-fetch and verify current `origin/main`.
 - Repository evidence outranks this skeleton if later evidence contradicts it.
 - Before implementation, read `AGENTS.md`, `PROJECT_STATE.md`, and
@@ -28,10 +28,10 @@ means the immutable `file_record_uuid` for exactly one `files.file_id`. The
 clarification preserves existing storage, serialized fields, schema version, API
 routes, and runtime behavior.
 
-Repository implementation and documentation do not prove production installation
-or complete legacy coverage. Production migration, backfill, registration
-authorization, metadata embedding, and logical-asset modeling remain separate,
-explicitly reviewed work.
+At the time of PR #46, repository implementation and documentation did not prove
+production installation or complete legacy coverage. The later guarded migration
+and backfill are now complete as recorded below. Registration authorization,
+metadata embedding, and logical-asset modeling remain separate work.
 
 Validation for the clarification recorded:
 
@@ -41,30 +41,29 @@ Validation for the clarification recorded:
 - the reported full-suite relocation error signature was reproduced identically
   on the unchanged base and is pre-existing.
 
-### Protected unfinished registration checkout
+### Historical protected registration checkout snapshot
 
 - Worktree: `G:\Programs\library_manager`
 - Branch: `codex/controlled-file-registration`
 - HEAD: `475f44e98959d3f5eb0be821bb1b302d10b9b907`
-- Eight modified tracked files and two untracked files must remain untouched.
-- This checkout remains the read-only evidence source for the controlled hardening
-  transplant described below.
+- At the time recorded, eight modified tracked files and two untracked files were
+  protected from cleanup or normalization.
+- That checkout was the read-only evidence source for the controlled hardening
+  transplant described below; this is retained as historical continuity evidence.
 - Exclude `docs/future.txt` and the unrelated malformed-name untracked file from
   every transplant.
 - Do not clean, stash, restore, reformat, build upon, or otherwise normalize that
   checkout.
 
-### Controlled-registration hardening transplant
+### Controlled-registration hardening history
 
 - Worktree:
   `G:\Programs\library_manager_registration_hardening_transplant`
 - Branch: `codex/controlled-file-registration-hardening-transplant`
 - Base: verified `origin/main` at `09997866b43103c4bf9e2ac29087940b06fd9834`
-- Status at this handoff update: implementation and independent cumulative
-  review are complete. The change is approved for publication through a draft
-  PR. Publication and merge state must be verified from Git and GitHub rather
-  than inferred from this document. Production registration execution remains
-  unauthorized.
+- Repository history now contains the hardening as commit `ea7034a`. This
+  supersedes the snapshot's publication uncertainty, but production registration
+  execution still requires its own explicit authorization.
 - It adds canonical Windows path identity, whole-batch conflict rejection,
   `registration-preview.v1` descriptor-digest authorization with complete
   workflow-policy binding, five-boundary WAL-visible database/allocation identity
@@ -84,10 +83,9 @@ durable replay protection, or idempotency. Hashing-disabled apply is fixture-onl
 all canonically classified production-target apply requires `compute_hashes=true`, independent of the caller label; mismatched profile/database requests fail closed. Candidate/byte limits are enforced before avoidable hashing, and the absolute deadline covers discovery, database scans, hash chunks, transaction work, final revalidation, and the precommit boundary. Even with hashing, a
 narrow final-filesystem-check-to-SQLite-commit interval remains. SQLite commit and
 report publication are not atomic, but post-commit enrichment/report failures
-retain the authoritative paired IDs and never claim rollback. Registration is not
-production-ready, and no schema
-installation, legacy backfill, production registration, service startup, or
-production-resource access is authorized by this worktree.
+retain the authoritative paired IDs and never claim rollback. Registration
+remains a separate controlled operation. No production registration, service
+startup, or production-resource access is authorized by this worktree.
 
 ## Identity decision
 
@@ -116,6 +114,13 @@ automatically.
 
 An embedded UUID is an untrusted claim until a future reconciliation contract
 exists. Metadata embedding remains deferred and optional.
+
+Production installation and legacy backfill have since completed: all 715,259
+registered files have distinct active file-record UUID mappings, with zero
+unmapped files, retirements, or conflicts. Recovered operation
+`451aabed-2658-4165-a626-14af08dda8b6` is complete with 144 prepared,
+mapping-applied, and committed checkpoints plus one complete checkpoint. This
+durable-state evidence does not authorize a new production operation.
 
 ## System and source-of-truth boundaries
 
@@ -147,6 +152,34 @@ SQLite authoritative catalog
 - `working_sets` is a broad physical root and must not automatically be treated as
   a proven database root mapping.
 - Revalidate root mappings after configuration, database, or drive changes.
+
+## Managed-file move v1 candidate
+
+The isolated branch `codex/managed-file-move-v1`, based on
+`7e936c48b925dc25f8e9299cb4e438eb075eba6b`, introduces a narrow move/rename
+engine. Its exact contract is in [`MANAGED_FILE_MOVE.md`](MANAGED_FILE_MOVE.md).
+
+The candidate accepts only `file_id` plus a destination logical root and relative
+path; resolves the source from authoritative current-location evidence; previews
+without mutation; binds identity, location, filesystem, schema/root, policy,
+provenance, and deadline facts; requires `MOVE_MANAGED_FILES`; and performs only
+same-volume atomic no-replace renames. The corrected Windows path retains a
+deny-write/delete configuration handle for the whole operation, checks physical
+destination occupancy across every overlapping configured/proven database root,
+and renames the exact verified source handle relative to the retained verified
+destination-parent handle with replacement disabled. One existing checkpoint batch per file
+records prepared recovery evidence before rename. The database location update and
+`mapping_applied` transition commit atomically. File IDs, asset UUIDs, retirement
+state, and model relationships remain unchanged.
+
+It adds no schema, location history, copy/delete fallback, directory move,
+registration, metadata write, or model execution. Independent review,
+publication, pilot selection, and every production preview/apply remain separate.
+
+Metadata-embedded file-record UUIDs remain a planned portability aid, not current
+authority. Move v1 neither reads nor writes metadata; any future metadata UUID is
+an untrusted claim until a separately reviewed readback/reconciliation contract
+accepts it.
 
 ## Safety boundaries
 
@@ -192,8 +225,9 @@ beyond its linked boundary.
 | pHash/dHash evidence | proven stored evidence, not safely exposed | Candidate evidence only; never an automatic identity merge. | Archaeology `MODEL_AND_RUN_EVIDENCE.md` |
 | SigLIP2 evidence | proven stored evidence, not safely exposed | Whole-image 1152-dimensional and face-crop evidence are historical producers, not approved catch-up jobs. | Archaeology `MODEL_AND_RUN_EVIDENCE.md` |
 | DINOv3 evidence | proven stored evidence, not safely exposed | Whole-image 1024-dimensional and primary-face evidence are historical producers, not approved catch-up jobs. | Archaeology `MODEL_AND_RUN_EVIDENCE.md` |
-| Controlled registration | implementation and independent cumulative review complete | Publication or merge state must be verified from GitHub. Production execution remains unauthorized; schema installation and legacy coverage are not proven. | `docs/CONTROLLED_FILE_REGISTRATION.md` |
-| Stable file-record UUID | partially implemented | Repository code and documentation define the 1:1 `asset_id`/`file_record_uuid` contract; production installation and complete legacy backfill are not proven. | `docs/IDENTITY_SEMANTICS.md` |
+| Controlled registration | implemented in repository history | Production execution remains separately authorized and is not part of move v1. | `docs/CONTROLLED_FILE_REGISTRATION.md` |
+| Stable file-record UUID | installed and fully backfilled | Production has one distinct active UUID per registered file record; it remains separate from logical/content identity. | `docs/IDENTITY_SEMANTICS.md` |
+| Managed-file move v1 | isolated implementation candidate | Disposable-fixture tested; independent review and all production use remain unauthorized. | `docs/MANAGED_FILE_MOVE.md` |
 | Logical asset identity | documentation/design only | Separate future concept; current `asset_id` must not be interpreted this way. | `docs/ASSET_IDENTITY_AND_WORKFLOW_FOUNDATION.md` |
 | Decoded-pixel identity | documentation/design only | No decoded-pixel hashing or reconciliation contract exists. | `docs/IDENTITY_SEMANTICS.md` |
 | Location history | documentation/design only | Current path resolution is not durable move history. | `docs/RELOCATION_ARCHITECTURE.md` |
@@ -282,32 +316,23 @@ The archaeology directory also contains `DUPLICATES_AND_LINEAGE.md`,
 Each item must remain a separate PR. Re-fetch and verify current `origin/main` before
 starting every item.
 
-1. Land the independently reviewed controlled-registration hardening through
-   normal draft-PR review. Do not treat publication or merge as authorization
-   for production registration.
-2. Add persistent dataset drafts, preferably using a separate draft store rather
-   than production `library_index.sqlite` for the first implementation.
-3. Add tombstone/dump-list enforcement.
-4. Add read-only location-history and move/reconciliation previews.
-5. Add controlled copy-first move application with rollback; deletion remains
-   separately authorized.
-6. Add per-capability read-only missing-artifact planners.
-7. Add new controlled model adapters, one proven model family per PR.
-8. Add temporary Open WebUI query anchors with compatible embeddings and TTL
-   cleanup.
-9. Define decoded-pixel identity and derivative-candidate relationships.
-10. Run an optional metadata-ID fixture pilot only after identity semantics settle.
+1. Independently review and publish the exact managed-file-move v1 candidate.
+2. After merge, select a tiny low-risk pilot and run a fresh production preview.
+3. Separately authorize the pilot; verify filesystem, SQLite, checkpoint chain,
+   and unchanged file/asset identities.
+4. Run model jobs only from authoritative current locations using new bounded
+   adapters rather than historical direct producers.
+5. Build the new-file pipeline in this order: survivor decision, UUID allocation,
+   metadata embed/readback under its own contract, then registration.
+6. Add incremental model adapters one model family at a time.
+7. Later, implement separately reviewed legacy metadata-UUID embedding and
+   reconciliation.
+8. Add location history/tombstones and logical-asset relationships separately.
 
 Do not combine identity installation, registration hardening, model execution,
 metadata writes, moves, deletion, uploads, or dataset persistence in one change.
 
 ## Immediate next task
 
-Verify the current Git and GitHub state. If the independently reviewed
-registration-hardening change has not been published, publish its exact
-twelve-file scope as a draft PR. If it has already been published, continue
-normal PR review. Merge requires separate authorization and does not authorize
-production execution.
-
-The protected registration checkout remains read-only, and no production
-installation or writer operation is authorized.
+Complete validation and independent review of the managed-file-move v1 candidate.
+Do not run it against production during implementation or review.
