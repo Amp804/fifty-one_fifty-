@@ -7,19 +7,41 @@ This repository contains the local Image Library Manager application through Pha
 The authoritative cross-session summary, safety boundaries, production identity
 state, and roadmap are in `docs/CURRENT_HANDOFF_AND_ROADMAP.md`. The
 managed-file-move worktree was created from verified `origin/main`
-`7e936c48b925dc25f8e9299cb4e438eb075eba6b` on 2026-08-30.
+`056b01312cfde8643c635dc2f04440feacbe2b4a` on 2026-09-01.
 
 `asset_identity.v1` and `guarded_operation_checkpoint.v1` are installed in
 production. The guarded legacy UUID backfill is complete with 715,259 active
 distinct file-record UUIDs and no unmapped files, retirements, or conflicts.
-The current isolated branch implements but does not authorize
-`managed_file_move.v1`; see `docs/MANAGED_FILE_MOVE.md`.
+`managed_file_move.v1` is production-proven for bounded use; see
+`docs/MANAGED_FILE_MOVE.md`.
+
+Current PR A contract state:
+
+- Worktree: `G:\Programs\library_manager_current_model_input_adapter_20260901`;
+- branch: `codex/current-model-input-adapter`;
+- base: `056b01312cfde8643c635dc2f04440feacbe2b4a`;
+- `CurrentModelInputAdapter` re-resolves each `file_id` through the canonical
+  resolver, validates the immutable UUID and fresh SHA-256, and exposes only a
+  descriptor-backed binary stream plus path-free provenance;
+- 18 focused fixture tests pass; no schema, writer, queue framework, model
+  dependency, inference, or production operation is included;
+- after PR A is merged, next bounded work is PR B: whole-image SigLIP2 through
+  this contract.
+
+**DO NOT DELETE THE OLD LIBRARY COPY YET.** It is explicitly **NOT SAFE TO DELETE
+YET**. Keep it untouched until a dedicated read-only decommission audit proves current-root
+authority, no missing-only files, no active script/config dependency, and good
+backup state. A later cleanup task will inventory and safely converge repository
+copies/worktrees and independently configurable repository/library/SQLite/backup
+locations.
 
 Implemented:
 
 - production `asset_identity.v1` installation and completed guarded legacy UUID backfill: 715,259 registered files, active identities, and distinct UUIDs; zero unmapped files, retirements, or conflicts; recovered operation `451aabed-2658-4165-a626-14af08dda8b6` is complete with 144 prepared/mapping-applied/committed batches and a valid chain;
 - production `guarded_operation_checkpoint.v1` installation, still schema version 1;
-- an isolated, fixture-tested `managed_file_move.v1` candidate with database-authoritative source resolution, deterministic preview authorization, an operation-wide Windows config lease, cross-root physical-namespace collision checks, handle-bound same-volume no-replace rename, one-file checkpoint batches, guarded location updates, and resume recovery; this is implementation evidence, not production authorization;
+- production-proven `managed_file_move.v1` for bounded one-file and five-file
+  multi-batch pilots, preserving file IDs, UUIDs, hashes, and invariant counts;
+  it is ready for normal bounded use;
 
 - read-only FastAPI/OpenAPI service over authoritative SQLite;
 - separate explicitly enabled, localhost-only controlled writer API for ingestion preflight, file registration, and exact-hash persistence;
@@ -70,7 +92,8 @@ Implemented:
 Not implemented:
 
 - production migrations or general production writes beyond the narrowly controlled registration and exact-hash operations;
-- production authorization or execution of `managed_file_move.v1`;
+- general production relocation/copy/delete/rollback beyond the bounded managed
+  mover operation;
 - durable location history or compensation after a fully committed move;
 - metadata UUID embedding/readback/reconciliation; SQLite remains authoritative and embedded claims remain untrusted;
 - applying Tag Gap Auditor proposals to existing tag tables;

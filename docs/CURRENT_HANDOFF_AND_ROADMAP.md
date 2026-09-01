@@ -10,8 +10,8 @@ for the repository, implementation, tests, or focused design documents.
 
 - Repository: `G:\Programs\library_manager`
 - GitHub: `Amp804/fifty-one_fifty-`
-- Verified `origin/main` used for the managed-file-move branch:
-  `7e936c48b925dc25f8e9299cb4e438eb075eba6b`
+- Verified `origin/main` for the current implementation baseline:
+  `056b01312cfde8643c635dc2f04440feacbe2b4a`
 - New work must always re-fetch and verify current `origin/main`.
 - Repository evidence outranks this skeleton if later evidence contradicts it.
 - Before implementation, read `AGENTS.md`, `PROJECT_STATE.md`, and
@@ -153,11 +153,63 @@ SQLite authoritative catalog
   a proven database root mapping.
 - Revalidate root mappings after configuration, database, or drive changes.
 
-## Managed-file move v1 candidate
+## Current state after managed-move pilots (2026-09-01)
 
-The isolated branch `codex/managed-file-move-v1`, based on
-`7e936c48b925dc25f8e9299cb4e438eb075eba6b`, introduces a narrow move/rename
-engine. Its exact contract is in [`MANAGED_FILE_MOVE.md`](MANAGED_FILE_MOVE.md).
+- The guarded legacy UUID backfill is complete for all 715,259 registered files:
+  715,259 active identities, 715,259 distinct UUIDs, zero unmapped files, and
+  zero retirements.
+- `managed_file_move.v1` is production-proven for bounded use. The one-file
+  pilot and the five-file multi-batch pilot preserved file IDs, UUIDs, hashes,
+  and invariant counts; the mover is ready for normal bounded use.
+- **DO NOT DELETE THE OLD LIBRARY COPY YET.** It is explicitly **NOT SAFE TO
+  DELETE YET**. A
+  separate read-only decommission audit must prove that configured current roots
+  are authoritative, the old location contains no missing-only files, no active
+  scripts/configuration depend on it, and backup state is good. Do not modify or
+  synchronize it as part of this work.
+- PR A is implemented in worktree
+  `G:\Programs\library_manager_current_model_input_adapter_20260901` on
+  `codex/current-model-input-adapter`, based on the exact main SHA above. It is
+  limited to this contract; after its merge, PR B is the next bounded work.
+
+### PR A current-location model input adapter
+
+`CurrentModelInputAdapter` binds `file_id`, immutable `asset_id`, expected
+SHA-256, job/model/preprocessing identity, and optional expected size. At
+execution it re-resolves through `CurrentFileLocationResolver`, opens the
+existing `VerifiedCurrentFileRead`, hashes the held descriptor, and exposes a
+read-only model stream plus path-free provenance. Same-byte moves remain valid;
+changed content is `stale_model_input`; missing, unsafe, reparse, non-regular,
+ambiguous, UUID-mismatched, or location-drifted inputs fail closed. No result
+persistence, migration, queue framework, model dependency, or production
+operation is included. See [`CURRENT_LOCATION_MODEL_INPUT.md`](CURRENT_LOCATION_MODEL_INPUT.md).
+
+### Model history and next work
+
+Historical families are InsightFace `buffalo_l`, SigLIP2 whole-image,
+SigLIP2 face-crop, DINOv3 whole-image, DINOv3 primary-face, and RTMW/YOLO pose.
+`pose_orientation_rtmw133_geometry_v1` derived labels are not trusted semantic
+truth; underlying pose evidence remains historical only.
+
+Next after independent PR A review/merge is **PR B — whole-image SigLIP2
+current-location integration**. It must consume only the PR A contract, reuse
+`image_embeddings` file-ID linkage, and add a minimum content/model/job receipt
+only if an independent review proves it necessary. Do not create a generic job
+framework or combine model execution with registration, metadata, scoring, or
+moves.
+
+### Future repository and computer cleanup
+
+A later dedicated task must inventory repository copies, worktrees, pilot
+folders, and artifacts; decide keep/archive/delete using Git worktree-aware
+cleanup; converge on one normal checkout and predictable temporary worktree
+location; and keep repository, library, SQLite, and backup paths independently
+configurable. No cleanup is authorized in PR A.
+
+## Managed-file move v1 history
+
+The merged `managed_file_move.v1` implementation is production-proven for
+bounded use. Its exact contract is in [`MANAGED_FILE_MOVE.md`](MANAGED_FILE_MOVE.md).
 
 The candidate accepts only `file_id` plus a destination logical root and relative
 path; resolves the source from authoritative current-location evidence; previews
@@ -173,8 +225,8 @@ records prepared recovery evidence before rename. The database location update a
 state, and model relationships remain unchanged.
 
 It adds no schema, location history, copy/delete fallback, directory move,
-registration, metadata write, or model execution. Independent review,
-publication, pilot selection, and every production preview/apply remain separate.
+registration, metadata write, or model execution. Broader relocation and all
+future model jobs remain separately reviewed and authorized.
 
 Metadata-embedded file-record UUIDs remain a planned portability aid, not current
 authority. Move v1 neither reads nor writes metadata; any future metadata UUID is
@@ -224,6 +276,7 @@ beyond its linked boundary.
 | SHA-256 evidence | proven stored evidence, not safely exposed | Proves exact byte equality only; does not define file-record identity. | `docs/CONTROLLED_EXACT_HASH_PERSISTENCE.md` |
 | pHash/dHash evidence | proven stored evidence, not safely exposed | Candidate evidence only; never an automatic identity merge. | Archaeology `MODEL_AND_RUN_EVIDENCE.md` |
 | SigLIP2 evidence | proven stored evidence, not safely exposed | Whole-image 1152-dimensional and face-crop evidence are historical producers, not approved catch-up jobs. | Archaeology `MODEL_AND_RUN_EVIDENCE.md` |
+| Current model input adapter | implemented in PR A | Verify current `main` before use; file-ID/asset-UUID bound, current-location resolved, descriptor/hash verified, no result writer or model execution. | `docs/CURRENT_LOCATION_MODEL_INPUT.md` |
 | DINOv3 evidence | proven stored evidence, not safely exposed | Whole-image 1024-dimensional and primary-face evidence are historical producers, not approved catch-up jobs. | Archaeology `MODEL_AND_RUN_EVIDENCE.md` |
 | Controlled registration | implemented in repository history | Production execution remains separately authorized and is not part of move v1. | `docs/CONTROLLED_FILE_REGISTRATION.md` |
 | Stable file-record UUID | installed and fully backfilled | Production has one distinct active UUID per registered file record; it remains separate from logical/content identity. | `docs/IDENTITY_SEMANTICS.md` |
@@ -316,23 +369,21 @@ The archaeology directory also contains `DUPLICATES_AND_LINEAGE.md`,
 Each item must remain a separate PR. Re-fetch and verify current `origin/main` before
 starting every item.
 
-1. Independently review and publish the exact managed-file-move v1 candidate.
-2. After merge, select a tiny low-risk pilot and run a fresh production preview.
-3. Separately authorize the pilot; verify filesystem, SQLite, checkpoint chain,
-   and unchanged file/asset identities.
-4. Run model jobs only from authoritative current locations using new bounded
-   adapters rather than historical direct producers.
-5. Build the new-file pipeline in this order: survivor decision, UUID allocation,
+1. Implement and independently review PR B whole-image SigLIP2 integration.
+2. Run model jobs only from authoritative current locations using the reviewed
+   adapter and separately authorized bounded pilots.
+3. Build the new-file pipeline in this order: survivor decision, UUID allocation,
    metadata embed/readback under its own contract, then registration.
-6. Add incremental model adapters one model family at a time.
-7. Later, implement separately reviewed legacy metadata-UUID embedding and
+4. Add incremental model adapters one model family at a time.
+5. Later, implement separately reviewed legacy metadata-UUID embedding and
    reconciliation.
-8. Add location history/tombstones and logical-asset relationships separately.
+6. Add location history/tombstones and logical-asset relationships separately.
 
 Do not combine identity installation, registration hardening, model execution,
 metadata writes, moves, deletion, uploads, or dataset persistence in one change.
 
 ## Immediate next task
 
-Complete validation and independent review of the managed-file-move v1 candidate.
-Do not run it against production during implementation or review.
+After PR A is merged, implement the separately bounded PR B whole-image SigLIP2
+current-location integration. It must consume this contract and must not execute
+models or production operations until separately authorized.
