@@ -344,6 +344,11 @@ SIMILARITY_REQUEST_OPTIONS = (
     "diversify_by_folder",
     "diversify_by_person",
     "unassigned_only",
+    "embedding_model_identity",
+    "embedding_model_revision",
+    "embedding_preprocessing_identity",
+    "embedding_processor_config_identity",
+    "embedding_normalization_policy",
 )
 
 BODY_REGION_REQUEST_OPTIONS = (
@@ -641,6 +646,20 @@ DATASET_VERSIONS = req("dataset_versions", "dataset_version_id", "dataset_id", "
 DATASET_MEMBERS = req("dataset_memberships", "dataset_version_id", "rendition_id", "selection_reason", "inclusion_status")
 FILE_VISUAL_EMBEDDINGS = req("file_visual_embeddings", "file_id", "target_type", "model_name", "embedding", "embedding_dim", "status")
 IMAGE_EMBEDDINGS = req("image_embeddings", "file_id", "model", "embedding", "embedding_dim", "status")
+SIGLIP2_CURRENT_RECEIPTS = req(
+    "siglip2_current_embedding_receipts",
+    "file_id",
+    "asset_id",
+    "content_sha256",
+    "model_identity",
+    "model_revision",
+    "preprocessing_identity",
+    "processor_config_identity",
+    "normalization_policy",
+    "output_encoding",
+    "embedding",
+    "embedding_dim",
+)
 REGION_EMBEDDINGS = req("region_embeddings", "region_id", "model_name", "embedding", "embedding_dim", "status")
 IMAGE_REGIONS = req("image_regions", "region_id", "file_id", "region_type", "confidence", "bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2")
 PERSON_METRICS = req("pose_derived_person_metrics", "person_instance_id", "file_id", "person_box_x1", "person_box_y1", "person_box_x2", "person_box_y2", "usable_for_full_person")
@@ -724,9 +743,9 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
     cap("nudity_score_filter", "Nudity Score Filter", "quality_score_searches", "Filter by precomputed nudity scores.", (req("image_quality_scores", "file_id", "nudity_score"),), recommended_next_data_run="Run an explicit reviewed nudity scoring job before enabling this filter."),
     cap("beauty_filter_score_filter", "Beauty Filter Score Filter", "quality_score_searches", "Filter by precomputed beauty/filter scores.", (req("image_quality_scores", "file_id", "beauty_filter_score"),), recommended_next_data_run="Run a reviewed beauty/filter scoring job before enabling this filter."),
     cap("compression_artifact_filter", "Compression Artifact Filter", "quality_score_searches", "Filter by precomputed compression artifact scores.", (req("image_quality_scores", "file_id", "compression_artifact_score"),), recommended_next_data_run="Run a reviewed artifact scoring job before enabling this filter."),
-    cap("global_image_similarity_search", "Global Image Similarity Search", "global_image_embedding_searches", "Search global image embeddings using exact cosine when embeddings exist.", ((FILE_VISUAL_EMBEDDINGS,), (IMAGE_EMBEDDINGS,)), recommended_next_data_run="Generate global image embeddings if neither image embedding table is populated."),
+    cap("global_image_similarity_search", "Global Image Similarity Search", "global_image_embedding_searches", "Search global image embeddings using exact cosine when embeddings exist.", ((FILE_VISUAL_EMBEDDINGS,), (IMAGE_EMBEDDINGS,), (SIGLIP2_CURRENT_RECEIPTS,)), recommended_next_data_run="Generate global image embeddings if no compatible trusted or legacy global image source is available."),
     cap("outfit_similarity_search", "Outfit Similarity Search", "global_image_embedding_searches", "Search outfit/body-region embeddings when region embeddings exist.", (REGION_EMBEDDINGS, IMAGE_REGIONS), recommended_next_data_run="Generate outfit/body-region crops and embeddings before enabling this search."),
-    cap("setting_similarity_search", "Setting Similarity Search", "global_image_embedding_searches", "Search scene/setting similarity from global image embeddings.", ((FILE_VISUAL_EMBEDDINGS,), (IMAGE_EMBEDDINGS,))),
+    cap("setting_similarity_search", "Setting Similarity Search", "global_image_embedding_searches", "Search scene/setting similarity from global image embeddings.", ((FILE_VISUAL_EMBEDDINGS,), (IMAGE_EMBEDDINGS,), (SIGLIP2_CURRENT_RECEIPTS,))),
     cap("pose_similarity_search", "Pose Similarity Search", "body_pose_crop_searches", "Search pose similarity from derived pose labels/metrics.", (POSE_LABELS,), optional_fields=(PERSON_METRICS,), recommended_next_data_run="Run pose derivation before enabling pose similarity."),
     cap("body_framing_search", "Body Framing Search", "body_pose_crop_searches", "Search body framing and visible region labels.", (PERSON_METRICS,), optional_fields=(POSE_LABELS,), recommended_next_data_run="Run body/pose derived metrics before enabling body framing search."),
     cap("person_bbox_search", "Person BBox Search", "body_pose_crop_searches", "Search detected person bounding boxes.", ((IMAGE_REGIONS,), (POSE_REGIONS,)), recommended_next_data_run="Run person/body region detection before enabling bbox search."),

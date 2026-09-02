@@ -64,8 +64,12 @@ PR A.
 
 ## Scope boundary
 
-PR A adds no migration, writer, receipt table, queue framework, model-package
-dependency, transformers/SigLIP import, mover operation, registration, UUID
-generation, or production operation.  The next bounded step is PR B: whole-image
-SigLIP2 through this contract, with any minimum result receipt justified by its
-independent review.
+PR A itself adds no migration, writer, receipt table, queue framework,
+model-package dependency, transformers/SigLIP import, mover operation,
+registration, UUID generation, or production operation. PR B now consumes this
+contract for whole-image SigLIP2 only; its separate narrow receipt/writer is
+documented in [`SIGLIP2_CURRENT_LOCATION.md`](SIGLIP2_CURRENT_LOCATION.md).
+PR-A's path-free, descriptor-bound input contract remains the sole authority for
+that integration. PR B requires an immutable model commit SHA and processor/config
+digest, and its trusted receipt vectors are directly consumable by exact-policy
+semantic search; legacy embeddings remain untouched.

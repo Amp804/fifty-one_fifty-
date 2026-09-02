@@ -40,6 +40,7 @@ Move/model routing:
 - `docs/METADATA_LIFECYCLE_INVENTORY.md`: read-only inventory of metadata, tag storage, relocation readiness, lifecycle gaps, and redacted draft manifest/table options.
 - `docs/MODEL_PIPELINE_INVENTORY.md`: exact-root, read-only inventory of all scoped executables, filtered references, capability variants/duplicates, unsafe writers, known-path model artifacts, four-state artifact validity, bounded newest-file gaps, and proposed workflow boundaries.
 - `docs/CURRENT_LOCATION_MODEL_INPUT.md`: PR A file-ID/asset-UUID-bound current-location model input contract, descriptor/hash verification, move/replacement behavior, and RunPod boundary.
+- `docs/SIGLIP2_CURRENT_LOCATION.md`: PR B whole-image SigLIP2 descriptor-only runner, explicit current model/preprocess policy, atomic trusted receipt, legacy-output policy, and production-pilot boundary.
 - `docs/PHASE_2_IMPLEMENTATION_REPORT.md`: most recent implementation summary, validation, benchmark and safety results.
 - `docs/PROVIDER_ARCHITECTURE.md`: provider-neutral local/cloud model adapter rules.
 - `docs/RELOCATION_ARCHITECTURE.md`: relocation-safe contracts and fixture behavior.

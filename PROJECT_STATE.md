@@ -15,18 +15,24 @@ distinct file-record UUIDs and no unmapped files, retirements, or conflicts.
 `managed_file_move.v1` is production-proven for bounded use; see
 `docs/MANAGED_FILE_MOVE.md`.
 
-Current PR A contract state:
+Current model-input and PR B state:
 
-- Worktree: `G:\Programs\library_manager_current_model_input_adapter_20260901`;
-- branch: `codex/current-model-input-adapter`;
-- base: `056b01312cfde8643c635dc2f04440feacbe2b4a`;
-- `CurrentModelInputAdapter` re-resolves each `file_id` through the canonical
-  resolver, validates the immutable UUID and fresh SHA-256, and exposes only a
-  descriptor-backed binary stream plus path-free provenance;
-- 18 focused fixture tests pass; no schema, writer, queue framework, model
-  dependency, inference, or production operation is included;
-- after PR A is merged, next bounded work is PR B: whole-image SigLIP2 through
-  this contract.
+- PR #65 merged `CurrentModelInputAdapter` on `main` at
+  `150d048462e8fb5e3abfea73ee43b1f043ddf94f`. It re-resolves each `file_id`,
+  validates immutable UUID/content facts, and exposes only a descriptor-backed
+  stream plus path-free provenance.
+- PR B worktree: `G:\Programs\library_manager_siglip2_current_location_20260902`;
+  branch: `codex/siglip2-current-location-adapter`; base: the exact PR #65 merge
+  SHA above.
+- PR B implements whole-image SigLIP2 through PR A only, with immutable model
+  commit and processor/config identities, an atomic current embedding/receipt
+  table, and an exact-policy semantic-search reader. Legacy `image_embeddings`
+  remains untouched and is not upgraded. This merge completes the independently
+  rereviewed PR B repository work. No
+  production inference, receipt-schema installation, or result write has
+  occurred.
+- The next task after independent review and merge is a small, separately
+  authorized SigLIP2 production pilot—not a full-library run.
 
 **DO NOT DELETE THE OLD LIBRARY COPY YET.** It is explicitly **NOT SAFE TO DELETE
 YET**. Keep it untouched until a dedicated read-only decommission audit proves current-root

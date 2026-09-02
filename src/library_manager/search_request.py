@@ -22,6 +22,14 @@ from library_manager.search_execution import (
     SearchExecutionOptions,
     _normalized_criteria_terms,
 )
+from library_manager.siglip2_current_location import (
+    SIGLIP2_NO_NORMALIZATION_POLICY,
+    SIGLIP2_PREPROCESSING_POLICY,
+    SIGLIP2_WHOLE_IMAGE_MODEL,
+    SigLIP2CurrentLocationError,
+    validate_siglip2_model_revision,
+    validate_siglip2_processor_config_identity,
+)
 
 
 TRANSPORT_REQUEST_FIELDS = frozenset(
@@ -69,6 +77,11 @@ class SearchRequestCommon(BaseModel):
     usable_for_embedding_only: bool = False
     min_crop_width: int | None = Field(default=None, ge=0)
     min_crop_height: int | None = Field(default=None, ge=0)
+    embedding_model_identity: str | None = None
+    embedding_model_revision: str | None = None
+    embedding_preprocessing_identity: str | None = None
+    embedding_processor_config_identity: str | None = None
+    embedding_normalization_policy: str | None = None
 
     def resolved_search_id(self) -> str:
         resolved, error = resolve_search_identifier(self.search_id, self.search_mode)
@@ -119,6 +132,11 @@ class SearchRequestCommon(BaseModel):
             usable_for_embedding_only=self.usable_for_embedding_only,
             min_crop_width=self.min_crop_width,
             min_crop_height=self.min_crop_height,
+            embedding_model_identity=self.embedding_model_identity,
+            embedding_model_revision=self.embedding_model_revision,
+            embedding_preprocessing_identity=self.embedding_preprocessing_identity,
+            embedding_processor_config_identity=self.embedding_processor_config_identity,
+            embedding_normalization_policy=self.embedding_normalization_policy,
             estimate_only=bool(getattr(self, "estimate_only", False) if estimate_only is None else estimate_only),
             large_search_threshold=getattr(self, "large_search_threshold", None) if large_search_threshold is None else large_search_threshold,
             allow_large_search=bool(getattr(self, "allow_large_search", False) if allow_large_search is None else allow_large_search),
@@ -228,6 +246,31 @@ def validate_search_request(
             }
         )
         return SearchValidationDecision(options=options, capability=None, errors=tuple(errors))
+
+    trusted_policy_values = (
+        options.embedding_model_identity,
+        options.embedding_model_revision,
+        options.embedding_preprocessing_identity,
+        options.embedding_processor_config_identity,
+        options.embedding_normalization_policy,
+    )
+    if any(value is not None for value in trusted_policy_values):
+        if options.search_id not in {"global_image_similarity_search", "setting_similarity_search"}:
+            errors.append({"code": "unsupported_request_option", "message": "Trusted SigLIP2 policy selection is supported only for global/setting similarity."})
+        elif any(value is None for value in trusted_policy_values):
+            errors.append({"code": "invalid_request", "message": "All trusted SigLIP2 model and processor policy fields are required together."})
+        else:
+            try:
+                if options.embedding_model_identity != SIGLIP2_WHOLE_IMAGE_MODEL:
+                    raise SigLIP2CurrentLocationError("invalid_model_identity", "Only the reviewed whole-image SigLIP2 model identity is supported.")
+                validate_siglip2_model_revision(options.embedding_model_revision)
+                if options.embedding_preprocessing_identity != SIGLIP2_PREPROCESSING_POLICY:
+                    raise SigLIP2CurrentLocationError("invalid_preprocessing_identity", "The reviewed SigLIP2 preprocessing policy is required.")
+                validate_siglip2_processor_config_identity(options.embedding_processor_config_identity)
+                if options.embedding_normalization_policy != SIGLIP2_NO_NORMALIZATION_POLICY:
+                    raise SigLIP2CurrentLocationError("invalid_normalization_policy", "The reviewed no-normalization policy is required.")
+            except SigLIP2CurrentLocationError as exc:
+                errors.append({"code": "invalid_request", "message": str(exc)})
 
     if not capability.get("execution_supported"):
         errors.append(
