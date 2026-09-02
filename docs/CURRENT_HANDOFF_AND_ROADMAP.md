@@ -167,10 +167,9 @@ SQLite authoritative catalog
   are authoritative, the old location contains no missing-only files, no active
   scripts/configuration depend on it, and backup state is good. Do not modify or
   synchronize it as part of this work.
-- PR A is implemented in worktree
-  `G:\Programs\library_manager_current_model_input_adapter_20260901` on
-  `codex/current-model-input-adapter`, based on the exact main SHA above. It is
-  limited to this contract; after its merge, PR B is the next bounded work.
+- PR #65 merged the PR-A current-location input adapter on `main` at
+  `150d048462e8fb5e3abfea73ee43b1f043ddf94f`. It remains the sole authority for
+  model input locations and descriptor-backed content verification.
 
 ### PR A current-location model input adapter
 
@@ -191,12 +190,21 @@ SigLIP2 face-crop, DINOv3 whole-image, DINOv3 primary-face, and RTMW/YOLO pose.
 `pose_orientation_rtmw133_geometry_v1` derived labels are not trusted semantic
 truth; underlying pose evidence remains historical only.
 
-Next after independent PR A review/merge is **PR B — whole-image SigLIP2
-current-location integration**. It must consume only the PR A contract, reuse
-`image_embeddings` file-ID linkage, and add a minimum content/model/job receipt
-only if an independent review proves it necessary. Do not create a generic job
-framework or combine model execution with registration, metadata, scoring, or
-moves.
+**PR B — whole-image SigLIP2 current-location integration** is locally
+implemented in `G:\Programs\library_manager_siglip2_current_location_20260902`
+on `codex/siglip2-current-location-adapter`, based exactly on PR #65 merge
+`150d048462e8fb5e3abfea73ee43b1f043ddf94f`. This merge completes its
+independently rereviewed repository implementation.
+It consumes only PR A's descriptor contract. Repository evidence proved that
+legacy `image_embeddings` lacks the durable content/model/job facts needed for
+a new trusted result, so the candidate adds one narrow atomic current receipt
+table without upgrading legacy rows. Immutable model commit, processor/config
+digest, and exact no-normalization policy facts are required. Global and
+setting similarity search can read trusted receipts only when the complete
+policy is explicitly selected; otherwise the existing legacy source precedence
+remains unchanged. No production model execution, schema installation, or
+result write has occurred. Do not create a generic job framework or combine
+this work with registration, metadata, scoring, or moves.
 
 ### Future repository and computer cleanup
 
@@ -369,7 +377,8 @@ The archaeology directory also contains `DUPLICATES_AND_LINEAGE.md`,
 Each item must remain a separate PR. Re-fetch and verify current `origin/main` before
 starting every item.
 
-1. Implement and independently review PR B whole-image SigLIP2 integration.
+1. Publish and merge the independently reviewed PR B whole-image SigLIP2
+   integration.
 2. Run model jobs only from authoritative current locations using the reviewed
    adapter and separately authorized bounded pilots.
 3. Build the new-file pipeline in this order: survivor decision, UUID allocation,
@@ -384,6 +393,6 @@ metadata writes, moves, deletion, uploads, or dataset persistence in one change.
 
 ## Immediate next task
 
-After PR A is merged, implement the separately bounded PR B whole-image SigLIP2
-current-location integration. It must consume this contract and must not execute
-models or production operations until separately authorized.
+After PR B is merged, run only a separately authorized, small whole-image
+SigLIP2 production pilot. It must consume this contract and must not execute a
+broader model job or production operation until separately authorized.

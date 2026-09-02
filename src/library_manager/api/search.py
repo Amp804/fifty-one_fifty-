@@ -66,6 +66,11 @@ def execute(
     estimate_only: bool = Query(False),
     large_search_threshold: int | None = Query(None, ge=0),
     allow_large_search: bool = Query(False),
+    embedding_model_identity: str | None = Query(None),
+    embedding_model_revision: str | None = Query(None),
+    embedding_preprocessing_identity: str | None = Query(None),
+    embedding_processor_config_identity: str | None = Query(None),
+    embedding_normalization_policy: str | None = Query(None),
     export_manifest: bool = Query(False),
 ):
     db = get_db(profile)
@@ -106,6 +111,11 @@ def execute(
             estimate_only=estimate_only,
             large_search_threshold=large_search_threshold,
             allow_large_search=allow_large_search,
+            embedding_model_identity=embedding_model_identity,
+            embedding_model_revision=embedding_model_revision,
+            embedding_preprocessing_identity=embedding_preprocessing_identity,
+            embedding_processor_config_identity=embedding_processor_config_identity,
+            embedding_normalization_policy=embedding_normalization_policy,
         ),
         explicitly_requested_options=_query_request_options(request, exclude={"profile", "export_manifest"}),
     )
@@ -161,6 +171,11 @@ def review_html(
     estimate_only: bool = Query(False),
     large_search_threshold: int | None = Query(None, ge=0),
     allow_large_search: bool = Query(False),
+    embedding_model_identity: str | None = Query(None),
+    embedding_model_revision: str | None = Query(None),
+    embedding_preprocessing_identity: str | None = Query(None),
+    embedding_processor_config_identity: str | None = Query(None),
+    embedding_normalization_policy: str | None = Query(None),
 ):
     db = get_db(profile)
     result = execute_search(
@@ -200,6 +215,11 @@ def review_html(
             estimate_only=estimate_only,
             large_search_threshold=large_search_threshold,
             allow_large_search=allow_large_search,
+            embedding_model_identity=embedding_model_identity,
+            embedding_model_revision=embedding_model_revision,
+            embedding_preprocessing_identity=embedding_preprocessing_identity,
+            embedding_processor_config_identity=embedding_processor_config_identity,
+            embedding_normalization_policy=embedding_normalization_policy,
         ),
         explicitly_requested_options=_query_request_options(request, exclude={"profile"}),
     )
@@ -242,6 +262,11 @@ def _options(
     estimate_only: bool,
     large_search_threshold: int | None,
     allow_large_search: bool,
+    embedding_model_identity: str | None,
+    embedding_model_revision: str | None,
+    embedding_preprocessing_identity: str | None,
+    embedding_processor_config_identity: str | None,
+    embedding_normalization_policy: str | None,
 ) -> SearchExecutionOptions:
     return build_search_options(
         SearchExecuteBody(
@@ -279,6 +304,11 @@ def _options(
             estimate_only=estimate_only,
             large_search_threshold=large_search_threshold,
             allow_large_search=allow_large_search,
+            embedding_model_identity=embedding_model_identity,
+            embedding_model_revision=embedding_model_revision,
+            embedding_preprocessing_identity=embedding_preprocessing_identity,
+            embedding_processor_config_identity=embedding_processor_config_identity,
+            embedding_normalization_policy=embedding_normalization_policy,
         ),
         allow_large_search=allow_large_search,
         estimate_only=estimate_only,

@@ -16,6 +16,15 @@ from library_manager.search_capabilities import (
     EXECUTION_MODE_SET,
     get_search_capability,
 )
+from library_manager.siglip2_current_location import (
+    SIGLIP2_NO_NORMALIZATION_POLICY,
+    SIGLIP2_OUTPUT_ENCODING,
+    SIGLIP2_PREPROCESSING_POLICY,
+    SIGLIP2_WHOLE_IMAGE_DIMENSION,
+    SIGLIP2_WHOLE_IMAGE_MODEL,
+    validate_siglip2_model_revision,
+    validate_siglip2_processor_config_identity,
+)
 
 if TYPE_CHECKING:
     from library_manager.search_request import SearchRequestCommon
@@ -98,6 +107,11 @@ class SearchExecutionOptions:
     estimate_only: bool = False
     large_search_threshold: int | None = None
     allow_large_search: bool = False
+    embedding_model_identity: str | None = None
+    embedding_model_revision: str | None = None
+    embedding_preprocessing_identity: str | None = None
+    embedding_processor_config_identity: str | None = None
+    embedding_normalization_policy: str | None = None
 
     def normalized(self) -> "SearchExecutionOptions":
         search_id = str(self.search_id or "").strip()
@@ -171,6 +185,11 @@ class SearchExecutionOptions:
             estimate_only=self.estimate_only,
             large_search_threshold=None if self.large_search_threshold is None else max(0, int(self.large_search_threshold)),
             allow_large_search=self.allow_large_search,
+            embedding_model_identity=self.embedding_model_identity,
+            embedding_model_revision=self.embedding_model_revision,
+            embedding_preprocessing_identity=self.embedding_preprocessing_identity,
+            embedding_processor_config_identity=self.embedding_processor_config_identity,
+            embedding_normalization_policy=self.embedding_normalization_policy,
         )
 
 
@@ -363,7 +382,7 @@ def search_result_to_html(result: dict[str, Any]) -> str:
 def _global_similarity(db: ReadOnlySQLite, opts: SearchExecutionOptions, capability: dict[str, Any]) -> dict[str, Any]:
     if opts.candidate_limit is None and not opts.estimate_only:
         return _blocked(opts, capability, ["candidate_limit is required for exact embedding similarity scans"])
-    source = _global_embedding_source(db)
+    source = _global_embedding_source(db, opts)
     if source is None:
         return _blocked(opts, capability, ["No populated global image embedding table is available"])
     return _embedding_similarity(db, opts, capability, source)
@@ -818,7 +837,7 @@ def _label_propagation_queue(db: ReadOnlySQLite, opts: SearchExecutionOptions, c
             **_blocked(opts, capability, ["seed_tag is required for read-only label_propagation_queue execution"]),
             "status": "partially_available",
         }
-    source = _global_embedding_source(db)
+    source = _global_embedding_source(db, opts)
     if source is None or not _has_table(db, "image_tags"):
         return _blocked(opts, capability, ["image_tags and a populated global image embedding table are required"])
     anchors = _tag_seed_files(db, opts.seed_tag, source, limit=5)
@@ -948,6 +967,12 @@ def _embedding_similarity(db: ReadOnlySQLite, opts: SearchExecutionOptions, capa
                 "embedding_model": row.get("embedding_model"),
                 "embedding_model_version": row.get("embedding_model_version"),
                 "embedding_dim": row.get("embedding_dim"),
+                "embedding_asset_id": row.get("embedding_asset_id"),
+                "embedding_content_sha256": row.get("embedding_content_sha256"),
+                "embedding_preprocessing_identity": row.get("embedding_preprocessing_identity"),
+                "embedding_processor_config_identity": row.get("embedding_processor_config_identity"),
+                "embedding_normalization_policy": row.get("embedding_normalization_policy"),
+                "embedding_output_encoding": row.get("embedding_output_encoding"),
                 "source_kind": source["kind"],
                 **_region_metadata(row),
                 **_person_identity_metadata(row, opts),
@@ -962,7 +987,47 @@ def _embedding_similarity(db: ReadOnlySQLite, opts: SearchExecutionOptions, capa
     return payload
 
 
-def _global_embedding_source(db: ReadOnlySQLite) -> dict[str, str] | None:
+def _global_embedding_source(
+    db: ReadOnlySQLite, opts: SearchExecutionOptions | None = None
+) -> dict[str, Any] | None:
+    if opts is not None and _trusted_siglip2_policy_requested(opts):
+        if not db.table_exists("siglip2_current_embedding_receipts"):
+            return None
+        return {
+            "kind": "global_image",
+            "embedding_table": "siglip2_current_embedding_receipts",
+            "alias": "sr",
+            "id_column": "file_id",
+            "model_column": "model_identity",
+            "version_column": "model_revision",
+            "status_column": "",
+            "file_id_expr": "sr.file_id",
+            "join_sql": "JOIN files f ON f.file_id = sr.file_id",
+            "extra_select": "NULL AS region_id, NULL AS region_type, NULL AS region_confidence",
+            "trust_select": (
+                "sr.asset_id AS embedding_asset_id, sr.content_sha256 AS embedding_content_sha256, "
+                "sr.preprocessing_identity AS embedding_preprocessing_identity, "
+                "sr.processor_config_identity AS embedding_processor_config_identity, "
+                "sr.normalization_policy AS embedding_normalization_policy, "
+                "sr.output_encoding AS embedding_output_encoding"
+            ),
+            "where_sql": (
+                "sr.model_identity = ? AND sr.model_revision = ? "
+                "AND sr.preprocessing_identity = ? AND sr.processor_config_identity = ? "
+                "AND sr.normalization_policy = ? AND sr.embedding_dim = ? "
+                "AND sr.output_encoding = ? AND length(sr.embedding) = ?"
+            ),
+            "where_params": (
+                opts.embedding_model_identity,
+                opts.embedding_model_revision,
+                opts.embedding_preprocessing_identity,
+                opts.embedding_processor_config_identity,
+                opts.embedding_normalization_policy,
+                SIGLIP2_WHOLE_IMAGE_DIMENSION,
+                SIGLIP2_OUTPUT_ENCODING,
+                SIGLIP2_WHOLE_IMAGE_DIMENSION * 4,
+            ),
+        }
     if _has_populated_embedding(db, "file_visual_embeddings", "embedding", "status"):
         return {
             "kind": "global_image",
@@ -975,6 +1040,7 @@ def _global_embedding_source(db: ReadOnlySQLite) -> dict[str, str] | None:
             "file_id_expr": "e.file_id",
             "join_sql": "JOIN files f ON f.file_id = e.file_id",
             "extra_select": "NULL AS region_id, NULL AS region_type, NULL AS region_confidence",
+            "trust_select": "NULL AS embedding_asset_id, NULL AS embedding_content_sha256, NULL AS embedding_preprocessing_identity, NULL AS embedding_processor_config_identity, NULL AS embedding_normalization_policy, NULL AS embedding_output_encoding",
         }
     if _has_populated_embedding(db, "image_embeddings", "embedding", "status"):
         return {
@@ -988,8 +1054,20 @@ def _global_embedding_source(db: ReadOnlySQLite) -> dict[str, str] | None:
             "file_id_expr": "e.file_id",
             "join_sql": "JOIN files f ON f.file_id = e.file_id",
             "extra_select": "NULL AS region_id, NULL AS region_type, NULL AS region_confidence",
+            "trust_select": "NULL AS embedding_asset_id, NULL AS embedding_content_sha256, NULL AS embedding_preprocessing_identity, NULL AS embedding_processor_config_identity, NULL AS embedding_normalization_policy, NULL AS embedding_output_encoding",
         }
     return None
+
+
+def _trusted_siglip2_policy_requested(opts: SearchExecutionOptions) -> bool:
+    values = (
+        opts.embedding_model_identity,
+        opts.embedding_model_revision,
+        opts.embedding_preprocessing_identity,
+        opts.embedding_processor_config_identity,
+        opts.embedding_normalization_policy,
+    )
+    return any(value is not None for value in values)
 
 
 def _load_embedding_anchor(db: ReadOnlySQLite, opts: SearchExecutionOptions, source: dict[str, str]) -> dict[str, Any] | None:
@@ -998,6 +1076,8 @@ def _load_embedding_anchor(db: ReadOnlySQLite, opts: SearchExecutionOptions, sou
     if source.get("where_sql"):
         where.append(source["where_sql"])
     params: list[Any] = []
+    if source.get("where_params"):
+        params.extend(source["where_params"])
     if opts.anchor_file_id is not None:
         where.append("f.file_id = ?")
         params.append(int(opts.anchor_file_id))
@@ -1051,6 +1131,8 @@ def _embedding_candidate_query(
     if source.get("where_sql"):
         where.append(source["where_sql"])
     params: list[Any] = []
+    if source.get("where_params"):
+        params.extend(source["where_params"])
     if anchor_ids:
         placeholders = ",".join("?" for _ in anchor_ids)
         where.append(f"f.file_id NOT IN ({placeholders})")
@@ -1074,6 +1156,7 @@ def _embedding_sql(source: dict[str, str], where: Sequence[str], *, limit_sql: s
                {alias}.embedding, {alias}.embedding_dim,
                {alias}.{source["model_column"]} AS embedding_model,
                {model_version},
+               {source.get("trust_select") or "NULL AS embedding_asset_id, NULL AS embedding_content_sha256, NULL AS embedding_preprocessing_identity, NULL AS embedding_processor_config_identity, NULL AS embedding_normalization_policy, NULL AS embedding_output_encoding"},
                {source["extra_select"]}
         FROM {source["embedding_table"]} {alias}
         {source["join_sql"]}
