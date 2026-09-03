@@ -5,7 +5,9 @@ from __future__ import annotations
 from contextlib import closing
 from dataclasses import dataclass
 import hashlib
+import json
 from pathlib import Path
+import re
 import sqlite3
 from typing import Any
 
@@ -41,6 +43,120 @@ _RECEIPT_PRIMARY_KEY = (
     "preprocessing_identity",
     "processor_config_identity",
 )
+
+
+def _normalize_schema_token(value: object) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    text = text.replace('"', "").replace("`", "")
+    text = re.sub(r"\[([^]]+)\]", r"\1", text)
+    return re.sub(r"\s+", " ", text)
+
+
+def _extract_check_expressions(sql: str) -> tuple[str, ...]:
+    """Extract CHECK expressions without hashing SQLite's raw SQL text."""
+
+    expressions: list[str] = []
+    for match in re.finditer(r"\bcheck\s*\(", sql, flags=re.IGNORECASE):
+        depth = 1
+        index = match.end()
+        start = index
+        quote: str | None = None
+        while index < len(sql) and depth:
+            char = sql[index]
+            if quote:
+                if char == quote and (index + 1 >= len(sql) or sql[index + 1] != quote):
+                    quote = None
+                elif char == quote:
+                    index += 1
+            elif char in {"'", '"', '`'}:
+                quote = char
+            elif char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+            index += 1
+        if depth == 0:
+            expression = sql[start : index - 1]
+            expression = _normalize_schema_token(expression) or ""
+            expression = re.sub(r"\s*([(),=<>])\s*", r"\1", expression)
+            expressions.append(expression)
+    return tuple(sorted(expressions))
+
+
+def _receipt_schema_descriptor_from_connection(conn: sqlite3.Connection) -> dict[str, object] | None:
+    table = conn.execute(
+        "SELECT name, sql FROM main.sqlite_schema WHERE type='table' AND name=?",
+        (SIGLIP2_CURRENT_RECEIPT_TABLE,),
+    ).fetchone()
+    if table is None:
+        return None
+    columns = conn.execute(f"PRAGMA main.table_info({SIGLIP2_CURRENT_RECEIPT_TABLE})").fetchall()
+    ordered_columns = tuple(
+        (
+            str(row[1]).lower(),
+            _normalize_schema_token(row[2]),
+            int(row[3] or 0),
+            _normalize_schema_token(row[4]),
+            int(row[5] or 0),
+        )
+        for row in columns
+    )
+    foreign_keys = conn.execute(f"PRAGMA main.foreign_key_list({SIGLIP2_CURRENT_RECEIPT_TABLE})").fetchall()
+    ordered_foreign_keys = tuple(
+        sorted(
+            (
+                int(row[1]),
+                str(row[3]).lower(),
+                str(row[2]).lower(),
+                str(row[4]).lower(),
+                str(row[5]).upper(),
+                str(row[6]).upper(),
+            )
+            for row in foreign_keys
+        )
+    )
+    primary_key_columns = tuple(
+        column[0]
+        for column in sorted(ordered_columns, key=lambda column: column[4])
+        if column[4]
+    )
+    return {
+        "table": str(table[0]).lower(),
+        "columns": ordered_columns,
+        "foreign_keys": ordered_foreign_keys,
+        # The reviewed uniqueness contract is the composite primary key.  Its
+        # ordered columns are available from table_info without relying on
+        # formatting- or name-sensitive index metadata.
+        "unique_indexes": (primary_key_columns,) if primary_key_columns else (),
+        "checks": _extract_check_expressions(str(table[1] or "")),
+    }
+
+
+_CANONICAL_RECEIPT_SCHEMA_DESCRIPTOR = {
+    "table": SIGLIP2_CURRENT_RECEIPT_TABLE,
+    "columns": (
+        ("file_id", "integer", 1, None, 1),
+        ("asset_id", "text", 1, None, 0),
+        ("content_sha256", "text", 1, None, 0),
+        ("byte_count", "integer", 1, None, 0),
+        ("model_identity", "text", 1, None, 2),
+        ("model_revision", "text", 1, None, 3),
+        ("preprocessing_identity", "text", 1, None, 4),
+        ("processor_config_identity", "text", 1, None, 5),
+        ("output_encoding", "text", 1, None, 0),
+        ("normalization_policy", "text", 1, None, 0),
+        ("embedding_dim", "integer", 1, None, 0),
+        ("embedding", "blob", 1, None, 0),
+        ("embedding_sha256", "text", 1, None, 0),
+        ("job_id", "text", 1, None, 0),
+        ("processed_at", "text", 1, None, 0),
+    ),
+    "foreign_keys": ((0, "file_id", "files", "file_id", "NO ACTION", "NO ACTION"),),
+    "unique_indexes": (_RECEIPT_PRIMARY_KEY,),
+    "checks": ("byte_count>=0", "embedding_dim>0", "length(content_sha256)=64", "length(embedding_sha256)=64"),
+}
 
 _RECEIPT_DDL = f"""
 CREATE TABLE {SIGLIP2_CURRENT_RECEIPT_TABLE} (
@@ -82,35 +198,31 @@ class SigLIP2PersistenceResult:
 
 
 def siglip2_current_receipt_schema_fingerprint() -> str:
-    """Return the exact canonical DDL fingerprint for disposable-fixture checks."""
+    """Return the deterministic fingerprint of material receipt-schema structure."""
 
-    return hashlib.sha256(_RECEIPT_DDL.encode("utf-8")).hexdigest()
+    payload = json.dumps(_CANONICAL_RECEIPT_SCHEMA_DESCRIPTOR, sort_keys=True, separators=(",", ":"), default=list)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def inspect_siglip2_current_receipt_schema(conn: sqlite3.Connection) -> dict[str, object]:
     """Classify only the narrow receipt table; do not modify the database."""
 
-    table = conn.execute(
-        "SELECT sql FROM main.sqlite_schema WHERE type='table' AND name=?",
-        (SIGLIP2_CURRENT_RECEIPT_TABLE,),
-    ).fetchone()
-    if table is None:
-        return {"status": "absent", "fingerprint": siglip2_current_receipt_schema_fingerprint()}
-    columns = conn.execute(f"PRAGMA main.table_info({SIGLIP2_CURRENT_RECEIPT_TABLE})").fetchall()
-    names = tuple(str(row[1]) for row in columns)
-    primary_key = tuple(
-        str(row[1])
-        for row in sorted((row for row in columns if int(row[5] or 0) > 0), key=lambda row: int(row[5]))
-    )
-    foreign_keys = conn.execute(f"PRAGMA main.foreign_key_list({SIGLIP2_CURRENT_RECEIPT_TABLE})").fetchall()
-    has_files_foreign_key = any(str(row[2]) == "files" and str(row[3]) == "file_id" for row in foreign_keys)
-    status = "ready" if names == _RECEIPT_COLUMNS and primary_key == _RECEIPT_PRIMARY_KEY and has_files_foreign_key else "incompatible"
+    descriptor = _receipt_schema_descriptor_from_connection(conn)
+    if descriptor is None:
+        return {"status": "absent", "fingerprint": None}
+    canonical = _CANONICAL_RECEIPT_SCHEMA_DESCRIPTOR
+    status = "ready" if descriptor == canonical else "incompatible"
+    descriptor_payload = json.dumps(descriptor, sort_keys=True, separators=(",", ":"), default=list)
+    descriptor_fingerprint = hashlib.sha256(descriptor_payload.encode("utf-8")).hexdigest()
     return {
         "status": status,
-        "columns": names,
-        "primary_key": primary_key,
-        "has_files_foreign_key": has_files_foreign_key,
-        "fingerprint": siglip2_current_receipt_schema_fingerprint(),
+        "columns": tuple(column[0] for column in descriptor["columns"]),
+        "primary_key": _RECEIPT_PRIMARY_KEY if descriptor["unique_indexes"] == (_RECEIPT_PRIMARY_KEY,) else tuple(
+            column[0] for column in descriptor["columns"] if column[4]
+        ),
+        "has_files_foreign_key": any(foreign_key[2] == "files" and foreign_key[1] == "file_id" for foreign_key in descriptor["foreign_keys"]),
+        "descriptor": descriptor,
+        "fingerprint": siglip2_current_receipt_schema_fingerprint() if status == "ready" else descriptor_fingerprint,
     }
 
 

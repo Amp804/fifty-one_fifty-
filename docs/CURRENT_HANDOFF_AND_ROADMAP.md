@@ -1,6 +1,6 @@
 # Fifty One Fifty — Current Handoff and System Skeleton
 
-Updated: 2026-08-30
+Updated: 2026-09-03
 
 This is the compact continuity map for future Codex and ChatGPT sessions.
 It records boundaries and routes readers to detailed evidence; it is not a substitute
@@ -11,7 +11,7 @@ for the repository, implementation, tests, or focused design documents.
 - Repository: `G:\Programs\library_manager`
 - GitHub: `Amp804/fifty-one_fifty-`
 - Verified `origin/main` for the current implementation baseline:
-  `056b01312cfde8643c635dc2f04440feacbe2b4a`
+  `500aaa6a6d7233c1498066b6d1361805afe7faf1`
 - New work must always re-fetch and verify current `origin/main`.
 - Repository evidence outranks this skeleton if later evidence contradicts it.
 - Before implementation, read `AGENTS.md`, `PROJECT_STATE.md`, and
@@ -153,7 +153,7 @@ SQLite authoritative catalog
   a proven database root mapping.
 - Revalidate root mappings after configuration, database, or drive changes.
 
-## Current state after managed-move pilots (2026-09-01)
+## Current state after the SigLIP2 production pilot (2026-09-03)
 
 - The guarded legacy UUID backfill is complete for all 715,259 registered files:
   715,259 active identities, 715,259 distinct UUIDs, zero unmapped files, and
@@ -167,9 +167,8 @@ SQLite authoritative catalog
   are authoritative, the old location contains no missing-only files, no active
   scripts/configuration depend on it, and backup state is good. Do not modify or
   synchronize it as part of this work.
-- PR #65 merged the PR-A current-location input adapter on `main` at
-  `150d048462e8fb5e3abfea73ee43b1f043ddf94f`. It remains the sole authority for
-  model input locations and descriptor-backed content verification.
+- PR #65 merged the PR-A current-location input adapter. It remains the sole
+  authority for model input locations and descriptor-backed content verification.
 
 ### PR A current-location model input adapter
 
@@ -190,21 +189,31 @@ SigLIP2 face-crop, DINOv3 whole-image, DINOv3 primary-face, and RTMW/YOLO pose.
 `pose_orientation_rtmw133_geometry_v1` derived labels are not trusted semantic
 truth; underlying pose evidence remains historical only.
 
-**PR B — whole-image SigLIP2 current-location integration** is locally
-implemented in `G:\Programs\library_manager_siglip2_current_location_20260902`
-on `codex/siglip2-current-location-adapter`, based exactly on PR #65 merge
-`150d048462e8fb5e3abfea73ee43b1f043ddf94f`. This merge completes its
-independently rereviewed repository implementation.
-It consumes only PR A's descriptor contract. Repository evidence proved that
-legacy `image_embeddings` lacks the durable content/model/job facts needed for
-a new trusted result, so the candidate adds one narrow atomic current receipt
-table without upgrading legacy rows. Immutable model commit, processor/config
-digest, and exact no-normalization policy facts are required. Global and
-setting similarity search can read trusted receipts only when the complete
-policy is explicitly selected; otherwise the existing legacy source precedence
-remains unchanged. No production model execution, schema installation, or
-result write has occurred. Do not create a generic job framework or combine
-this work with registration, metadata, scoring, or moves.
+**PR B — whole-image SigLIP2 current-location integration** is merged and
+production-proven. Its trusted receipt schema structural fingerprint is
+`c6048849a4de4f8a4b0141f163634c3ba65441ab56a4b17c36b8a0e1c3e8db4f`; the
+three-file pilot (`504580`, `504581`, `504591`) passed, including real trusted
+semantic search and moved-file current-location verification. The temporary
+pilot tensor truth-value error was confined to an untracked runner and is not a
+tracked production defect.
+
+### Coverage and bounded executor
+
+The read-only coverage inventory found 687,933 usable legacy whole-image
+SigLIP2 rows, 740 invalid `read_error` rows, 26,586 missing rows, and 27,326
+Priority-1 useful rows. The 687,930 usable legacy rows without trusted current
+receipts are optional provenance upgrades only and should not be recomputed by
+default. A 1,000-row missing-`ig` manifest is prepared but has not run; its
+digest is `1e06e5b9418f678905bab256998834a476618c344360fe731a3d328bd0b9d50c`.
+
+The current feature worktree implements the smallest bounded executor in
+`siglip2_batch.py` with CLI/documentation support. It validates immutable
+manifests and policy, resolves current locations through PR A, loads the pinned
+SigLIP2 runner once, explicitly selects `pooler_output`, persists through PR B
+one-file transactions, resumes from exact trusted receipts, and writes only
+append-only external progress evidence. Maximum batch size is 5,000. It has not
+run production inference or written production SQLite and is awaiting
+independent review.
 
 ### Future repository and computer cleanup
 
@@ -377,10 +386,10 @@ The archaeology directory also contains `DUPLICATES_AND_LINEAGE.md`,
 Each item must remain a separate PR. Re-fetch and verify current `origin/main` before
 starting every item.
 
-1. Publish and merge the independently reviewed PR B whole-image SigLIP2
-   integration.
-2. Run model jobs only from authoritative current locations using the reviewed
-   adapter and separately authorized bounded pilots.
+1. Independently review, publish, and merge the bounded whole-image SigLIP2
+   batch executor.
+2. Run only separately authorized bounded SigLIP2 manifests from authoritative
+   current locations using receipt-based resume.
 3. Build the new-file pipeline in this order: survivor decision, UUID allocation,
    metadata embed/readback under its own contract, then registration.
 4. Add incremental model adapters one model family at a time.
@@ -393,6 +402,8 @@ metadata writes, moves, deletion, uploads, or dataset persistence in one change.
 
 ## Immediate next task
 
-After PR B is merged, run only a separately authorized, small whole-image
-SigLIP2 production pilot. It must consume this contract and must not execute a
-broader model job or production operation until separately authorized.
+Independently review and publish the bounded SigLIP2 batch executor. After that
+review, separately authorize the prepared 1,000-row manifest preview and apply.
+Keep the old library copy untouched: **DO NOT DELETE THE OLD LIBRARY COPY YET.**
+New or unregistered folders remain a later intake workflow and are not part of
+this batch.
