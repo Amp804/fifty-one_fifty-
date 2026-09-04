@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import closing
+import ctypes
 import hashlib
 import json
 import os
@@ -47,10 +48,37 @@ from library_manager.siglip2_result_persistence import (
 import library_manager.siglip2_result_persistence as receipt_persistence
 
 
+def _windows_long_path(path: Path) -> Path:
+    """Return an existing path in its canonical long Windows spelling."""
+    resolved = path.resolve(strict=True)
+    if os.name != "nt":
+        return resolved
+    from ctypes import wintypes
+
+    get_long_path_name = ctypes.WinDLL("kernel32", use_last_error=True).GetLongPathNameW
+    get_long_path_name.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    get_long_path_name.restype = wintypes.DWORD
+    source = str(resolved)
+    capacity = 512
+    while True:
+        buffer = ctypes.create_unicode_buffer(capacity)
+        length = int(get_long_path_name(source, buffer, capacity))
+        if length == 0:
+            error = ctypes.get_last_error()
+            raise OSError(error, f"GetLongPathNameW failed for {source!r}")
+        if length < capacity - 1:
+            return Path(buffer.value)
+        capacity = length + 1
+
+
 class BatchExecutorTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.base = Path(self.tmp.name)
+        # Hosted Windows can expose %TEMP% through an 8.3 alias such as
+        # ``C:\\Users\\RUNNER~1``. Product path safety intentionally rejects
+        # such configured roots, so all fixture facts must use one long form.
+        temp_parent = _windows_long_path(Path(tempfile.gettempdir()))
+        self.tmp = tempfile.TemporaryDirectory(dir=str(temp_parent))
+        self.base = _windows_long_path(Path(self.tmp.name))
         self.policy = SigLIP2WholeImagePolicy(
             model_revision="a" * 40,
             preprocessing_identity=SIGLIP2_PREPROCESSING_POLICY,
