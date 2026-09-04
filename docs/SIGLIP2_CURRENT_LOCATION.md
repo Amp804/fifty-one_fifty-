@@ -1,14 +1,15 @@
 # Whole-Image SigLIP2 Current-Location Integration
 
-Status: this merge completes the independently rereviewed PR B implementation
-on the `150d048462e8fb5e3abfea73ee43b1f043ddf94f` baseline. No production model
-run, receipt-schema installation, or embedding write has occurred.
+Status: PR B is merged and its three-file production pilot passed. The trusted
+receipt schema is installed and the current main is
+`500aaa6a6d7233c1498066b6d1361805afe7faf1`. A bounded batch executor is now
+implemented separately and awaits independent review; no real batch has run.
 
 ## Scope
 
-This is one whole-image model-family adapter. It has no queue, scheduler,
-generic model registry, network worker, batch CLI, source-file mutation, or
-other model-family integration.
+This is one whole-image model-family boundary. The batch executor is a thin
+operator layer, not a generic queue, scheduler, model registry, network worker,
+or other model-family integration.
 
 `run_verified_siglip2_whole_image()` accepts a PR-A `ModelInputBinding` and a
 `CurrentModelInputAdapter`. It opens the adapter's verified descriptor, decodes
@@ -32,7 +33,7 @@ Historical repository evidence proves the whole-image family as:
 * model: `google/siglip2-so400m-patch14-384`;
 * output dimension: 1152; and
 * legacy destination: `image_embeddings`, under `file_id`, `model`, and
-  `model_kind=full_image`.
+  whole-image SigLIP rows.
 
 The historical script revision, exact processor constants, normalization, and
 legacy float encoding are not proven by the retained repository evidence. A
@@ -63,8 +64,9 @@ file_id + model_identity + model_revision + preprocessing_identity + processor_c
 
 It records the immutable file UUID, exact source SHA-256 and byte count, model
 and preprocessing facts, output encoding/dimension/blob/digest, job ID, and
-timestamp. It has a foreign key to `files`. The receipt schema has an exact DDL
-fingerprint and rejects partial/incompatible variants. Its installer requires an
+timestamp. It has a foreign key to `files`. The receipt schema has an exact
+structural fingerprint, ignores harmless DDL formatting, and rejects partial or
+materially incompatible variants. Its installer requires an
 explicit target/path match and rejects configured production unless an exact
 confirmation is supplied; it is never called implicitly by the writer.
 
@@ -99,12 +101,17 @@ validated through this contract before the guarded writer is considered.
 
 ## Production boundary
 
-The next step after independent review and merge is a separately authorized,
-small SigLIP2 production pilot. It must prove only a handful of files through:
+The three-file production pilot is complete, including trusted semantic-search
+consumption and moved current-location verification. The next step is
+independent review of the bounded executor, followed by separate authorization
+of the prepared 1,000-row missing-`ig` manifest. Its digest is
+`1e06e5b9418f678905bab256998834a476618c344360fe731a3d328bd0b9d50c`; it has
+not been executed. The executor must prove each file through:
 
 ```text
 file_id -> current verified descriptor -> exact bytes -> SigLIP2
 -> validated 1152-float output -> atomic trusted receipt
 ```
 
-No full-library catch-up is authorized.
+No full-library catch-up is authorized. The old library copy remains protected:
+**DO NOT DELETE THE OLD LIBRARY COPY YET.**

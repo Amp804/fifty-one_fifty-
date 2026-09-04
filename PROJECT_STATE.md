@@ -5,9 +5,8 @@
 This repository contains the local Image Library Manager application through Phase 2.
 
 The authoritative cross-session summary, safety boundaries, production identity
-state, and roadmap are in `docs/CURRENT_HANDOFF_AND_ROADMAP.md`. The
-managed-file-move worktree was created from verified `origin/main`
-`056b01312cfde8643c635dc2f04440feacbe2b4a` on 2026-09-01.
+state, and roadmap are in `docs/CURRENT_HANDOFF_AND_ROADMAP.md`. Current main is
+`500aaa6a6d7233c1498066b6d1361805afe7faf1`.
 
 `asset_identity.v1` and `guarded_operation_checkpoint.v1` are installed in
 production. The guarded legacy UUID backfill is complete with 715,259 active
@@ -15,24 +14,31 @@ distinct file-record UUIDs and no unmapped files, retirements, or conflicts.
 `managed_file_move.v1` is production-proven for bounded use; see
 `docs/MANAGED_FILE_MOVE.md`.
 
-Current model-input and PR B state:
+Current model-input, PR B, and batch-executor state:
 
-- PR #65 merged `CurrentModelInputAdapter` on `main` at
-  `150d048462e8fb5e3abfea73ee43b1f043ddf94f`. It re-resolves each `file_id`,
+- PR #65 merged `CurrentModelInputAdapter` on `main`; it re-resolves each `file_id`,
   validates immutable UUID/content facts, and exposes only a descriptor-backed
   stream plus path-free provenance.
-- PR B worktree: `G:\Programs\library_manager_siglip2_current_location_20260902`;
-  branch: `codex/siglip2-current-location-adapter`; base: the exact PR #65 merge
-  SHA above.
-- PR B implements whole-image SigLIP2 through PR A only, with immutable model
-  commit and processor/config identities, an atomic current embedding/receipt
-  table, and an exact-policy semantic-search reader. Legacy `image_embeddings`
-  remains untouched and is not upgraded. This merge completes the independently
-  rereviewed PR B repository work. No
-  production inference, receipt-schema installation, or result write has
-  occurred.
-- The next task after independent review and merge is a small, separately
-  authorized SigLIP2 production pilot—not a full-library run.
+- PR B is merged and production-proven. The exact trusted policy is model
+  `google/siglip2-so400m-patch14-384`, revision
+  `e8e487298228002f3d8a82e0cd5c8ea9c567f57f`, processor identity
+  `sha256:ac1cac67b74fbf6f5ab460e45b3cd27bc7b1d6211ae3db41a3b3180016dd065c`,
+  preprocessing `siglip2_whole_image_pil_exif_transpose_rgb_v1`, normalization
+  `none_v1`, encoding `float32_le_v1`, dimension `1152`.
+- The reviewed receipt schema `siglip2_current_embedding_receipts` is installed
+  with structural fingerprint `c6048849a4de4f8a4b0141f163634c3ba65441ab56a4b17c36b8a0e1c3e8db4f`.
+  The three-file production pilot passed for `504580`, `504581`, and `504591`,
+  including trusted semantic-search consumption and the moved current-location
+  proof for `504591`.
+- Real coverage is 687,933 usable legacy rows, 740 invalid `read_error` rows,
+  26,586 missing rows, and 27,326 Priority-1 useful rows. The 687,930 usable
+  legacy rows without trusted provenance are optional upgrades and must not be
+  recomputed by default.
+- The bounded SigLIP2 batch executor is implemented in the current feature
+  worktree and awaits independent review. It uses receipt-based resume, one-file
+  transactions, explicit `pooler_output` extraction, append-only external
+  progress evidence, and a reviewed maximum of 5,000 rows. No production batch
+  has been run.
 
 **DO NOT DELETE THE OLD LIBRARY COPY YET.** It is explicitly **NOT SAFE TO DELETE
 YET**. Keep it untouched until a dedicated read-only decommission audit proves current-root
