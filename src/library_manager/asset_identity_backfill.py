@@ -24,9 +24,10 @@ from library_manager.asset_identity import (
     ASSET_IDENTITY_SCHEMA_LABEL,
     ASSET_IDENTITY_SCHEMA_VERSION,
     ASSET_IDENTITY_TABLE,
+    _insert_asset_identity_prevalidated,
     asset_identity_schema_definition_fingerprint,
-    insert_asset_identity,
     inspect_asset_identity_schema_connection,
+    require_asset_identity_schema,
     validate_asset_id,
 )
 from library_manager.db.verified_sqlite_backup import (
@@ -606,8 +607,19 @@ class AssetIdentityBackfillExecutor:
         payload = encode_prepared_payload(pairs)
         effect_hash = mapping_effect_sha256(pairs)
         def effect(effect_conn: Any) -> int:
+            # The checkpoint helper owns this BEGIN IMMEDIATE transaction.
+            # Prove the composite asset-identity/generation contract once at
+            # its boundary, then use the existing private prevalidated seam for
+            # each row.  Re-inspecting the full schema per row makes large
+            # batches exceed their deadline without adding safety.
+            require_asset_identity_schema(effect_conn)
             for file_id, asset_id in pairs:
-                insert_asset_identity(effect_conn, file_id, asset_id_factory=lambda asset_id=asset_id: asset_id, assignment_source="legacy_uuid_backfill")
+                _insert_asset_identity_prevalidated(
+                    effect_conn,
+                    file_id,
+                    asset_id_factory=lambda asset_id=asset_id: asset_id,
+                    assignment_source="legacy_uuid_backfill",
+                )
             return len(pairs)
         def verify(effect_conn: Any, result: Any) -> bool:
             return result == len(pairs) and self._verify_pairs(effect_conn, pairs, deadline=deadline, clock=self._clock)
