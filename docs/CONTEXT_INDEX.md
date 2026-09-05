@@ -31,6 +31,7 @@ Move/model routing:
 - `docs/CONTROLLED_EXACT_HASH_PERSISTENCE.md`: controlled dry-run-first SHA-256 backfill for already-registered files, available through CLI or the separate writer API.
 - `docs/ASSET_IDENTITY_AND_WORKFLOW_FOUNDATION.md`: additive immutable UUID identity, legacy migration boundary, read-only move reconciliation, configurable workflow-stage policy, and deferred embedded-metadata order.
 - `docs/GUARDED_OPERATION_CHECKPOINT.md`: database-owned guarded-operation history, immutable logical database identity, exact prepared-payload recovery, and the preview-first verified-backup production schema-installer boundary.
+- `docs/FILE_LOCATION_NAMESPACE_GENERATION.md`: standalone database-wide current-location invalidation generation, strict v1 trigger contract, compatibility boundary, and preview-first installer.
 - `docs/ASSET_IDENTITY_SCHEMA_INSTALLATION.md`: guarded CLI-only `asset_identity.v1` schema installation, preview authorization, verified backup lifecycle, and separately authorized backfill boundary.
 - `docs/ASSET_IDENTITY_SCHEMA_RECONCILIATION.md`: narrow preview-first reconciliation of the repository-proven pre-authorization `asset_identity.v1` state by adding only the canonical INSERT-authorization trigger after a verified backup and writer-held revalidation.
 - `docs/VERIFIED_SQLITE_BACKUP.md`: operation-neutral verified SQLite backup engine, composition API, strict artifact ownership, publication, cleanup, deadline, and authorization boundaries.
