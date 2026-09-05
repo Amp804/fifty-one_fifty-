@@ -19,6 +19,10 @@ from typing import Any, Callable, Sequence
 import uuid
 
 from library_manager.db.readonly import ReadOnlySQLite
+from library_manager.file_location_generation import (
+    FILES_LOCATION_NAMESPACE_TRIGGER_NAMES,
+    inspect_file_location_namespace_generation_connection,
+)
 
 
 ASSET_IDENTITY_SCHEMA_VERSION = 1
@@ -1294,6 +1298,20 @@ def _inspect_asset_identity_schema_connection(
     contract_difference = False
     wrong_object_type = False
 
+    # Inspect the optional generation extension exactly once.  An entirely
+    # absent extension preserves the pre-foundation asset-identity contract;
+    # any detected but non-ready fragment is incompatible and must not leave
+    # current-location writers appearing ready.
+    generation_facts = inspect_file_location_namespace_generation_connection(conn)
+    generation_status = str(generation_facts.get("schema_status"))
+    generation_detected = bool(generation_facts.get("extension_detected"))
+    if generation_detected and generation_status != "ready":
+        contract_difference = True
+        incompatible_reasons.append(
+            "file_location_generation_incompatible: generation artifacts were "
+            "detected but the exact complete foundation is not ready"
+        )
+
     runtime_namespace_rows = conn.execute(
         """
         SELECT name
@@ -1429,12 +1447,24 @@ def _inspect_asset_identity_schema_connection(
                 for name, (target, _) in _EXPECTED_TRIGGER_SQL.items()
                 if target == "files"
             }
+            # ``file_location_namespace_generation.v1`` is an independently
+            # fingerprinted additive extension.  Its exact complete trigger
+            # set is safe to compose with asset_identity.v1; partial or altered
+            # state deliberately remains an unsupported files write contract.
+            recognized_external_files_trigger_names: set[str] = set()
+            if generation_status == "ready":
+                recognized_external_files_trigger_names = {
+                    _sqlite_name_key(name)
+                    for name in FILES_LOCATION_NAMESPACE_TRIGGER_NAMES
+                }
             unexpected_files_triggers = sorted(
                 (
                     str(fact["name"])
                     for fact in files_trigger_facts
                     if _sqlite_name_key(str(fact["name"]))
                     not in expected_files_trigger_names
+                    and _sqlite_name_key(str(fact["name"]))
+                    not in recognized_external_files_trigger_names
                 ),
                 key=lambda name: (_sqlite_name_key(name), name),
             )
@@ -1719,6 +1749,7 @@ def _inspect_asset_identity_schema_connection(
         and not unexpected_target_triggers
         and not runtime_namespace_conflicts
         and not missing_objects
+        and not contract_difference
     )
     if (
         wrong_object_type

@@ -38,6 +38,7 @@ from library_manager.guarded_operation_checkpoint import (
     _install_deny_functions,
 )
 import library_manager.asset_identity_backfill as backfill_module
+import library_manager.asset_identity as asset_identity_module
 
 
 class AssetIdentityBackfillTests(unittest.TestCase):
@@ -135,6 +136,59 @@ class AssetIdentityBackfillTests(unittest.TestCase):
             self.assertTrue(AssetIdentityBackfillExecutor._verify_pairs(
                 VariableBoundConnection(), pairs
             ))
+
+    def test_batch_mapping_reuses_schema_readiness_proof(self) -> None:
+        """Full composite readiness must not scale with mapping row count."""
+
+        observed: dict[int, int] = {}
+        for batch_size in (1, 10, 100, 5_000):
+            case = type(self)(methodName=self._testMethodName)
+            case.setUp()
+            try:
+                with closing(sqlite3.connect(case.path)) as conn:
+                    conn.executemany(
+                        "INSERT INTO files(file_id,path) VALUES (?,?)",
+                        [
+                            (number, f"{number}.jpg")
+                            for number in range(40, 40 + batch_size)
+                        ],
+                    )
+                    conn.commit()
+                request = case._request(
+                    batch_size=batch_size,
+                    timeout_seconds=60,
+                )
+                preview = AssetIdentityBackfillExecutor().preview(request)
+                apply_request = request.__class__(
+                    **{
+                        **request.__dict__,
+                        "apply": True,
+                        "preview_digest": preview["preview_digest"],
+                        "acknowledgement": BACKFILL_ACKNOWLEDGEMENT,
+                    }
+                )
+                calls = {"count": 0}
+                original = asset_identity_module.inspect_file_location_namespace_generation_connection
+
+                def observe(conn: sqlite3.Connection) -> dict[str, object]:
+                    calls["count"] += 1
+                    return original(conn)
+
+                with mock.patch.object(
+                    asset_identity_module,
+                    "inspect_file_location_namespace_generation_connection",
+                    side_effect=observe,
+                ):
+                    result = AssetIdentityBackfillExecutor().apply(apply_request)
+                self.assertEqual(result["status"], "complete")
+                observed[batch_size] = calls["count"]
+            finally:
+                case.tearDown()
+
+        self.assertLessEqual(observed[1], 24)
+        self.assertEqual(observed[10], observed[100])
+        self.assertEqual(observed[100], observed[5_000])
+        self.assertLessEqual(observed[5_000], 24)
 
     def test_pair_verification_rejects_missing_wrong_and_duplicate_prepared_evidence(self) -> None:
         first = "00000000-0000-4000-8000-000000000010"
@@ -362,7 +416,7 @@ class AssetIdentityBackfillTests(unittest.TestCase):
 
     def test_midpoint_mapping_failure_rolls_back_effect_but_preserves_prepared(self) -> None:
         preview = AssetIdentityBackfillExecutor().preview(self._request(batch_size=3))
-        real_insert = backfill_module.insert_asset_identity
+        real_insert = backfill_module._insert_asset_identity_prevalidated
         calls = 0
         def fail_second(*args: object, **kwargs: object) -> str:
             nonlocal calls
@@ -370,7 +424,7 @@ class AssetIdentityBackfillTests(unittest.TestCase):
             if calls == 2:
                 raise RuntimeError("synthetic midpoint failure")
             return real_insert(*args, **kwargs)  # type: ignore[arg-type]
-        with mock.patch.object(backfill_module, "insert_asset_identity", side_effect=fail_second), self.assertRaisesRegex(RuntimeError, "midpoint"):
+        with mock.patch.object(backfill_module, "_insert_asset_identity_prevalidated", side_effect=fail_second), self.assertRaisesRegex(RuntimeError, "midpoint"):
             AssetIdentityBackfillExecutor().apply(self._request(
                 batch_size=3, apply=True, preview_digest=preview["preview_digest"], acknowledgement=BACKFILL_ACKNOWLEDGEMENT,
             ))
@@ -387,7 +441,7 @@ class AssetIdentityBackfillTests(unittest.TestCase):
         with closing(sqlite3.connect(self.path)) as conn:
             operation_id = str(conn.execute("SELECT operation_id FROM guarded_operations").fetchone()[0])
             self.assertEqual(conn.execute("SELECT head_checkpoint_type FROM guarded_operations").fetchone()[0], "mapping_applied")
-        with mock.patch.object(backfill_module, "insert_asset_identity", side_effect=AssertionError("mapping reinserted")):
+        with mock.patch.object(backfill_module, "_insert_asset_identity_prevalidated", side_effect=AssertionError("mapping reinserted")):
             result = AssetIdentityBackfillExecutor().resume(self._request(batch_size=3, resume=True, operation_id=operation_id, preview_digest=preview["preview_digest"]))
         self.assertEqual(result["status"], "complete")
 
@@ -513,7 +567,7 @@ class AssetIdentityBackfillTests(unittest.TestCase):
         path = self._new_fixture("before_insert.sqlite")
         request = self._request(database_path=path, batch_size=3)
         preview = AssetIdentityBackfillExecutor().preview(request)
-        with mock.patch.object(backfill_module, "insert_asset_identity", side_effect=RuntimeError("before first insert")), self.assertRaisesRegex(RuntimeError, "before first"):
+        with mock.patch.object(backfill_module, "_insert_asset_identity_prevalidated", side_effect=RuntimeError("before first insert")), self.assertRaisesRegex(RuntimeError, "before first"):
             AssetIdentityBackfillExecutor().apply(request.__class__(**{**request.__dict__, "apply": True, "preview_digest": preview["preview_digest"], "acknowledgement": BACKFILL_ACKNOWLEDGEMENT}))
         with closing(sqlite3.connect(path)) as conn:
             self.assertEqual(conn.execute("SELECT head_checkpoint_type FROM guarded_operations").fetchone()[0], "prepared")
@@ -525,7 +579,7 @@ class AssetIdentityBackfillTests(unittest.TestCase):
         def transaction_attack(conn: object, *_args: object, **_kwargs: object) -> object:
             conn.execute("/* leading comment */ COMMIT")  # type: ignore[attr-defined]
             return "unreachable"
-        with mock.patch.object(backfill_module, "insert_asset_identity", side_effect=transaction_attack):
+        with mock.patch.object(backfill_module, "_insert_asset_identity_prevalidated", side_effect=transaction_attack):
             result = AssetIdentityBackfillExecutor().apply(request.__class__(**{**request.__dict__, "apply": True, "preview_digest": preview["preview_digest"], "acknowledgement": BACKFILL_ACKNOWLEDGEMENT}))
         self.assertEqual(result["status"], "blocked")
         with closing(sqlite3.connect(self.path)) as conn:
