@@ -144,6 +144,133 @@ Not implemented:
 - Controlled file registration is read/write only for the approved registration operation. It should remain explicit, transactional, idempotent, and auditable, and it must not expand into embeddings, scores, tag extraction, EXIF extraction, or other model work in the same request.
 - Metadata / lifecycle schema work should stay read-only until the current inventory is used to settle the draft folder-manifest and table/view contract. The existing production evidence for tags, aliases, roots, relocation, and lifecycle is incomplete, so new write paths should not be designed against assumptions.
 
+### Future AI Workbench / modular AI control plane
+
+A future UI may unify selected capabilities from external AI projects, but it
+should do so through narrow provider adapters rather than by merging several
+frameworks into one coupled codebase. The goal is a local AI workbench/control
+plane above the existing library capabilities, not a replacement for the
+deterministic library core.
+
+The architectural boundary should remain:
+
+```text
+                         Future AI Workbench UI
+
+        Memory          Optimization        Documents         Dev assistance
+        -------         ------------        ---------         --------------
+        Hindsight       DSPy                PageIndex         selected Magpie
+        (provider)      (provider)          (provider)        skills/policies
+             \              |                   /                  /
+              \             |                  /                  /
+               +------------ model/provider layer ----------------+
+                              |
+                    local/API LLMs and VLMs
+                              |
+                    library_manager capabilities
+                              |
+        ---------------- deterministic authority ----------------
+        SQLite / UUIDs / hashes / manifests / receipts / backups
+        filesystem contracts / checkpoints / tested CV embeddings
+```
+
+Core design rules:
+
+- Build provider interfaces first. Examples include `MemoryProvider`,
+  `OptimizationProvider`, `DocumentIndexProvider`, and narrowly scoped
+  development-assistance providers. The UI should depend on those interfaces,
+  not directly on one vendor/framework implementation.
+- Prefer wrapping projects through their Python/API interfaces instead of
+  copying large codebases. This keeps upgrades replaceable and allows a
+  provider to be removed without redesigning the UI.
+- Hindsight is a candidate for project/agent memory: decisions, architecture
+  history, prior lessons, and explanatory context. It must never become the
+  authority for file identity, operation completion, or database state.
+- DSPy is a candidate for evaluation and optimization loops around LLM/VLM
+  tasks such as caption rewriting, caption QC, dataset-role classification,
+  inclusion/exclusion recommendations, natural-language search planning, and
+  prompt optimization. Optimized AI behavior remains advisory until a
+  deterministic capability accepts an explicitly approved operation.
+- PageIndex is a candidate for long-document and project-document retrieval
+  (papers, manuals, architecture notes, reports, and other hierarchical
+  documents). It is not a replacement for image embeddings, face embeddings,
+  metadata indexes, or the production SQLite library.
+- Apache Magpie should be treated primarily as a source of selectively adopted
+  development skills, review patterns, and guard/sandbox ideas. Do not import
+  the full framework merely to gain a small number of useful skills.
+- Brigade is not part of the baseline plan. Individual ideas or isolated
+  modules may be evaluated later, but a second broad agent runtime, scheduler,
+  connector system, and memory stack would add unnecessary overlap unless a
+  concrete requirement appears.
+- Local models should be first-class providers where practical (for example
+  Ollama/OpenAI-compatible endpoints), with stronger API models optional for
+  optimization, evaluation, or difficult reasoning. The UI should not bind
+  project state to one model vendor.
+- The UI should expose evidence behind AI recommendations: scores, failure
+  categories, source documents, candidate counts, model/provider identity,
+  and the exact requested action. Recommendations should be inspectable before
+  any write-capable operation is submitted.
+
+The safety/authority rule is simple: **AI proposes; library_manager verifies and
+executes**. AI components may rank, classify, explain, draft, or recommend.
+They must not write directly to production SQLite, move/delete files, mint or
+rewrite authoritative identity, or bypass existing registration/relocation/
+metadata contracts. Any future write flow must cross an explicit reviewed
+capability boundary, preserve the existing backup/transaction/idempotency/
+audit requirements, and remain deny-by-default for arbitrary filesystem paths.
+
+A useful staged implementation order is:
+
+1. Define provider contracts and a minimal local UI shell with no production
+   writes. Add model/provider configuration and health/status views.
+2. Add Hindsight behind a memory adapter for repository/project decisions and
+   test whether it materially reduces handoff/re-discovery cost across coding
+   sessions. Keep all authoritative operational state outside memory.
+3. Add a small DSPy pilot using an already-reviewed caption/dataset sample.
+   Measure baseline versus optimized correctness, hallucinated attributes,
+   forbidden-term violations, formatting failures, latency, and optional API
+   cost. Do not expand until the pilot demonstrates measurable value.
+4. Add PageIndex only for a concrete document-retrieval need. Keep document
+   retrieval separate from image-library indexing and production search.
+5. Review Magpie modules individually and adopt only capabilities that improve
+   code review, security review, sandboxing, or guarded development without
+   duplicating existing project controls.
+6. After the adapters prove useful independently, connect them in the UI so a
+   user can move from memory/research -> AI recommendation -> deterministic
+   preflight -> explicit approval -> existing library_manager execution.
+7. Only then consider richer agent orchestration or selected Brigade concepts,
+   and only when a specific workflow cannot be served cleanly by the provider
+   layer already in place.
+
+Potential first product workflows include:
+
+- caption judge + rewriter with a controlled dictionary and measurable quality
+  metrics;
+- dataset QC that recommends keep/review/exclude decisions with reasons;
+- training-role classification that distinguishes identity, body geometry,
+  clothing/style, temporary attributes, artifacts, watermarks, and background
+  features without silently mutating training data;
+- natural-language planning that translates user intent into existing bounded
+  search/preflight capabilities rather than inventing direct SQL/filesystem
+  access;
+- generation-prompt evaluation/optimization loops whose outputs remain
+  separate from authoritative library state; and
+- project-memory retrieval that explains why a contract or safety rule exists
+  while linking back to deterministic evidence when operational truth matters.
+
+If third-party source code is incorporated rather than merely called as a
+dependency/service, preserve the applicable upstream license and attribution
+notices and maintain a `THIRD_PARTY_NOTICES.md` inventory. Current candidate
+projects discussed for this layer use permissive MIT or Apache-2.0 licensing,
+but licenses and dependency obligations must be re-verified at integration
+time. Do not imply upstream endorsement or reuse third-party trademarks as
+project branding.
+
+This work is deliberately future scope. It must not broaden current production
+write permissions, change existing SQLite/identity semantics, or block the
+present controlled-registration, metadata-contract, search, and portability
+work.
+
 ## Safety Rules
 
 - SQLite production data remains authoritative and read-only by default.
