@@ -1,6 +1,10 @@
 # Fifty One Fifty — Current Handoff and System Skeleton
 
-Updated: 2026-09-03
+Operational snapshot from 2026-09-03, with desktop routing updated 2026-12-13.
+
+For current desktop priorities, use the [desktop product plan](DESKTOP_PRODUCT_PLAN.md)
+and root `AGENTS.md`. Recheck older milestones and counts against the active
+checkout. No production action is implied.
 
 This is the compact continuity map for future Codex and ChatGPT sessions.
 It records boundaries and routes readers to detailed evidence; it is not a substitute
@@ -10,7 +14,7 @@ for the repository, implementation, tests, or focused design documents.
 
 - Repository: `G:\Programs\library_manager`
 - GitHub: `Amp804/fifty-one_fifty-`
-- Verified `origin/main` for the current implementation baseline:
+- Historical `origin/main` at the time of the operational snapshot:
   `500aaa6a6d7233c1498066b6d1361805afe7faf1`
 - New work must always re-fetch and verify current `origin/main`.
 - Repository evidence outranks this skeleton if later evidence contradicts it.
@@ -206,14 +210,13 @@ receipts are optional provenance upgrades only and should not be recomputed by
 default. A 1,000-row missing-`ig` manifest is prepared but has not run; its
 digest is `1e06e5b9418f678905bab256998834a476618c344360fe731a3d328bd0b9d50c`.
 
-The current feature worktree implements the smallest bounded executor in
+The feature worktree implemented the bounded executor in
 `siglip2_batch.py` with CLI/documentation support. It validates immutable
 manifests and policy, resolves current locations through PR A, loads the pinned
 SigLIP2 runner once, explicitly selects `pooler_output`, persists through PR B
 one-file transactions, resumes from exact trusted receipts, and writes only
-append-only external progress evidence. Maximum batch size is 5,000. It has not
-run production inference or written production SQLite and is awaiting
-independent review.
+append-only external progress evidence. Maximum batch size is 5,000. PR #67 subsequently merged the executor.
+The merge establishes code availability only.
 
 ### Future repository and computer cleanup
 
@@ -381,13 +384,12 @@ The archaeology directory also contains `DUPLICATES_AND_LINEAGE.md`,
 `MASTER_SCRIPT_INDEX.csv`, `MASTER_SCRIPT_INDEX.json`, and
 `ARCHAEOLOGY_MANIFEST.json` for exact ledger and lineage evidence.
 
-## Dependency-ordered roadmap
+## Historical backend roadmap
 
 Each item must remain a separate PR. Re-fetch and verify current `origin/main` before
 starting every item.
 
-1. Independently review, publish, and merge the bounded whole-image SigLIP2
-   batch executor.
+1. Completed in PR #67. The bounded whole-image SigLIP2 batch executor merged.
 2. Run only separately authorized bounded SigLIP2 manifests from authoritative
    current locations using receipt-based resume.
 3. Build the new-file pipeline in this order: survivor decision, UUID allocation,
@@ -400,10 +402,10 @@ starting every item.
 Do not combine identity installation, registration hardening, model execution,
 metadata writes, moves, deletion, uploads, or dataset persistence in one change.
 
-## Immediate next task
+## Choosing the next task
 
-Independently review and publish the bounded SigLIP2 batch executor. After that
-review, separately authorize the prepared 1,000-row manifest preview and apply.
-Keep the old library copy untouched: **DO NOT DELETE THE OLD LIBRARY COPY YET.**
-New or unregistered folders remain a later intake workflow and are not part of
-this batch.
+For desktop work, follow the [delivery sequence](DESKTOP_PRODUCT_PLAN.md#delivery-sequence).
+Start with the user's active scope. Keep the read-only folder inventory separate
+from any move, intake, UUID write or model job. The earlier SigLIP2 publication
+task is complete. Any production manifest still requires fresh verification and
+separate authorization. **DO NOT DELETE THE OLD LIBRARY COPY YET.**

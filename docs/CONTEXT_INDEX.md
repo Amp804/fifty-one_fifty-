@@ -10,6 +10,14 @@ Then choose only task-specific documents from this index.
 
 For continuity, audit status, current safety boundaries, and the prioritized roadmap, read `docs/CURRENT_HANDOFF_AND_ROADMAP.md` before selecting new work.
 
+## Desktop product decisions
+
+For desktop UI, search controls, People, virtual collections, folder consolidation
+or Workbench planning, read [Desktop product plan](DESKTOP_PRODUCT_PLAN.md).
+It defines the protected interactions, delivery order and regression checks.
+Use the documents below to verify implementation. The historical UI plan
+does not override these decisions.
+
 ## Current Implementation
 
 - `docs/CURRENT_HANDOFF_AND_ROADMAP.md`: current-session handoff, evidence-backed audit reconciliation, safe-use summary, image-anchor search architecture, hierarchical person/folder/group/file metadata design, troubleshooting, prioritized roadmap, and the single recommended next PR.

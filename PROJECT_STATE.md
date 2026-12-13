@@ -4,9 +4,11 @@
 
 This repository contains the local Image Library Manager application through Phase 2.
 
-The authoritative cross-session summary, safety boundaries, production identity
-state, and roadmap are in `docs/CURRENT_HANDOFF_AND_ROADMAP.md`. Current main is
-`500aaa6a6d7233c1498066b6d1361805afe7faf1`.
+See [the handoff](docs/CURRENT_HANDOFF_AND_ROADMAP.md) for operational
+boundaries and dated evidence. Verify the active checkout before relying on
+historical progress, paths or counts. For desktop priorities, use the
+[desktop product plan](docs/DESKTOP_PRODUCT_PLAN.md) and root `AGENTS.md`.
+These describe intended behavior, not release status.
 
 `asset_identity.v1` and `guarded_operation_checkpoint.v1` are installed in
 production. The guarded legacy UUID backfill is complete with 715,259 active
@@ -34,11 +36,11 @@ Current model-input, PR B, and batch-executor state:
   26,586 missing rows, and 27,326 Priority-1 useful rows. The 687,930 usable
   legacy rows without trusted provenance are optional upgrades and must not be
   recomputed by default.
-- The bounded SigLIP2 batch executor is implemented in the current feature
-  worktree and awaits independent review. It uses receipt-based resume, one-file
+- The bounded SigLIP2 batch executor merged in PR #67.
+  It uses receipt-based resume, one-file
   transactions, explicit `pooler_output` extraction, append-only external
   progress evidence, and a reviewed maximum of 5,000 rows. No production batch
-  has been run.
+  had been run at the time of the recorded pilot.
 
 **DO NOT DELETE THE OLD LIBRARY COPY YET.** It is explicitly **NOT SAFE TO DELETE
 YET**. Keep it untouched until a dedicated read-only decommission audit proves current-root
@@ -123,7 +125,10 @@ Not implemented:
 - full-resolution LLM preview, original-image download, remote preview access, authentication, and provider-specific inline rendering.
 - hosted workflow artifacts are defined but must be verified in GitHub Actions for each branch/tag build.
 
-## Future High-Priority Scope
+## Earlier planning notes and technical follow-ups
+
+Use the desktop plan for current product sequencing. The technical notes below
+span multiple milestones and do not authorize production work.
 
 - Keep asset-identity correction pass 2 separate: it requires an explicitly
   authorized backup, production migration/install plan, resumable backfill,

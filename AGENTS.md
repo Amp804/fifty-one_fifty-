@@ -38,6 +38,32 @@ docs\CONTEXT_INDEX.md
 
 Then use `docs\CONTEXT_INDEX.md` to select task-specific documents. Do not automatically read every Markdown document under `docs\`; most docs are historical or task-specific and should be loaded only when relevant.
 
+## Standing desktop rules for Fifty One Fifty
+
+For navigation, gallery, search, People, folder management or Workbench tasks,
+read [the desktop plan and acceptance checks](docs/DESKTOP_PRODUCT_PLAN.md)
+after the startup files. These rules apply even to small feature requests.
+
+- Keep photos central, the search bar stationary and advanced filters inside
+  a collapsible dropdown below it. Never replace the dropdown with a permanent
+  toolbar, inline form or chat box as a side effect of another change.
+- Use sliding panels. Navigation opens from the left, details from the right
+  and selection actions from the bottom. Closing a panel preserves filters.
+  Keep common actions usable with a keyboard and without hover.
+- Every ordinary search over indexed data must work manually, without a running
+  AI model, external service or user-written script. Optional AI fills in the
+  same visible, editable criteria. Preserve validation, limits and coverage.
+- People and Collections are virtual. Physical moves require the managed
+  workflow and explicit confirmation. A drag alone never authorizes a write.
+- When intent is unclear, preserve these behaviors and make the smallest
+  compatible change. Get explicit user direction before changing navigation
+  or the search interaction. A roadmap item grants no permission to implement
+  unrelated features, run jobs or modify production.
+- Inspect the active checkout and local edits first. If the desktop code is
+  missing, report the gap rather than scaffolding a second app. For UI changes,
+  add or update regression tests for affected behaviors and report visible
+  changes, what passed and what could not be tested.
+
 ## Authoritative data rules
 
 1. SQLite is authoritative.
