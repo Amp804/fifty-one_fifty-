@@ -18,6 +18,12 @@ It defines the protected interactions, delivery order and regression checks.
 Use the documents below to verify implementation. The historical UI plan
 does not override these decisions.
 
+For the next desktop repair, the separate Windows test investigation or
+a synthetic prototype, select one [Codex task](CODEX_NEXT_STEPS.md).
+For future score-conditioned generation, reusable fictional characters,
+view changes or game meshes, read the [character roadmap](CHARACTER_GENERATION_ROADMAP.md).
+Keep this research outside routine search and production work.
+
 ## Current Implementation
 
 - `docs/CURRENT_HANDOFF_AND_ROADMAP.md`: current-session handoff, evidence-backed audit reconciliation, safe-use summary, image-anchor search architecture, hierarchical person/folder/group/file metadata design, troubleshooting, prioritized roadmap, and the single recommended next PR.

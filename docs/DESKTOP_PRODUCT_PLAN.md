@@ -189,6 +189,9 @@ planning when no narrower task was specified.
    People. Link versioned references, geometry, LoRAs, presets, outputs and
    meshes. Use adapters for ComfyUI, Forge, training and Blender. Keep
    conditioning, encoder and autoencoder experiments in the generation tools.
+   See the [character roadmap](CHARACTER_GENERATION_ROADMAP.md) for the
+   overnight design discussion and the [synthetic exercise](CODEX_NEXT_STEPS.md#character-preparation)
+   that can start independently of the gallery.
 
 ## Regression checks
 
