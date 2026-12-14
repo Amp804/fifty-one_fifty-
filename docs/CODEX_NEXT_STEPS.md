@@ -13,6 +13,12 @@ Work on the existing Fifty One Fifty gallery used on Windows. Restore or
 verify the stationary search bar and collapsible filter dropdown. Complete
 this narrow fix, test it and leave the diff for review.
 
+Use the existing G:\Programs\fifty_one_fifty project home for new local
+outputs. Keep this task's screenshots, reports and test evidence together
+under logs\runs\<run-id>\ and report the full path. Follow the local
+workspace layout and configured runs root. Keep source edits in the active
+checkout. Do not create a second Studio or move existing project files.
+
 1. Check the repo, branch, HEAD, worktrees, status and local changes. Preserve
    unpublished edits. Read AGENTS.md, PROJECT_STATE.md, docs/CONTEXT_INDEX.md
    and docs/DESKTOP_PRODUCT_PLAN.md. Fetch origin/main without switching,

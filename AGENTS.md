@@ -26,6 +26,29 @@ FiftyOne plugin, scripts, local agents, and optional cloud agents
 
 Treat `G:\Programs\fiftyone\venv` and all `site-packages` as read-only. Never patch, upgrade, reinstall, or delete anything there.
 
+## Local workspace and output locations
+
+On the owner's Windows machine, use the existing project home
+`G:\Programs\fifty_one_fifty` for new local project material. Reuse its
+layout. Do not create sibling project folders or loose files in
+`G:\Programs`, the Desktop, Downloads or an arbitrary working directory.
+
+- Check the local `WORKSPACE_LAYOUT.md` when present and the configured
+  `paths.runs_root`. Keep paths configurable in application code. If the
+  configured destination conflicts with the project home, report the mismatch
+  before saving affected outputs. Never silently redirect to a fallback.
+- Group each task's generated reports, screenshots, exports, logs and test
+  evidence under `logs\runs\<run-id>\` inside the project home. Use one
+  unique run folder per task and report its full path in the handoff.
+  Use `scratch\<task>\` for disposable helper scripts and `artifacts\`
+  for durable local packages. Keep generated files out of Git.
+- Edit source, tracked tests and docs in the existing authorized checkout.
+  Do not create a second copy of Studio. Preserve existing path-bound
+  workflows, including tools restricted to specific report directories.
+  Report exceptions and plan changes separately if required.
+- This convention does not authorize moving existing files, changing local
+  configuration or relocating checkouts, media, databases or backups.
+
 ## Required reading
 
 Before implementing any task, read only:
