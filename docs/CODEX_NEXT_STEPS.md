@@ -1,7 +1,7 @@
 # Codex handoff for Fifty One Fifty
 
 Prepared December 13, 2026. Copy **one** block per task. Start with the
-gallery prompt in the Windows checkout that contains the actual PySide6 app.
+gallery prompt in the Windows workspace used to launch the affected gallery.
 The database investigation is independent. Do it before planning any
 production reconciliation. The character exercise can run in a separate
 session without gallery work. These prompts do not authorize production changes.
@@ -9,7 +9,7 @@ session without gallery work. These prompts do not authorize production changes.
 ## Gallery dropdown
 
 ```text
-Work in the existing Windows Fifty One Fifty desktop checkout. Restore or
+Work on the existing Fifty One Fifty gallery used on Windows. Restore or
 verify the stationary search bar and collapsible filter dropdown. Complete
 this narrow fix, test it and leave the diff for review.
 
@@ -20,10 +20,15 @@ this narrow fix, test it and leave the diff for review.
    are missing locally, read the versions from origin/main with git show.
    The baseline containing the desktop rules is 26769fd4. If offline, use
    available local evidence and report the gap.
-2. Locate the actual PySide6 entry point, search widgets, state, handlers
-   and tests. Inspect local history and diffs to explain what changed.
-   If the gallery exists in another worktree, identify it. Do not modify a
-   different checkout without direction or build a replacement gallery.
+2. Trace the user's launcher to the gallery entry point and match the
+   reported behavior. Desktop describes the Windows experience. It does
+   not require a particular framework. If the browser-based Studio is the
+   affected gallery, fix it there. Target PySide6/Qt only when that is the
+   affected interface. If both exist, use the launcher and reproduction
+   evidence to disambiguate. Ask only if the target remains unclear.
+   Inspect the relevant controls, state, handlers, tests and local diffs.
+   Identify any separate checkout before editing. Stay within the authorized
+   workspace. Do not port the UI, change both clients or build a new gallery.
 3. Reproduce the regression on synthetic data. Add or update a focused UI
    test. Make the smallest compatible correction. Keep the search bar fixed
    while the photo grid scrolls. Keep the dropdown trigger visible at narrow
