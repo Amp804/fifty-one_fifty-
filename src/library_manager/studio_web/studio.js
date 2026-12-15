@@ -1,0 +1,535 @@
+'use strict';
+const $ = (selector, parent = document) => parent.querySelector(selector);
+const profile = new URLSearchParams(location.search).get('profile') === 'fixture' ? 'fixture' : 'production';
+const storageKey = `fifty-one-fifty:studio:v1:${profile}`;
+$('.brand').href=`/studio?profile=${profile}`;
+const defaults = {view:'photos', filters:{}, peopleQuery:'', offset:0, direction:'asc', selected:null, inspectorOpen:false, personId:null, personName:'', size:180, scroll:0};
+const fieldLabels={person:'Person name',primaryAlias:'Primary alias',aliases:'All aliases',filename:'Filename',extension:'File extension',fileId:'File ID',uuid:'UUID',tags:'Tags',embeddings:'Embedding information',score:'Similarity score'};
+let visibleFields={person:true,filename:true,extension:true,fileId:true,uuid:true,score:true};
+try { visibleFields={...visibleFields,...JSON.parse(localStorage.getItem('studio:photo-fields:v1')||'{}')}; } catch {}
+const selectedFiles = new Map();
+try { $('#show-borders').checked = localStorage.getItem('studio:module-borders') === 'true'; } catch {}
+function applyBorders() { document.body.classList.toggle('module-borders', $('#show-borders').checked); }
+applyBorders();
+$('#show-borders').onchange = () => {
+  applyBorders();
+  try { localStorage.setItem('studio:module-borders', String($('#show-borders').checked)); } catch {}
+};
+let saved = {};
+try { saved = JSON.parse(sessionStorage.getItem(storageKey) || '{}'); } catch {}
+let state = {...defaults, ...saved}, caps = null, controller = null, detailController = null, lastFocus = null, items = [], serial = 0;
+if (!['photos','people','folders','tags','datasets','suggestions'].includes(state.view)) state.view = 'photos';
+let pageState = {};
+function persist() { try { sessionStorage.setItem(storageKey, JSON.stringify(state)); } catch {} }
+function element(tag, text, className) { const node = document.createElement(tag); if(text !== undefined) node.textContent = text; if(className) node.className=className; return node; }
+function notice(text='', error=false) { $('#notice').textContent=text; $('#notice').hidden=!text; $('#notice').classList.toggle('error',error); }
+function empty(title, description, retry=false) { $('#empty-title').textContent=title; $('#empty-description').textContent=description; $('#empty').hidden=false; $('#retry').hidden=!retry; }
+async function api(route, params={}, signal) {
+  const query = new URLSearchParams({profile});
+  for (const [key,value] of Object.entries(params)) {
+    for (const term of Array.isArray(value) ? value : [value]) query.append(key, term);
+  }
+  const response = await fetch(`/studio/${route}?${query}`, {signal, cache:'no-store'});
+  const data = await response.json();
+  if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Request was not valid. Check the filters and retry.');
+  if (!data.ok) throw new Error('The local service could not complete this request.');
+  return data.data;
+}
+function restoreForm() {
+  for (const [key,value] of Object.entries(state.filters)) {
+    const input = $('#filters').elements.namedItem(key);
+    if(input) input.value=value;
+  }
+  $('#q').value=state.view==='people'?state.peopleQuery:(state.filters.q||'');
+  $('#thumbnail-size').value=state.size;
+  document.documentElement.style.setProperty('--tile', `${state.size}px`);
+  $('#direction').textContent=state.direction==='asc'?'↑':'↓';
+}
+function collect() { if(state.view==='people') state.peopleQuery=$('#q').value; else state.filters=Object.fromEntries(new FormData($('#filters'))); state.offset=0; state.scroll=0; persist(); }
+function media(id,size=512,face=false) { return `/studio/files/${id}/thumbnail?${new URLSearchParams({profile,size,face})}`; }
+function safeLink(text, uri) {
+  // Only backend-verified local locations; textContent prevents catalog HTML execution.
+  const link = element('a',text); link.href=uri; link.target='_blank'; link.rel='noopener noreferrer'; return link;
+}
+function imageError(img, fallback) { img.addEventListener('error', () => { img.hidden=true; if(fallback) fallback.hidden=false; }); }
+function renderPhoto(row) {
+  const card = $('#photo-card').content.firstElementChild.cloneNode(true);
+  card.dataset.fileId=row.file_id;
+  const photo=$('.photo-open',card);photo.draggable=true;photo.ondragstart=e=>StudioSearch.drag(e,row.file_id);
+  $('img',card).draggable=false;
+  if(row.score!=null && visibleFields.score) $('.extra-fields',card).append(element('p',row.score.toFixed(4)+' cosine · '+row.score_model,'compact-field'));
+  card.classList.toggle('selected',state.selected===row.file_id);
+  const image = $('img',card); image.src=media(row.file_id); image.alt=row.filename;
+  imageError(image,$('.preview-fallback',card));
+  if(!row.available) { image.removeAttribute('src'); image.hidden=true; $('.preview-fallback',card).hidden=false; }
+  $('.filename',card).textContent=row.filename; $('.filename',card).title=row.filename;
+  $('.file-type',card).textContent=row.extension || '';
+  const label=row.asset_id || `file_id ${row.file_id} (UUID unavailable)`;
+  const holder=$('.identity-link',card);
+  if(row.available) holder.append(safeLink(label,row.location_uri));
+  else { holder.append(element('span',label,'unavailable')); holder.title=row.availability_reason; }
+  $('.person-label',card).textContent=row.people.length ? row.people.map(p=>p.canonical_label).join(', ') : 'No manual assignment';
+  $('.file-id',card).textContent=`#${row.file_id}`;
+  $('.photo-open',card).setAttribute('aria-label',`Inspect ${row.filename}`);
+  $('.photo-open',card).onclick=()=>openInspector(row.file_id);
+  $('.photo-check',card).setAttribute('aria-label',`Select ${row.filename}`);
+  $('.photo-check',card).checked=selectedFiles.has(row.file_id);
+  $('.photo-check',card).onchange=e=>{
+    if(e.target.checked && selectedFiles.size>=500) { e.target.checked=false; notice('Selection is limited to 500 files. Clear some files before adding more.'); return; }
+    if(e.target.checked) selectedFiles.set(row.file_id,StudioDrafts.member(row)); else selectedFiles.delete(row.file_id);
+    card.classList.toggle('batch-selected',e.target.checked); updateSelection();
+  };
+  card.classList.toggle('batch-selected',selectedFiles.has(row.file_id));
+  $('.filename',card).hidden=!visibleFields.filename;
+  $('.file-type',card).hidden=!visibleFields.extension;
+  $('.identity-link',card).hidden=!visibleFields.uuid;
+  $('.person-label',card).hidden=!visibleFields.person;
+  $('.file-id',card).hidden=!visibleFields.fileId;
+  $('.card-top',card).hidden=!visibleFields.filename&&!visibleFields.extension;
+  $('.card-bottom',card).hidden=!visibleFields.person&&!visibleFields.fileId;
+  const metadata={primaryAlias:row.primary_alias||'Primary alias not designated',aliases:row.aliases?.map(a=>a.alias_text).join(' · ')||'No stored aliases',tags:row.tags.map(t=>t.tag_norm||t.tag).join(' · ')||'No stored tags',embeddings:embeddingText(row)};
+  for(const [key,value] of Object.entries(metadata)) if(visibleFields[key]) {
+    const line=element('p',`${fieldLabels[key]}: ${value}`,'compact-field'); line.title=value; $('.extra-fields',card).append(line);
+  }
+  for(const [key,value] of Object.entries({Aliases:metadata.aliases,Tags:metadata.tags,Embeddings:metadata.embeddings})) $('.hover-details',card).append(element('p',`${key}: ${value}`));
+  return card;
+}
+function embeddingText(row) {
+  return row.embedding_info?.length ? row.embedding_info.map(e=>`${e.model||e.model_name}${e.model_version?' '+e.model_version:''} · ${e.embedding_dim??'?'}D · ${e.status||'status unspecified'}${e.preprocess_policy?' · '+e.preprocess_policy:''}`).join('; ') : 'No stored embedding metadata';
+}
+function updateSelection() {
+  $('#selection-count').textContent=`${selectedFiles.size} selected`;
+  $('#ai-selection-note').textContent=selectedFiles.size?`${selectedFiles.size} file${selectedFiles.size===1?'':'s'} selected across pages. Tool execution is unavailable until a controlled adapter is connected.`:'Select one or more files. Selection is retained across pages (up to 500).';
+  $('#clear-selection').disabled=!selectedFiles.size;
+  $('#add-draft').disabled=!selectedFiles.size;
+  $('#consolidation-preview').hidden=state.view!=='photos' || !state.personId;
+  updateTagScope();
+}
+function renderActiveFilters() {
+  const chips=$('#active-filters');
+  const overflowWasOpen = Boolean(chips.querySelector('details[open]'));
+  chips.replaceChildren();
+  const labels={q:'Filename',root:'Root',folder:'Folder',person:'Person / alias',assignment:'Assignment',extension:'Type',include:state.filters.tag_mode==='any'?'Any tags':'All tags',exclude:'Exclude tags'};
+  for(const [key,label] of Object.entries(labels)) {
+    const value=state.filters[key]; if(!value||(key==='assignment'&&value==='all')) continue;
+    const chip=element('button',`${label}: ${value} ×`,'filter-chip'); chip.type='button'; chip.setAttribute('aria-label',`Remove ${label} filter`);
+    chip.onclick=()=>{delete state.filters[key]; const input=$('#filters').elements.namedItem(key); if(input) input.value=key==='assignment'?'all':'';state.offset=0;persist();load();};chips.append(chip);
+  }
+  if(state.personId) chips.append(element('span',`Person: ${state.personName}`,'filter-chip'));
+  if(state.sameNameAs) {
+    const chip=element('button',`Same filename as #${state.sameNameAs} ×`,'filter-chip');
+    chip.type='button';
+    chip.onclick=()=>{state.sameNameAs=null;state.offset=0;persist();load();};
+    chips.append(chip);
+  }
+  StudioSearch.chips(chips);
+  const extra = Array.from(chips.children).slice(3);
+  if (extra.length) {
+    const overflow = element('details', undefined, 'chip-overflow');
+    overflow.open = overflowWasOpen;
+    overflow.append(element('summary', '+' + extra.length + ' more', 'filter-chip'), ...extra);
+    chips.append(overflow);
+  }
+  chips.hidden=!chips.childNodes.length || state.view==='people';
+}
+for(const [key,label] of Object.entries(fieldLabels)) {
+  const wrapper=element('label'), checkbox=element('input'); checkbox.type='checkbox'; checkbox.checked=!!visibleFields[key]; checkbox.dataset.field=key;
+  checkbox.onchange=()=>{visibleFields[key]=checkbox.checked;try{localStorage.setItem('studio:photo-fields:v1',JSON.stringify(visibleFields));}catch{}if(['photos','tags'].includes(state.view)) $('#grid').replaceChildren(...StudioSearch.cards(items));};
+  wrapper.append(checkbox,element('span',label));$('#photo-fields').append(wrapper);
+}
+function renderPerson(row) {
+  const card=element('article',undefined,'photo-card people-card');
+  const portrait=element('button',undefined,'portrait-open');
+  portrait.setAttribute('aria-label','Open photos of ' + row.canonical_label);
+  portrait.onclick=()=>{
+    state.personId=row.identity_id; state.personName=row.canonical_label; resetPhotoFilters(); navigate('photos',true);
+  };
+  const fallback=element('div',(row.canonical_label || '?').slice(0,1).toUpperCase(),'initial');
+  if(row.representative_file_id) {
+    const img=element('img'); img.src=media(row.representative_file_id,256,row.use_face_crop); img.alt='Representative photo'; img.loading='lazy'; fallback.hidden=true; imageError(img,fallback); portrait.append(img);
+  }
+  portrait.append(fallback);card.append(portrait,element('h3',row.canonical_label || 'Unnamed person'));
+  card.append(element('p',`${row.photo_count} manually assigned photos · Person #${row.identity_id}`));
+  card.append(element('p',row.aliases.map(a=>a.alias_text).join(' · ') || 'No stored aliases'));
+  const button=element('button','View photos →'); button.onclick=portrait.onclick; card.append(button);
+  return card;
+}
+function viewChrome() {
+  const titles={photos:'All Photos',people:'People',folders:'Folders',datasets:'Datasets',tags:'Tags & Attributes',suggestions:'Suggestions'};
+  $('#title').textContent=state.personId && state.view==='photos' ? state.personName : titles[state.view];
+  $('#breadcrumb').textContent=titles[state.view].toUpperCase();
+  $('#subtitle').textContent={photos:state.personId?'Manually assigned photos.':'Browse photos across your library.',people:'Open a portrait to browse confirmed photos.',folders:'Browse your library through its current logical roots.',datasets:'Working selections saved in this browser and catalog profile. Registering a dataset version requires a catalog writer.',tags:'Explore stored tags and their sources.',suggestions:'Review the evidence for possible assignments.'}[state.view];
+  const draftOpen=state.view==='datasets' && Boolean(state.draftName);
+  if(draftOpen) $('#title').textContent=state.draftName;
+  $('#draft-navigation').hidden=!draftOpen;
+  document.querySelectorAll('nav button').forEach(b=>{ b.classList.toggle('active',b.dataset.view===state.view); b.setAttribute('aria-current',b.dataset.view===state.view?'page':'false'); });
+  const browsing=['photos','tags'].includes(state.view), people=state.view==='people';
+  $('#filters').hidden=!browsing && !people;
+  if(!browsing) StudioSearch.dismissDropdown();
+  $('#filter-toggle').hidden=!browsing;
+  $('#q').placeholder=people?'Search people and aliases…':'Filename, tag:portrait, width>=1200…';
+  $('#q').setAttribute('aria-label',people?'Search people and aliases':'Search filenames');
+  $('.view-options').hidden=!browsing;
+  $('#clear-person').hidden=!state.personId || !browsing;
+  $('#view-note').hidden=state.view!=='tags';
+  $('#view-note').textContent='Search includes stored tag values and their normalized values. Tag provenance appears in the inspector. Sex, race, caption editing and tag normalization are unavailable until their sourced contracts are implemented.';
+  $('.browse-controls').hidden=!browsing&&!people&&!draftOpen;
+  $('#organize').hidden=!browsing;
+  $('.selection-tools').hidden=!browsing;
+  $('#settings').hidden=!browsing;
+  $('footer').hidden=!browsing&&!people&&!draftOpen;
+  renderActiveFilters();updateSelection();
+}
+async function load(restoreScroll=false) {
+  const requestId=++serial;
+  controller?.abort(); controller=new AbortController();
+  detailController?.abort(); $('#inspector').hidden=true;
+  const signal=controller.signal;
+  items=[];
+  viewChrome(); notice(); $('#empty').hidden=true; $('#grid').replaceChildren();
+  $('#previous').disabled=true; $('#next').disabled=true;
+  $('#select-page').disabled=true;$('#clear-selection').disabled=true;
+  $('#previous-top').disabled=true; $('#next-top').disabled=true;$('#go-page').disabled=true;
+  $('#grid').setAttribute('aria-busy','true'); $('#result-count').textContent='Loading…';
+  for(let n=0;n<6;n++) $('#grid').append(element('div',undefined,'loading-card'));
+  try {
+    if(!caps) {
+      caps=await api('capabilities',{},signal);
+      $('#root').replaceChildren(element('option','All configured roots')); $('#root').firstChild.value='';
+      for(const r of caps.roots) { const option=element('option',r.name+(r.available?'':' · unavailable')); option.value=r.root_id; option.disabled=!r.available; $('#root').append(option); }
+      for(const option of $('#sort').options) option.disabled=!caps.sorts.includes(option.value);
+      for(const key of ['person','assignment']) $('#filters').elements.namedItem(key).disabled=!caps.people;
+      for(const key of ['include','exclude','tag_mode']) $('#filters').elements.namedItem(key).disabled=!caps.tags;
+      $('#root').value = state.filters.root || '';
+      $('#profile-badge').textContent=profile==='fixture'?'DEMO · SYNTHETIC CATALOG':'LOCAL CATALOG';
+    }
+    if(state.view==='suggestions') {
+      $('#grid').replaceChildren(); $('#result-count').textContent='Review workflow unavailable';
+      empty('Review identity clues','Open a photo in the inspector and choose Find same filename to review candidates across folders. Ranked face clues need search wiring. Same-minute clues need a recorded download time. Confirming or dismissing a suggestion requires a review service.');
+      $('#page-number').textContent='—';
+    } else if(state.view==='folders') {
+      $('#grid').replaceChildren();
+      for(const root of caps.roots) {
+        const card=element('article',undefined,'photo-card folder-card'); card.append(element('span','▱'),element('h3',root.name),element('p',root.root_id));
+        const button=element('button',root.available?'Browse root →':'Mapping unavailable'); button.disabled=!root.available;
+        button.onclick=()=>{resetPhotoFilters();state.filters.root=root.root_id;state.personId=null;navigate('photos',true);};
+        card.append(button); $('#grid').append(card);
+      }
+      $('#result-count').textContent=`${caps.roots.length} configured logical roots`; $('#page-number').textContent='—';
+    } else if(state.view==='datasets') {
+      await loadDrafts(requestId,signal);
+    } else {
+      const people=state.view==='people';
+      const params=people?{q:state.peopleQuery||'',offset:state.offset,limit:48}:{...state.filters,offset:state.offset,limit:48,direction:state.direction};
+      if(!people && state.personId) params.person_id=state.personId;
+      if(!people && state.sameNameAs) params.same_name_as=state.sameNameAs;
+      const result=people?await api('people',params,signal):await StudioSearch.run(params,signal);
+      if(requestId!==serial) return;
+      items=result.items;
+      $('#grid').replaceChildren(...(people?items.map(renderPerson):StudioSearch.cards(items)));
+      if(!items.length) empty(people?'No person profiles found':'No photos found',people?'Folder identities and model candidates are not person profiles. No records are promoted or invented for this view.':'Try fewer tags, a different root, or clear the person filter.');
+      $('#result-count').textContent=items.length ? `${state.offset+1}–${state.offset+items.length} ${people?'people':'photos'}${result.has_more?' · more available':''}` : `0 ${people?'people':'photos'} in this view`;
+      showPage(result.has_more);
+      if(result.alias_matches?.length>1){
+        notice('Several profiles match this name or alias. Choose a person to narrow these results.');
+        for(const person of result.alias_matches){
+          const choose=element('button',person.canonical_label+' (#'+person.identity_id+')','filter-chip');
+          choose.onclick=()=>{state.personId=person.identity_id;state.personName=person.canonical_label;state.offset=0;persist();load();};
+          $('#notice').append(choose);
+        }
+      }
+    }
+    if(restoreScroll) requestAnimationFrame(()=>$('#gallery-scroll').scrollTop=state.scroll);
+    if(state.inspectorOpen && state.selected && ['photos','tags'].includes(state.view)) openInspector(state.selected,false);
+  } catch(error) {
+    if(error.name==='AbortError' || requestId!==serial) return;
+    $('#grid').replaceChildren(); $('#result-count').textContent='Unable to load';
+    notice(error.message,true); empty('Search could not finish','Check the reference and active filters, then retry.',true);
+    $('#profile-badge').textContent=profile==='fixture'?'DEMO · SYNTHETIC CATALOG':'LOCAL CATALOG';
+  } finally { if(requestId===serial) {$('#grid').setAttribute('aria-busy','false');$('#select-page').disabled=!items.length;updateSelection();} }
+}
+function showPage(hasMore) {
+  const page=Math.floor(state.offset/48)+1;
+  for (const id of ['previous','previous-top']) $('#'+id).disabled=state.offset===0;
+  for (const id of ['next','next-top']) $('#'+id).disabled=!hasMore;
+  for (const id of ['page-number','page-number-top']) $('#'+id).textContent='Page '+page;
+  $('#jump-page').value=page; $('#go-page').disabled=false;
+}
+
+async function loadDrafts(requestId,signal) {
+  const grid=$('#grid');
+  if(!state.draftName) {
+    const drafts=await StudioDrafts.list(profile);
+    if(requestId!==serial) return;
+    grid.replaceChildren(); $('#result-count').textContent=drafts.length+' saved drafts';
+    if(!drafts.length) empty('Create your first dataset draft','Select photos in the library, open Organize, and give the draft a name.');
+    for(const draft of drafts) {
+      const card=element('article',undefined,'photo-card folder-card');
+      const button=element('button','Open draft →');
+      button.onclick=()=>{state.draftName=draft.name;navigate('datasets',true);};
+      card.append(element('h3',draft.name),element('p',draft.count+' photos'),button);
+      grid.append(card);
+    }
+    return;
+  }
+  const draft=await StudioDrafts.get(profile,state.draftName);
+  if(requestId!==serial) return;
+  if(!draft) {state.draftName=null;navigate('datasets',true);return;}
+  const refs=draft.members.slice(state.offset,state.offset+48);
+  const rows=refs.length ? (await api('files',{member_id:refs.map(ref=>ref.file_id)},signal)).items : [];
+  if(requestId!==serial) return;
+  const byId=new Map(rows.map(row=>[row.file_id,row]));
+  grid.replaceChildren();
+  for(const ref of refs) {
+    const row=byId.get(ref.file_id);
+    let card;
+    if(!StudioDrafts.matches(ref,row)) {
+      card=element('article',undefined,'photo-card folder-card');
+      card.append(element('h3','Unresolved member'),element('p',ref.asset_id || 'File #'+ref.file_id));
+    } else {
+      card=renderPhoto(row);
+      $('.select-photo',card).hidden=true;
+    }
+    const remove=element('button','Remove from draft','text-button');
+    remove.onclick=async()=>{
+      try {
+        const count=await StudioDrafts.remove(profile,draft.name,ref);
+        if(requestId!==serial) return;
+        state.offset=Math.min(state.offset,Math.max(0,Math.floor((count-1)/48)*48));
+        persist();load();
+      } catch(error) {notice(error.message,true);}
+    };
+    ($('.card-info',card)||card).append(remove);
+    grid.append(card);
+  }
+  $('#result-count').textContent=draft.members.length+' draft members';
+  if(!refs.length) empty('No members on this page','Use the page controls to return to the draft.');
+  showPage(state.offset+48<draft.members.length);
+}
+
+function resetPhotoFilters() {
+  StudioSearch.reset();
+  $('#filters').reset(); state.filters={}; state.sameNameAs=null;state.direction='asc';
+}
+
+function updateTagScope() {
+  const person=Boolean(state.personId), folder=Boolean(state.filters.root && state.filters.folder);
+  const select=$('#tag-scope');
+  select.querySelector('[value=person]').disabled=!person;
+  select.querySelector('[value=folder]').disabled=!folder;
+  if(select.selectedOptions[0]?.disabled) select.value='selection';
+  const label={selection:selectedFiles.size+' selected photos across pages',person:'Every confirmed photo of '+state.personName+' (#'+state.personId+')',folder:state.filters.root+' / '+state.filters.folder+' including subfolders'};
+  $('#scope-note').textContent=label[select.value]+(select.value==='selection'?'.':'. Other active filters are ignored.');
+  $('#export-proposal').disabled=select.value==='selection'&&!selectedFiles.size;
+  $('#export-handoff').disabled=!selectedFiles.size;
+}
+$('#tag-scope').onchange=updateTagScope;
+$('#all-drafts').onclick=()=>{state.draftName=null;navigate('datasets',true);};
+$('#organize').ontoggle=async()=>{
+  if(!$('#organize').open) return;
+  try {
+    const drafts=await StudioDrafts.list(profile);
+    $('#draft-names').replaceChildren(...drafts.map(draft=>element('option',draft.name)));
+  } catch { notice('Browser draft storage is unavailable.',true); }
+};
+$('#save-draft').onsubmit=async event=>{
+  event.preventDefault();
+  const name=$('#draft-name').value.trim();
+  if(!name || !selectedFiles.size) {notice('Choose photos and enter a draft name.');return;}
+  try {
+    await StudioDrafts.add(profile,name,[...selectedFiles.values()]);
+    $('#organize').open=false;state.draftName=name;navigate('datasets',true);
+  } catch(error) {notice('Could not save draft. '+error.message,true);}
+};
+function downloadJson(filename,data) {
+  const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
+  const link=element('a');link.href=url;link.download=filename;link.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+$('#tag-proposal').onsubmit=event=>{
+  event.preventDefault();
+  const tags=[...new Set($('#proposed-tags').value.split(',').map(tag=>tag.trim()).filter(Boolean))];
+  if(!tags.length) {notice('Enter at least one tag.');return;}
+  const kind=$('#tag-scope').value;
+  let scope;
+  if(kind==='selection' && selectedFiles.size) scope={kind,files:[...selectedFiles.values()]};
+  if(kind==='person' && state.personId) scope={kind,person_id:state.personId,assignment:'manual/manual_confirmed'};
+  if(kind==='folder' && state.filters.root && state.filters.folder) scope={kind,logical_root_id:state.filters.root,relative_folder:state.filters.folder,include_subfolders:true};
+  if(!scope) return;
+  downloadJson('tag-proposal.json',{schema:'studio.tag_proposal.v1',status:'proposed',profile,tags,scope});
+  $('#organize').open=false;notice('Tag proposal downloaded. Catalog tags are unchanged.');
+};
+$('#export-handoff').onclick=async()=>{
+  const refs=[...selectedFiles.values()], files=[];
+  try {
+    for(let start=0;start<refs.length;start+=48) {
+      const group=refs.slice(start,start+48);
+      const result=await api('files',{member_id:group.map(ref=>ref.file_id)});
+      const rows=new Map(result.items.map(row=>[row.file_id,row]));
+      for(const ref of group) {
+        const row=rows.get(ref.file_id);
+        if(!StudioDrafts.matches(ref,row)) {files.push({...ref,status:'unresolved'});continue;}
+        files.push({...StudioDrafts.member(row),location_uri:row.location_uri,status:row.available?'available':'unavailable',tags:row.tags,tags_truncated:row.tags_truncated});
+      }
+    }
+    downloadJson('selected-file-tags.json',{schema:'studio.local_tag_handoff.v1',profile,files});
+    $('#organize').open=false;notice('Downloaded file locations and stored tag dictionaries.');
+  } catch(error) {notice(error.message,true);}
+};
+$('#consolidation-preview').onclick=async event=>{
+  const button=event.currentTarget, personId=state.personId, personName=state.personName;
+  const signal=controller.signal;
+  if(!personId || button.disabled) return;
+  button.disabled=true;
+  $('#organize').open=false;
+  const members=[], byName=new Map();
+  const limit=48, maxMembers=5000;
+  try {
+    let more=true;
+    while(more && members.length<maxMembers) {
+      notice('Preparing consolidation preview · '+members.length+' photos checked');
+      const page=await api('files',{person_id:personId,limit:Math.min(limit,maxMembers-members.length),offset:members.length},signal);
+      for(const row of page.items) {
+        const issues=[];
+        if(!row.available) issues.push('source_unavailable');
+        if(!row.asset_id) issues.push('uuid_unavailable');
+        if(row.people.length>1 || row.people_truncated) issues.push('multiple_people');
+        const candidate={...StudioDrafts.member(row),filename:row.filename,source_uri:row.location_uri,review:issues};
+        members.push(candidate);
+        // Conservative grouping for a prospective Windows destination.
+        const name=row.filename.toLowerCase();
+        if(!byName.has(name)) byName.set(name,[]);
+        byName.get(name).push(candidate);
+      }
+      more=page.has_more;
+    }
+    for(const group of byName.values()) {
+      if(group.length>1) for(const item of group) item.review.push('shared_filename');
+    }
+    const report={schema:'studio.person_folder_preview.v1',profile,person_id:personId,person_name:personName,
+      scope:'all manual/manual_confirmed photos of this person',truncated:more,limit:maxMembers,
+      destination:null,destination_checked:false,files:members};
+    downloadJson('person-folder-preview.json',report);
+    const flagged=members.filter(item=>item.review.length).length;
+    notice(`Preview downloaded for ${personName}: ${members.length} photos, ${flagged} flagged for review.${more?' Limited to the first 5,000 photos.':''} Destination checks and file moves require the relocation service.`);
+  } catch(error) {if(error.name!=='AbortError') notice(error.message,true);}
+  finally {button.disabled=false;}
+};
+function section(title) { const s=element('section',undefined,'inspector-section'); s.hidden=!StudioSearch.inspectorVisible(title);s.append(element('h3',title)); return s; }
+async function openInspector(id, focus=true) {
+  if (focus) StudioSearch.dismissDropdown();
+  detailController?.abort(); detailController=new AbortController();
+  state.selected=id; state.inspectorOpen=true; persist();
+  if(focus) lastFocus=document.activeElement;
+  $('#inspector').hidden=false; $('#inspector-content').replaceChildren(element('p','Loading photo details…'));
+  document.querySelectorAll('.photo-card[data-file-id]').forEach(c=>c.classList.toggle('selected',Number(c.dataset.fileId)===id));
+  if(focus) $('#close-inspector').focus({preventScroll:true});
+  try {
+    const row=await api(`files/${id}`,{},detailController.signal);
+    if(state.selected!==id) return;
+    const content=$('#inspector-content'); content.replaceChildren();
+    if(row.available) { const img=element('img'); img.src=media(id,1024); img.alt=row.filename; const fallback=element('p','Preview unavailable'); fallback.hidden=true; imageError(img,fallback); content.append(img,fallback); }
+    content.append(element('h2',row.filename));
+    const ranked=items.find(item=>item.file_id===id);
+    if(ranked?.score!=null){
+      const score=section('Search score');
+      score.append(element('p',ranked.score.toFixed(6)+' cosine similarity · '+ranked.score_model));content.append(score);
+    }
+    const identifier=element('div',undefined,'identity-link');
+    const label=row.asset_id||`file_id ${id} (UUID unavailable)`;
+    identifier.append(row.available?safeLink(label,row.location_uri):element('span',label)); content.append(identifier);
+    const actions=element('div',undefined,'inspector-actions');
+    if(row.available) actions.append(safeLink('Open file ↗',row.location_uri),safeLink('Folder ↗',row.folder_uri));
+    else actions.append(element('span',row.availability_reason));
+    content.append(actions);
+    const browseFolder=element('button','Browse this folder');
+    const folder=row.relative_path.split(/[\\/]/).slice(0,-1).join('/');
+    if(row.logical_root_id && folder) {
+      browseFolder.onclick=()=>{resetPhotoFilters();state.filters={root:row.logical_root_id,folder};state.personId=null;navigate('photos',true);};
+      content.append(browseFolder);
+    }
+    const linkNote=element('small','Local file links may require opening this workspace in a browser that permits file links. Folder opens the directory, without selecting the file.'); content.append(linkNote);
+    const people=section('People');
+    const origins=row.people.filter(p=>p.country_of_origin_code);
+    for(const p of origins) people.append(element('p',p.canonical_label+' · country of origin '+p.country_of_origin_code));
+    if(origins.length&&!row.people_truncated)people.append(safeLink('Download person-origin XMP','/studio/files/'+id+'/origin.xmp?profile='+profile));
+    people.append(element('p',row.people.map(p=>`${p.canonical_label} (#${p.identity_id})`).join(', ')||'No manual assignment'));
+    people.append(element('small','Only manual / manual_confirmed links to person profiles appear here. More than one person can be assigned.'));
+    people.append(element('p',`Aliases: ${row.aliases.map(a=>`${a.alias_text} (#${a.identity_id})`).join(', ')||'None stored'}`));
+    const assign=element('button','Assign person · unavailable'); assign.disabled=true; people.append(assign); content.append(people);
+    const tags=section('Tags & attributes');
+    if(row.tags.length) for(const tag of row.tags) { const chip=element('span',tag.tag_norm||tag.tag,'chip'); chip.title=`Original: ${tag.tag || 'not stored'} · Source: ${tag.source || 'unspecified'}`; tags.append(chip); }
+    else tags.append(element('p','No stored tags'));
+    tags.append(element('small','Hover a tag to inspect its original value and source. Stored assertions are not automatically confirmed.'));
+    tags.append(element('p','Sex: unavailable · Race: unavailable')); tags.append(element('small','No verified sourced demographic contract. Face similarity never populates these fields.'));
+    if(row.tags_truncated) tags.append(element('small','Showing the first 50 tags.'));
+    content.append(tags);
+    const notes=section('Captions and notes');
+    for(const c of row.captions||[]) notes.append(element('p',c.caption_text+' · '+c.source));
+    const edit=element('textarea');edit.spellcheck=true;edit.maxLength=4000;edit.rows=3;
+    edit.placeholder='Temporary review text';edit.setAttribute('aria-label','Caption or note to proofread');
+    const proof=element('button','Check Windows spelling'),out=element('p');
+    proof.onclick=async()=>{
+      if(!edit.value.trim())return;
+      try{
+        const response=await fetch('/studio/search/proofread?profile='+profile,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:edit.value})});
+        const data=await response.json();if(!response.ok)throw Error(data.detail||'Spellcheck unavailable.');
+        out.textContent=data.data.map(i=>i.word+' → '+(i.suggestions.join(', ')||'Review spelling')).join(' · ')||'No spelling issues found.';
+      }catch(error){out.textContent=error.message;}
+    };
+    notes.append(edit,proof,out);content.append(notes);
+    const embeddings=section('Embedding metadata');embeddings.append(element('p',embeddingText(row)),element('small','Stored model, dimensions, status and preprocessing when available. No embedding vectors are loaded into the grid. Metadata presence does not prove model compatibility.'));content.append(embeddings);
+    const info=section('File information'), list=element('dl',undefined,'details-list');
+    for(const [key,value] of Object.entries({'File ID':id,'Logical location':`${row.root_name}:${row.relative_path}`,'Dimensions':row.width&&row.height?`${row.width} × ${row.height}`:'Not indexed','Size':row.size_bytes?`${(row.size_bytes/1024/1024).toFixed(2)} MB`:'Not indexed','Date added':row.first_seen||'Not indexed','Faces detected':row.face_count ?? 'Not indexed'})) { list.append(element('dt',key),element('dd',String(value))); }
+    info.append(list,element('small','Date added is the catalog’s first_seen value. Download time is unavailable; filesystem modification time is not substituted.')); content.append(info);
+    const evidence=section('Stored identity evidence');
+    const related=element('button','Find same filename');
+    related.onclick=()=>{resetPhotoFilters();state.personId=null;state.sameNameAs=id;navigate('photos',true);};
+    evidence.append(related,element('small','Find other files with this complete filename across folders. Matching names are a clue for review.'));
+    for(const e of row.identity_evidence) evidence.append(element('p',`${e.canonical_label} · ${e.identity_type} · ${e.source} / ${e.link_type}`));
+    if(!row.identity_evidence.length) evidence.append(element('p','No stored identity links'));
+    evidence.append(element('small','Folder and model links are evidence, separate from assignments. Face instances and image identities are different concepts.')); content.append(evidence);
+  } catch(error) { if(error.name!=='AbortError') $('#inspector-content').replaceChildren(element('p',error.message)); }
+}
+function closeInspector() { detailController?.abort(); state.inspectorOpen=false; persist(); $('#inspector').hidden=true; if(lastFocus?.isConnected) lastFocus.focus({preventScroll:true}); }
+function navigate(view, reset=false) {
+  StudioSearch.dismissDropdown();
+  pageState[state.view]={offset:state.offset,scroll:$('#gallery-scroll').scrollTop,selected:state.selected,inspectorOpen:state.inspectorOpen};
+  detailController?.abort(); $('#inspector').hidden=true;
+  state.view=view;
+  Object.assign(state,reset?{offset:0,scroll:0,selected:null,inspectorOpen:false}:(pageState[view]||{offset:0,scroll:0,selected:null,inspectorOpen:false}));
+  restoreForm(); persist(); load(true);
+}
+$('#navigation').onclick=e=>{
+  const button=e.target.closest('button[data-view]'); if(!button) return;
+  if(button.dataset.view==='datasets') {state.draftName=null;navigate('datasets',true);return;}
+  if(button.dataset.view==='photos' && (state.personId || state.sameNameAs)) {
+    resetPhotoFilters();state.personId=null;navigate('photos',true);return;
+  }
+  navigate(button.dataset.view);
+};
+$('#filters').onsubmit=async e=>{e.preventDefault();try{if(state.view!=='people')await StudioSearch.submit();collect();closeInspector();load();}catch(err){notice(err.message,true);}};
+$('#clear').onclick=()=>{ resetPhotoFilters(); state.personId=null; state.offset=0;closeInspector();restoreForm();persist();load(); };
+$('#clear-person').onclick=()=>{state.personId=null;state.offset=0;closeInspector();persist();load();};
+$('#thumbnail-size').oninput=e=>{state.size=Number(e.target.value);document.documentElement.style.setProperty('--tile',`${state.size}px`);persist();};
+$('#sort').onchange=()=>{collect();closeInspector();load();};
+$('#direction').onclick=()=>{collect();state.direction=state.direction==='asc'?'desc':'asc';restoreForm();closeInspector();persist();load();};
+function changePage(offset) {state.offset=offset;state.scroll=0;closeInspector();persist();load(true);}
+for(const [id,change] of [['previous',-48],['next',48],['previous-top',-48],['next-top',48]]) $(`#${id}`).onclick=()=>changePage(Math.max(0,state.offset+change));
+$('#go-page').onclick=()=>{const page=Number($('#jump-page').value);const offset=(page-1)*48;if(!Number.isSafeInteger(page)||page<1||offset>9007199254740000){notice('Enter a valid positive page number.',true);return;}changePage(offset);};
+$('#jump-page').onkeydown=e=>{if(e.key==='Enter') {e.preventDefault();$('#go-page').click();}};
+$('#select-page').onclick=()=>{for(const row of items) if(selectedFiles.size<500) selectedFiles.set(row.file_id,StudioDrafts.member(row));$('#grid').replaceChildren(...StudioSearch.cards(items));updateSelection();};
+$('#clear-selection').onclick=()=>{selectedFiles.clear();$('#grid').replaceChildren(...StudioSearch.cards(items));updateSelection();};
+$('#refresh').onclick=()=>{caps=null;load();}; $('#retry').onclick=()=>load();
+$('#close-inspector').onclick=closeInspector;
+document.addEventListener('keydown',e=>{
+  if(e.key!=='Escape') return;
+  if(StudioSearch.dismissDropdown(true)) { e.preventDefault(); return; }
+  if(!$('#inspector').hidden) closeInspector();
+  for(const menu of document.querySelectorAll('.browse-controls > details[open], #ai-tools[open]')){menu.open=false;$('summary',menu).focus();}
+});
+window.addEventListener('pagehide',()=>{state.scroll=$('#gallery-scroll').scrollTop;persist();});
+StudioSearch.init();
+$('#studio-start').hidden=true;
+$('.workspace').hidden=false;
+restoreForm(); load(true);

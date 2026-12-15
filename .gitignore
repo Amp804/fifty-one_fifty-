@@ -56,6 +56,7 @@ cache/
 caches/
 .cache/
 *.html
+!src/library_manager/studio_web/index.html
 
 # ANN/vector caches and embeddings
 *.faiss

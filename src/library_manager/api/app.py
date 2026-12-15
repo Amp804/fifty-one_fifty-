@@ -22,6 +22,7 @@ from library_manager.api import (
     roots,
     search,
     schema,
+    studio,
     tag_audit,
 )
 from library_manager.api.envelope import envelope
@@ -80,6 +81,7 @@ def create_app() -> FastAPI:
     app.include_router(datasets.router)
     app.include_router(tag_audit.router)
     app.include_router(ingestion.preflight_router)
+    app.include_router(studio.router)
     return app
 
 

@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>fifty_one_fifty · Library</title><link rel="stylesheet" href="/studio/assets/studio.css"><script src="/studio/assets/studio_drafts.js" defer></script><script src="/studio/assets/countries.js" defer></script><script src="/studio/assets/studio_search.js" defer></script><script src="/studio/assets/studio.js" defer></script></head>
+<body>
+<section id="studio-start" aria-labelledby="start-title" style="max-width:34rem;margin:12vh auto;padding:2rem;background:#202628;color:#e8edeb;border-radius:12px;font:16px/1.55 'Segoe UI',sans-serif;color-scheme:dark">
+  <h1 id="start-title">Open your local Studio</h1>
+  <p>The gallery and photo inspector load through the local Studio service.</p>
+  <p><a href="http://127.0.0.1:8000/studio" style="color:#a5e4c9">Open Studio on port 8000 →</a></p>
+  <p>If the service is stopped, run <code>tools\launch_studio.bat</code> from the project folder. If you use a different port, open the address printed by the launcher.</p>
+</section>
+<div class="workspace" hidden>
+  <aside class="sidebar" aria-label="Library navigation">
+    <a class="brand" href="/studio"><span class="brand-mark">f<span>₅₀</span></span><span>fifty_one_fifty<small>YOUR LOCAL IMAGE LIBRARY</small></span></a>
+    <div class="nav-caption">WORKSPACE</div>
+    <nav id="navigation">
+      <button data-view="photos" class="active"><span>▦</span>All Photos</button>
+      <button data-view="people"><span>♙</span>People</button>
+      <button data-view="folders"><span>▱</span>Folders</button>
+      <button data-view="datasets"><span>▤</span>Datasets</button>
+      <button data-view="tags"><span>⌑</span>Tags &amp; Attributes</button>
+      <button data-view="suggestions"><span>✧</span>Suggestions</button>
+    </nav>
+    <div class="sidebar-bottom"><span class="status-dot"></span><strong>Local workspace</strong><p>Read-only browsing<br>Original files stay in your library.</p><span id="profile-badge" class="badge">Connecting…</span></div>
+  </aside>
+  <main>
+    <header><div><div class="eyebrow">LIBRARY / <span id="breadcrumb">ALL PHOTOS</span></div><h1 id="title">All Photos</h1><p id="subtitle">A little space for the bigger picture.</p></div><div class="header-right"><span class="badge">READ ONLY</span><button id="refresh" aria-label="Refresh current view">↻ Refresh</button></div></header>
+    <form id="filters" class="toolbar">
+      <div id="search-controls" class="search-row">
+        <label class="search"><img id="reference-thumb" hidden alt="Search reference"><input id="q" name="q" type="search" placeholder="Search filenames or type tag:portrait" aria-label="Search the catalog"></label>
+        <button type="submit" class="primary">Search</button>
+        <button type="button" id="filter-toggle" aria-expanded="false" aria-controls="search-dropdown">Filters <span aria-hidden="true">▾</span></button>
+      </div>
+      <div id="active-filters" aria-label="Active filters"></div>
+      <div id="drop-target" aria-hidden="true">Drop a reference</div>
+      <section id="search-dropdown" aria-label="Search filters" hidden>
+      <details class="search-group" name="search-group">
+        <summary id="search-by">Search by</summary>
+        <div id="mode-panel" class="search-pop">
+        <label>Compare by<select id="search-mode"><option value="catalog">Catalog fields</option><option value="face">Same person · InsightFace</option><option value="crop">Similar-looking face · DINO face crop</option><option value="dino">Similar whole photo · DINO</option><option value="siglip">Describe a photo · SigLIP</option></select></label>
+        <label>Reference by file ID, UUID or exact filename<input id="ref-lookup" maxlength="500"></label>
+        <button type="button" id="resolve-ref">Find reference</button><div id="ref-choices"></div>
+        <label>Outside image<input id="ref-file" type="file" accept="image/*"></label><span id="ref-label"></span>
+        <button type="button" id="clear-ref">Clear reference</button>
+        <div id="face-choices"></div>
+        <details><summary>Ranking and embedding</summary>
+          <p>Scores measure cosine similarity. Person assignments require review.</p>
+          <label>Maximum ranked results<input id="rank-limit" type="number" min="1" max="500" value="48"></label>
+          <label>Candidate scan limit<input id="scan-limit" type="number" min="1" max="10000" value="500"></label>
+          <label>Minimum cosine<input id="min-score" type="number" min="-1" max="1" step=".001" placeholder="Optional"></label>
+          <button type="button" id="copy-vector">Copy embedding</button><button type="button" id="paste-vector">Paste embedding</button>
+        </details>
+        <details><summary>Pose and body regions</summary><label>Body region<select id="region-type"></select></label><button type="button" id="browse-region">Browse photos with region</button><label>Pose label<input id="pose-label" maxlength="100"></label><button type="button" id="browse-pose">Browse photos with pose</button><p><a id="region-review" target="_blank" rel="noopener">Open separate catalog-wide region review</a></p></details>
+        <details><summary>Stored features and coverage</summary><div id="inventory"></div></details>
+        </div>
+      </details>
+      <details class="search-group" name="search-group">
+        <summary id="folders-toggle">Folders</summary>
+        <div id="folder-panel" class="search-pop"><label class="inline-check"><input id="branch-recursive" type="checkbox" checked>Include subfolders</label><div id="branch-tree"></div></div>
+      </details>
+      <details class="search-group" name="search-group" open>
+        <summary>Fields and tags</summary>
+        <div id="filter-fields">
+        <label>Root<select name="root" id="root"><option value="">All configured roots</option></select></label>
+        <label>Folder<input name="folder" placeholder="Root-relative folder" maxlength="1000"></label>
+        <label>Person or alias<input name="person" placeholder="Name or alias" maxlength="200"></label>
+        <label>Assignment<select name="assignment"><option value="all">Any assignment</option><option value="assigned">Manually assigned</option><option value="unassigned">No manual assignment</option></select></label>
+        <label>File type<select name="extension"><option value="">All types</option><option>jpg</option><option>jpeg</option><option>png</option><option>webp</option><option>avif</option><option>heic</option><option>tiff</option><option>gif</option></select></label>
+        <label>Include tags<input name="include" placeholder="portrait, outdoor" maxlength="1000"></label>
+        <label>Tag inclusion<select name="tag_mode"><option value="all">All selected tags</option><option value="any">Any selected tag</option></select></label>
+        <label>Exclude tags<input name="exclude" placeholder="watermark, blurry" maxlength="1000"></label>
+        <section class="rule-box">
+          <label>Catalog field<input id="rule-field" list="search-fields" placeholder="width, tag, face_status…"><datalist id="search-fields"></datalist></label>
+          <label>Condition<select id="rule-op"><option value="is">Equals</option><option value="contains">Contains</option><option value="min">At least</option><option value="max">At most</option><option value="missing">Missing</option><option value="present">Present</option></select></label>
+          <label>Value<input id="rule-value" list="vocabulary" spellcheck="true"><datalist id="vocabulary"></datalist></label>
+          <label>Rule<select id="rule-group"><option value="all">All</option><option value="any">Any</option><option value="exclude">Exclude</option></select></label>
+          <button id="add-rule" type="button">Add filter</button>
+          <details><summary>Spelling review</summary><div id="spelling-review"></div></details>
+        </section>
+        <section class="rule-box">
+          <label class="inline-check"><input id="stacks" type="checkbox">Group related photos on this page</label>
+          <button type="button" id="within-results">Search within results</button><button type="button" id="back-results" hidden>Broader results</button>
+          <label>Live search name<input id="search-name" maxlength="100"></label><button type="button" id="save-live">Save live search</button>
+          <label>Saved searches<select id="saved-searches"></select></label><button type="button" id="run-live">Run saved search</button>
+        </section>
+        </div>
+      </details>
+      <button id="clear" type="button" class="text-button">Clear all filters</button>
+      </section>
+    </form>
+    <div id="gallery-scroll" role="region" aria-label="Gallery workspace" tabindex="0">
+    <div id="view-note" class="view-note" hidden></div>
+    <div id="draft-navigation" hidden><button type="button" class="text-button" id="all-drafts">← Dataset drafts</button></div>
+    <div class="collection-bar"><div><span class="status-dot"></span><span id="result-count" aria-live="polite">Connecting to your library…</span><button id="clear-person" hidden class="text-button">← All photos</button></div><div class="view-options"><label class="thumbnail-label">Thumbnail size<input id="thumbnail-size" type="range" min="180" max="340" value="240" step="20"></label><label>Sort<select id="sort" form="filters" name="sort"><option value="file_id">File ID</option><option value="filename">Filename</option><option value="tags">Tags</option><option value="person">Person</option><option value="date_added">Date added (first seen)</option></select></label><button id="direction" aria-label="Reverse sort order">↑</button></div></div>
+    <div class="browse-controls">
+      <div class="selection-tools"><span id="selection-count" aria-live="polite">0 selected</span><button id="select-page" type="button">Select page</button><button id="clear-selection" type="button">Clear selection</button><details id="ai-tools"><summary>AI tools</summary><div class="menu-panel"><strong>Selected files</strong><p id="ai-selection-note">Select one or more files.</p><button disabled>Run existing AI tool · adapter needed</button><button disabled>Use Search by for face similarity</button><button disabled>Body-region compatibility · planned</button><p>No AI job runs from this menu yet.</p></div></details></div>
+      <details id="organize"><summary>Organize</summary><div class="menu-panel">
+        <form id="save-draft"><label>Dataset draft name<input id="draft-name" maxlength="100" list="draft-names" required></label><datalist id="draft-names"></datalist><button id="add-draft">Add selected photos to draft</button></form>
+        <form id="tag-proposal"><label>Tag these photos<select id="tag-scope"><option value="selection">Selected photos</option><option value="person">Entire confirmed person gallery</option><option value="folder">Folder and its subfolders</option></select></label><p id="scope-note"></p><label>Tags (comma-separated)<input id="proposed-tags" required maxlength="1000"></label><button id="export-proposal">Download tag proposal</button></form>
+        <small>Open a person gallery or browse a folder to enable its full scope. Applying a proposal requires a catalog writer.</small>
+        <button type="button" id="export-uuids">Download fixed UUID list</button><button type="button" id="export-handoff">Export selected file locations and tags</button>
+        <button type="button" id="consolidation-preview" hidden>Preview person folder consolidation</button>
+      </div></details>
+      <details id="settings"><summary>⚙ Settings</summary><div class="menu-panel"><details id="gpu-settings"><summary>AI &amp; GPU</summary><label>Preferred search device<select id="gpu-device"><option value="auto">Auto</option><option value="cpu">CPU</option></select></label><label class="inline-check"><input type="checkbox" id="gpu-fallback">Allow CPU fallback</label><label class="inline-check"><input type="checkbox" id="gpu-warm">Keep model warm</label><button type="button" id="release-model">Release models</button><p id="device-status"></p></details><details><summary>Inspector sections</summary><div id="inspector-fields"></div></details><label class="appearance-option"><input type="checkbox" id="show-borders">Show module borders</label><details open><summary>Photo information</summary><div id="photo-fields"></div><p>Choose any combination. More information stays in the inspector. Preferences are saved in this browser.</p></details></div></details>
+      <div class="page-controls"><button id="previous-top" aria-label="Previous page" disabled>←</button><span id="page-number-top">Page 1</span><button id="next-top" aria-label="Next page" disabled>→</button><label>Go to page<input id="jump-page" type="number" min="1" step="1" value="1"></label><button id="go-page">Go</button></div>
+    </div>
+    <div id="notice" role="status" hidden></div>
+    <section id="grid" class="photo-grid" aria-label="Library results" aria-busy="true"></section>
+    <div id="empty" class="empty" hidden><span>▦</span><h2 id="empty-title">No photos found</h2><p id="empty-description">Try fewer tags or a different folder.</p><button id="retry">Try again</button></div>
+    <footer><span id="page-description">48 items per page · previews load as you browse</span><div><button id="previous" disabled>← Previous</button><span id="page-number">Page 1</span><button id="next" disabled>Next →</button></div></footer>
+    </div>
+  </main>
+</div>
+<aside id="inspector" aria-label="Photo inspector" hidden>
+  <div class="inspector-heading"><span class="eyebrow">PHOTO DETAILS</span><button id="close-inspector" aria-label="Close photo inspector">✕</button></div>
+  <div id="inspector-content"></div>
+</aside>
+<template id="photo-card"><article class="photo-card"><label class="select-photo"><input type="checkbox" class="photo-check"><span>Select</span></label><button class="photo-open"><div class="image-wrap"><img loading="lazy" decoding="async" alt=""><span class="preview-fallback" hidden>Preview unavailable</span><span class="open-hint">Inspect ↗</span></div></button><div class="card-info"><div class="card-top"><strong class="filename"></strong><span class="file-type"></span></div><div class="identity-link"></div><div class="card-bottom"><span class="person-label"></span><span class="file-id"></span></div><div class="extra-fields"></div><details class="card-more"><summary>Details</summary><div class="hover-details"></div></details></div></article></template>
+</body></html>
