@@ -5,7 +5,7 @@ physical locations are resolved anew through the canonical root resolver.
 """
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from io import BytesIO
 from pathlib import Path, PureWindowsPath
 import json
@@ -19,7 +19,7 @@ from PIL import Image, ImageOps
 from library_manager.asset_identity import read_asset_identities
 from library_manager.config import AppConfig
 from library_manager.db.readonly import ReadOnlySQLite, QueryTimeoutError
-from library_manager.root_resolution import LibraryRootResolver
+from library_manager.root_resolution import LibraryRootResolver, ResolvedLibraryRoot
 from library_manager.search_execution import SearchExecutionOptions, _append_tag_filters
 
 
@@ -209,38 +209,68 @@ class StudioRepository:
                                           else 'representative confirmed image')
         return dict(items=rows, has_more=more, offset=offset, limit=limit)
 
+    def _page_metadata(self, ids: list[int], sql: str) -> dict[int, list[dict]]:
+        """Fetch limited per-file metadata in a bounded number of SQL reads.
+
+        Each subquery retains the original ordering and limit, including a
+        lookahead where the caller needs to signal truncation. A compound
+        SELECT avoids one connection per photo without scanning metadata for
+        other files or relying on unbounded aggregation.
+        """
+        grouped: dict[int, list[dict]] = defaultdict(list)
+        # Normal gallery pages have at most 60 rows. Chunk internal callers as
+        # well to stay comfortably within SQLite's compound SELECT limit.
+        unique_ids = list(dict.fromkeys(ids))
+        for start in range(0, len(unique_ids), 60):
+            batch = unique_ids[start:start + 60]
+            branch = f'SELECT ? AS _studio_file_id, item.* FROM ({sql}) AS item'
+            params = [value for fid in batch for value in (fid, fid)]
+            records = self.db.fetch_all(' UNION ALL '.join([branch] * len(batch)), params)
+            for record in records:
+                grouped[record.pop('_studio_file_id')].append(record)
+        return grouped
+
     def enrich(self, rows: list[dict], caps: dict) -> None:
         if not rows:
             return
         ids = [r['file_id'] for r in rows]
         uuids = read_asset_identities(self.db, ids, lookup_only=True)
+        tags = self._page_metadata(ids, 'SELECT tag, tag_norm, source FROM image_tags WHERE file_id=? ORDER BY tag_norm LIMIT 51') if caps['tags'] else {}
+        people = self._page_metadata(ids, f"""SELECT DISTINCT i.identity_id, i.canonical_label
+            FROM {PEOPLE_FROM} WHERE l.file_id=? AND {PERSON} AND {CONFIRMED}
+            ORDER BY i.identity_id LIMIT 21""") if caps['people'] else {}
+        aliases = self._page_metadata(ids, f"""SELECT DISTINCT i.identity_id, a.alias_text
+            FROM {PEOPLE_FROM} JOIN identity_aliases a ON a.identity_id=i.identity_id
+            WHERE l.file_id=? AND {PERSON} AND {CONFIRMED}
+            ORDER BY i.identity_id, a.alias_text LIMIT 51""") if caps['aliases'] else {}
+        embeddings: dict[int, list[dict]] = defaultdict(list)
+        for table, model in [('face_embeddings', 'model'), ('image_embeddings', 'model'), ('file_visual_embeddings', 'model_name')]:
+            columns = self.columns(table)
+            fields = [c for c in (model, 'model_version', 'embedding_dim', 'status', 'preprocess_policy') if c in columns]
+            if {'file_id', model} <= columns:
+                records = self._page_metadata(ids, f'SELECT {",".join(fields)} FROM {table} WHERE file_id=? LIMIT 6')
+                for fid, items in records.items():
+                    embeddings[fid].extend(dict(kind=table, **item) for item in items)
+
+        # Resolve configured root mappings once for this page, using the same
+        # resolver and its existing SQLite evidence. Each file still receives
+        # fresh filesystem checks, including every ancestor and the target.
+        mappings = None
         for row in rows:
             fid = row['file_id']
             row['asset_id'] = uuids.get(fid)
-            row['tags'] = self.db.fetch_all('SELECT tag, tag_norm, source FROM image_tags WHERE file_id=? ORDER BY tag_norm LIMIT 51', [fid]) if caps['tags'] else []
-            row['tags_truncated'] = len(row['tags']) > 50
-            row['tags'] = row['tags'][:50]
-            row['people'] = self.db.fetch_all(f'''SELECT DISTINCT i.identity_id, i.canonical_label
-                FROM {PEOPLE_FROM} WHERE l.file_id=? AND {PERSON} AND {CONFIRMED}
-                ORDER BY i.identity_id LIMIT 21''', [fid]) if caps['people'] else []
-            row['people_truncated'] = len(row['people']) > 20
-            row['people'] = row['people'][:20]
-            row['aliases'] = self.db.fetch_all(f'''SELECT DISTINCT i.identity_id, a.alias_text
-                FROM {PEOPLE_FROM} JOIN identity_aliases a ON a.identity_id=i.identity_id
-                WHERE l.file_id=? AND {PERSON} AND {CONFIRMED}
-                ORDER BY i.identity_id, a.alias_text LIMIT 51''', [fid]) if caps['aliases'] else []
-            row['aliases_truncated'] = len(row['aliases']) > 50
-            row['aliases'] = row['aliases'][:50]
+            row['tags_truncated'] = len(tags.get(fid, [])) > 50
+            row['tags'] = tags.get(fid, [])[:50]
+            row['people_truncated'] = len(people.get(fid, [])) > 20
+            row['people'] = people.get(fid, [])[:20]
+            row['aliases_truncated'] = len(aliases.get(fid, [])) > 50
+            row['aliases'] = aliases.get(fid, [])[:50]
             row['primary_alias'] = None  # No verified primary-alias designation in the legacy contract.
-            row['embedding_info'] = []
-            for table, model in [('face_embeddings','model'), ('image_embeddings','model'), ('file_visual_embeddings','model_name')]:
-                columns = self.columns(table)
-                fields = [c for c in (model, 'model_version', 'embedding_dim', 'status', 'preprocess_policy') if c in columns]
-                if {'file_id', model} <= columns:
-                    records = self.db.fetch_all(f'SELECT {",".join(fields)} FROM {table} WHERE file_id=? LIMIT 6', [fid])
-                    row['embedding_info'].extend(dict(kind=table, **record) for record in records)
+            row['embedding_info'] = list(embeddings.get(fid, []))
             try:
-                path = self.resolve_path(row)
+                if mappings is None:
+                    mappings = [self.resolver.inspect_configured(root) for root in self.config.library_roots]
+                path = self.resolve_path(row, mappings=mappings)
                 row.update(available=True, location_uri=path.as_uri(), folder_uri=path.parent.as_uri(), availability_reason=None)
             except QueryTimeoutError:
                 raise
@@ -275,21 +305,13 @@ class StudioRepository:
             WHERE l.file_id=? ORDER BY l.identity_id LIMIT 51''', [file_id]) if caps['people'] else []
         row['evidence_truncated'] = len(row['identity_evidence']) > 50
         row['identity_evidence'] = row['identity_evidence'][:50]
-        row['aliases'] = []
-        if caps['aliases']:
-            row['aliases'] = self.db.fetch_all(f'''SELECT DISTINCT i.identity_id, a.alias_text
-                FROM {PEOPLE_FROM} JOIN identity_aliases a ON a.identity_id=i.identity_id
-                WHERE l.file_id=? AND {PERSON} AND {CONFIRMED} ORDER BY i.identity_id, a.alias_text LIMIT 51''', [file_id])
-        row['aliases_truncated'] = len(row['aliases']) > 50
-        row['aliases'] = row['aliases'][:50]
         return row
 
-    def resolve_path(self, row: dict) -> Path:
-        candidates = []
-        for configured in self.config.library_roots:
-            resolved = self.resolver.inspect_configured(configured)
-            if resolved.database_mapping_proven and resolved.database_root_name == row['root_name']:
-                candidates.append(resolved)
+    def resolve_path(self, row: dict, *, mappings: list[ResolvedLibraryRoot] | None = None) -> Path:
+        if mappings is None:
+            mappings = [self.resolver.inspect_configured(root) for root in self.config.library_roots]
+        candidates = [resolved for resolved in mappings
+                      if resolved.database_mapping_proven and resolved.database_root_name == row['root_name']]
         if len(candidates) != 1:
             raise StudioUnavailable('Current logical-root mapping is unavailable or ambiguous.')
         relative = PureWindowsPath(row['relative_path'])
@@ -303,9 +325,12 @@ class StudioRepository:
             details = part.lstat()
             if stat.S_ISLNK(details.st_mode) or getattr(details, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0):
                 raise StudioUnavailable('Current path traverses a link or reparse point.')
-        if not target.is_file() or not target.resolve().is_relative_to(root.resolve()):
+        if not target.is_file():
             raise StudioUnavailable('Current file is missing or outside its logical root.')
-        return target.resolve()
+        resolved = target.resolve()
+        if not resolved.is_relative_to(root.resolve()):
+            raise StudioUnavailable('Current file is missing or outside its logical root.')
+        return resolved
 
     def thumbnail(self, file_id: int, size: int, face: bool = False) -> bytes:
         row = self.file(file_id)
