@@ -5,7 +5,7 @@ const path = require('node:path');
 const { chromium } = require('playwright-core');
 const base = process.argv[2];
 
-async function checkGallery(browser, width, scale) {
+async function fixturePage(browser, width, scale) {
   const page = await browser.newPage({
     viewport: { width, height: 850 }, deviceScaleFactor: scale,
     reducedMotion: width < 500 ? 'reduce' : 'no-preference',
@@ -22,6 +22,11 @@ async function checkGallery(browser, width, scale) {
     }
     return route.continue();
   });
+  return {page, errors};
+}
+
+async function checkGallery(browser, width, scale) {
+  const {page, errors} = await fixturePage(browser, width, scale);
   // Upgrade from a browser profile that had collapsed the old toolbar.
   await page.addInitScript(() => localStorage.setItem('fifty-one-fifty:studio:v1:fixture:search:collapsed', 'true'));
   await page.goto(base + '/studio?profile=fixture');
@@ -160,11 +165,120 @@ async function checkGallery(browser, width, scale) {
   await page.close();
 }
 
+async function checkReferenceSearch(browser, entry) {
+  const {page, errors} = await fixturePage(browser, 1280, 1);
+  const loc = selector => page.locator(selector);
+  const readyGrid = loc('#grid[aria-busy="false"]');
+  const rail = loc('#search-dropdown');
+  const anchor = readyGrid.locator('.photo-card[data-file-id="1"]');
+  const inspect = anchor.getByRole('button', {name: 'Inspect demo_landscape_001.jpg'});
+  const search = loc('#search-controls').getByRole('button', {name: 'Search', exact: true});
+  const submit = async () => {
+    const response = page.waitForResponse(r => new URL(r.url()).pathname === '/studio/search/query');
+    await search.click();
+    const result = await response;
+    assert.equal(result.status(), 200);
+    await readyGrid.waitFor();
+    return result;
+  };
+  await page.goto(base + '/studio?profile=fixture');
+  await inspect.waitFor();
+  const uuid = await anchor.locator('.identity-link a').innerText();
+  assert.match(uuid, /^[0-9a-f-]{36}$/i);
+  await loc('#filter-toggle').click();
+  await loc('input[name=include]').fill('warm');
+  await submit();
+  await loc('#active-filters').getByRole('button', {name: 'Remove All tags filter'}).waitFor();
+
+  await loc('#filter-toggle').click();
+  await loc('#search-by').click();
+  await loc('#search-mode').selectOption('dino');
+  await rail.getByText('Ranking and embedding', {exact: true}).click();
+  const options = {'#rank-limit': '2', '#scan-limit': '5', '#min-score': '0.8'};
+  for (const [selector, value] of Object.entries(options)) {
+    await loc(selector).fill(value);
+    await loc(selector).press('Tab');
+  }
+  await page.keyboard.press('Escape');
+  assert.ok(await rail.isHidden());
+
+  const queries = [];
+  page.on('request', request => {
+    if (new URL(request.url()).pathname === '/studio/search/query') queries.push(request);
+  });
+  const barTop = async () => Math.round((await loc('#filters').boundingBox()).y);
+  const initialTop = await barTop();
+  if (entry === 'inspector') {
+    await inspect.focus();
+    await page.keyboard.press('Enter');
+    const inspector = loc('#inspector');
+    const action = inspector.getByRole('button', {name: 'Use as reference', exact: true});
+    await action.waitFor();
+    assert.equal(await action.evaluate(el => el.tagName), 'BUTTON');
+    assert.ok(await loc('#close-inspector').evaluate(el => el === document.activeElement));
+    const focused = node => node.evaluate(el => el === document.activeElement);
+    for (let tabs = 0; tabs < 20 && !await focused(action); tabs++) {
+      await page.keyboard.press('Tab');
+    }
+    assert.ok(await focused(action), 'Tab reaches Use as reference');
+    await page.keyboard.press('Enter');
+    await inspector.waitFor({state: 'hidden'});
+    await page.waitForFunction(() => document.activeElement?.id === 'search-mode');
+  } else if (entry === 'uuid') {
+    await loc('#filter-toggle').click();
+    await loc('#ref-lookup').fill(uuid);
+    await loc('#resolve-ref').click();
+  } else {
+    await inspect.dragTo(loc('#q'));
+  }
+
+  await loc('#reference-thumb:not([hidden])').waitFor();
+  await rail.waitFor();
+  assert.equal(await loc('#filter-toggle').getAttribute('aria-expanded'), 'true');
+  assert.ok(await loc('#search-mode').isVisible(), 'The comparison chooser opens');
+  assert.equal(await loc('#search-mode').inputValue(), 'dino');
+  assert.match(await loc('#ref-label').innerText(), /demo_landscape_001\.jpg · #1$/);
+  assert.equal(await barTop(), initialTop);
+  for (const [selector, value] of Object.entries(options)) {
+    assert.equal(await loc(selector).inputValue(), value);
+  }
+  assert.equal(await loc('input[name=include]').inputValue(), 'warm');
+  assert.deepEqual(queries, [], 'Choosing a reference waits for Search');
+  const response = await submit();
+  assert.equal(queries.length, 1);
+  const request = response.request();
+  const body = request.postDataJSON();
+  assert.equal(new URL(request.url()).searchParams.get('include'), 'warm');
+  assert.equal(body.anchor, 1);
+  assert.equal(body.mode, 'dino');
+  assert.equal(body.result_limit, 2);
+  assert.equal(body.candidates, 5);
+  assert.equal(body.min_score, 0.8);
+  const {data} = await response.json();
+  assert.equal(data.scanned, 5);
+  assert.equal(data.below, 1);
+  assert.equal(data.coverage, 'bounded sample');
+  assert.deepEqual(data.ranked_ids, [7, 5]);
+  assert.deepEqual(await readyGrid.locator('.photo-card').evaluateAll(
+    cards => cards.map(card => Number(card.dataset.fileId))
+  ), [7, 5]);
+  assert.ok(await rail.isHidden());
+  assert.equal(await barTop(), initialTop);
+  assert.deepEqual(errors, []);
+  console.log(`Studio reference (${entry}): ranked IDs ${data.ranked_ids.join(', ')}`);
+  await page.close();
+}
+
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.STUDIO_TEST_CHROMIUM, headless: true });
   try {
     await checkGallery(browser, 1280, 1);
     await checkGallery(browser, 390, 1.5);
+    if (process.argv.includes('--inspector-reference')) {
+      for (const entry of ['inspector', 'uuid', 'drop']) {
+        await checkReferenceSearch(browser, entry);
+      }
+    }
   } finally {
     await browser.close();
   }

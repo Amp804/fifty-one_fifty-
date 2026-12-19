@@ -439,6 +439,17 @@ async function openInspector(id, focus=true) {
     const label=row.asset_id||`file_id ${id} (UUID unavailable)`;
     identifier.append(row.available?safeLink(label,row.location_uri):element('span',label)); content.append(identifier);
     const actions=element('div',undefined,'inspector-actions');
+    const useReference=element('button','Use as reference');
+    useReference.type='button';
+    useReference.onclick=async()=>{
+      closeInspector();
+      if(state.view==='datasets') navigate('photos',true);
+      try {
+        await StudioSearch.chooseIndexed(id,row);
+        $('#search-mode').focus();
+      } catch(error) { notice(error.message,true); }
+    };
+    actions.append(useReference);
     if(row.available) actions.append(safeLink('Open file ↗',row.location_uri),safeLink('Folder ↗',row.folder_uri));
     else actions.append(element('span',row.availability_reason));
     content.append(actions);

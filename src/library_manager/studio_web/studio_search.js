@@ -81,9 +81,9 @@ const StudioSearch=(()=>{
     referenceLabel=label;$('#ref-label').textContent=label;
     const img=$('#reference-thumb');img.src=src;img.hidden=false;
   }
-  async function chooseIndexed(id) {
+  async function chooseIndexed(id, detail) {
     clearRef();spec.anchor=id;const stamp=version;
-    const row=await api('files/'+id);
+    const row=detail || await api('files/'+id);
     if(stamp!==version)return;
     preview(media(id,256),row.filename+' · #'+id);
     indexedMulti=(row.face_count||0)>1;
@@ -432,7 +432,7 @@ const StudioSearch=(()=>{
       label.append(check,element('span',title));$('#inspector-fields').append(label);
     }
   }
-  return {init,run,cards,chips,expandAliases,interpret,catalog,dismissDropdown,inspectorVisible:title=>!read('hidden-inspector',[]).includes(title),
+  return {init,run,cards,chips,expandAliases,interpret,catalog,chooseIndexed,dismissDropdown,inspectorVisible:title=>!read('hidden-inspector',[]).includes(title),
     submit:async()=>{await catalog();if(spec.mode==='catalog')interpret();dismissDropdown();},
     reset:()=>{clearRef();spec=fresh();history=[];editing=null;$('#add-rule').textContent='Add filter';sync();lastResult=null;},
     drag:(event,id)=>event.dataTransfer.setData('application/x-studio-'+profile,String(id)),

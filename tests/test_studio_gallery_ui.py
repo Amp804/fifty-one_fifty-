@@ -14,7 +14,7 @@ from unittest.mock import patch
 import uvicorn
 
 from library_manager.api.app import create_app
-from tools.create_studio_demo import create_demo
+from tests.studio_reference_fixture import create_reference_fixture
 
 
 class GalleryDropdownTests(unittest.TestCase):
@@ -23,7 +23,7 @@ class GalleryDropdownTests(unittest.TestCase):
         if not browser or not shutil.which("node"):
             self.skipTest("Set STUDIO_TEST_CHROMIUM and provide Node with playwright-core")
         with tempfile.TemporaryDirectory() as temp, socket.socket() as sock:
-            config = create_demo(Path(temp) / "demo", 58)
+            config = create_reference_fixture(Path(temp) / "demo")
             with patch.dict(os.environ, {
                 "LIBRARY_MANAGER_CONFIG": str(config),
                 "LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE": "1",
@@ -42,6 +42,7 @@ class GalleryDropdownTests(unittest.TestCase):
                     subprocess.run([
                         "node", str(Path(__file__).with_name("studio_gallery_ui.cjs")),
                         f"http://127.0.0.1:{port}",
+                        "--inspector-reference",
                     ], check=True, timeout=90)
                 finally:
                     server.should_exit = True
