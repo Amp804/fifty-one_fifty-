@@ -103,3 +103,22 @@ body:not(.module-borders) :is(.sidebar,.toolbar,.photo-card,.card-bottom,.inspec
 .scan-preview-actions,.scan-pagination {display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap}
 .scan-preview-actions {margin:10px 0}
 #scan-preview-output {padding:12px;border:1px solid var(--mint);border-radius:9px;margin-bottom:12px}
+
+#managed-heading {scroll-margin-top:54px}
+#managed-files form,#managed-files > section {margin-top:12px;padding-top:12px;border-top:1px solid var(--border)}
+#managed-preview-output {padding:12px;border:1px solid var(--mint);border-radius:9px}
+#managed-files .error {color:#ffc2aa}
+#managed-folder-tree {margin-top:6px}
+.managed-folder-children {padding-left:12px}
+#managed-folder-tree summary {overflow-wrap:anywhere}
+#managed-files label input[type=checkbox] {flex-shrink:0}
+
+#move-selection {
+  position:fixed;z-index:17;left:50%;bottom:20px;transform:translateX(-50%);
+  max-width:calc(100% - 32px);box-shadow:0 6px 24px #000a;
+}
+#move-selection:hover {transform:translateX(-50%)}
+#inspector .inspector-actions {flex-wrap:wrap}
+#managed-preview-output {max-height:43vh;overflow:auto;overscroll-behavior:contain}
+#managed-preview-output,#managed-history {scroll-margin-top:60px}
+#managed-preview-output:focus-visible {outline:2px solid var(--mint);outline-offset:2px}

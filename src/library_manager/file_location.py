@@ -16,12 +16,27 @@ from library_manager.path_identity import (
     join_root_relative,
     path_is_equal_or_beneath,
 )
-from library_manager.relocation_compare import inspect_comparison_root
+from library_manager.relocation_compare import (
+    _filesystem_operation_path, _resolve_filesystem_path, inspect_comparison_root,
+)
 from library_manager.root_resolution import (
     LibraryRootResolutionError,
     LibraryRootResolver,
     ResolvedLibraryRoot,
 )
+
+
+def filesystem_io_path(path: Path) -> Path:
+    """Use Win32 long-path spelling for I/O while keeping catalog paths ordinary."""
+    if os.name == "nt" and len(str(path)) >= 248:
+        return Path(_filesystem_operation_path(path))
+    return path
+
+
+def _resolve_io_path(path: Path) -> Path:
+    if os.name == "nt" and len(str(path)) >= 248:
+        return _resolve_filesystem_path(path)
+    return path.resolve(strict=True)
 
 
 class CurrentFileLocationError(ValueError):
@@ -429,13 +444,13 @@ class CurrentFileLocationResolver:
         file_id: int,
     ) -> os.stat_result:
         try:
-            root_before = os.lstat(root)
+            root_before = os.lstat(filesystem_io_path(root))
             relative_parts = candidate.relative_to(root).parts
             current = root
             details = root_before
             for index, part in enumerate(relative_parts):
                 current = current / part
-                details = os.lstat(current)
+                details = os.lstat(filesystem_io_path(current))
                 if _is_reparse_stat(details):
                     raise CurrentFileLocationError(
                         "reparse_path",
@@ -451,7 +466,7 @@ class CurrentFileLocationResolver:
                     "not_regular_file",
                     f"Registered file_id {file_id} does not resolve to a regular file.",
                 )
-            resolved_candidate = candidate.resolve(strict=True)
+            resolved_candidate = _resolve_io_path(candidate)
             if not path_is_equal_or_beneath(resolved_candidate, root):
                 raise CurrentFileLocationError(
                     "containment_escape",
@@ -462,8 +477,8 @@ class CurrentFileLocationResolver:
                     "filesystem_path_alias",
                     f"Registered file_id {file_id} resolves through an alternate filesystem alias.",
                 )
-            root_after = os.lstat(root)
-            candidate_after = os.lstat(candidate)
+            root_after = os.lstat(filesystem_io_path(root))
+            candidate_after = os.lstat(filesystem_io_path(candidate))
         except CurrentFileLocationError:
             raise
         except FileNotFoundError as exc:
@@ -523,7 +538,7 @@ def open_verified_current_file(
         )
         flags = os.O_RDONLY | int(getattr(os, "O_BINARY", 0) or 0)
         flags |= int(getattr(os, "O_NOFOLLOW", 0) or 0)
-        descriptor = os.open(location.path, flags)
+        descriptor = os.open(filesystem_io_path(location.path), flags)
         descriptor_stat = os.fstat(descriptor)
         if _is_reparse_stat(descriptor_stat) or not stat.S_ISREG(descriptor_stat.st_mode):
             raise CurrentFileLocationError(
@@ -649,13 +664,13 @@ def _capture_path_chain(
         relative_parts = candidate.relative_to(root).parts
         snapshots: list[tuple[Path, os.stat_result]] = []
         current = root
-        root_details = os.lstat(root)
+        root_details = os.lstat(filesystem_io_path(root))
         if _is_reparse_stat(root_details) or not stat.S_ISDIR(root_details.st_mode):
             raise CurrentFileLocationError(
                 "unsafe_filesystem_root",
                 "The configured root is not a stable ordinary directory.",
             )
-        resolved_root = root.resolve(strict=True)
+        resolved_root = _resolve_io_path(root)
         if canonical_absolute_path_key(resolved_root) != canonical_absolute_path_key(root):
             raise CurrentFileLocationError(
                 "filesystem_root_alias",
@@ -664,7 +679,7 @@ def _capture_path_chain(
         snapshots.append((root, root_details))
         for index, part in enumerate(relative_parts):
             current = current / part
-            details = os.lstat(current)
+            details = os.lstat(filesystem_io_path(current))
             if _is_reparse_stat(details):
                 raise CurrentFileLocationError(
                     "reparse_path",
@@ -682,7 +697,7 @@ def _capture_path_chain(
                     f"Registered file_id {file_id} does not resolve to a regular file.",
                 )
             snapshots.append((current, details))
-        resolved_candidate = candidate.resolve(strict=True)
+        resolved_candidate = _resolve_io_path(candidate)
         if (
             not path_is_equal_or_beneath(resolved_candidate, root)
             or canonical_absolute_path_key(resolved_candidate) != canonical_absolute_path_key(candidate)

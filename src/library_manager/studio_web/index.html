@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>fifty_one_fifty · Library</title><link rel="stylesheet" href="/studio/assets/studio.css"><script src="/studio/assets/studio_drafts.js" defer></script><script src="/studio/assets/countries.js" defer></script><script src="/studio/assets/studio_search.js" defer></script><script src="/studio/assets/studio_scans.js" defer></script><script src="/studio/assets/studio.js" defer></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>fifty_one_fifty · Library</title><link rel="stylesheet" href="/studio/assets/studio.css"><script src="/studio/assets/studio_drafts.js" defer></script><script src="/studio/assets/countries.js" defer></script><script src="/studio/assets/studio_search.js" defer></script><script src="/studio/assets/studio_scans.js" defer></script><script src="/studio/assets/studio_moves.js" defer></script><script src="/studio/assets/studio.js" defer></script></head>
 <body>
 <section id="studio-start" aria-labelledby="start-title" style="max-width:34rem;margin:12vh auto;padding:2rem;background:#202628;color:#e8edeb;border-radius:12px;font:16px/1.55 'Segoe UI',sans-serif;color-scheme:dark">
   <h1 id="start-title">Open your local Studio</h1>
@@ -111,11 +111,49 @@
     </div>
   </main>
 </div>
+<button id="move-selection" class="primary" type="button" hidden>Move or rename selected</button>
 <aside id="library-management" aria-labelledby="library-management-heading" hidden>
   <div class="inspector-heading">
     <h2 id="library-management-heading">Library Management</h2>
     <button type="button" id="close-library-management" aria-label="Close Library Management">✕</button>
   </div>
+  <section id="managed-files" hidden aria-labelledby="managed-heading">
+    <h3 id="managed-heading">Managed file operations</h3>
+    <p>Operations are enabled for this synthetic fixture.</p>
+    <button id="managed-open-selection" type="button" hidden>Move or rename selected</button>
+    <label>Saved operation<select id="managed-saved"><option value="">Choose an operation</option></select></label>
+    <form id="managed-form" hidden>
+      <p id="managed-scope"></p>
+      <label>Action<select id="managed-action"><option value="move">Move to folder</option><option value="rename">Rename in current folder</option></select></label>
+      <div id="managed-destination">
+        <label>Destination root<select id="managed-root"><option value="">Choose a configured root</option></select></label>
+        <label>Root-relative folder<input id="managed-folder" maxlength="1000" placeholder="Blank means root"></label>
+        <details id="managed-folder-browser"><summary>Browse indexed folders</summary><div id="managed-folder-tree"></div></details>
+        <label class="inline-check"><input type="checkbox" id="managed-create">Create missing folders described in the preview</label>
+      </div>
+      <label>Filename<select id="managed-mode"><option value="keep">Keep filename</option><option value="name">Enter a new filename</option><option value="uuid">Use asset UUID</option><option value="batch">Batch pattern</option></select></label>
+      <label id="managed-name-label" hidden>New filename<input id="managed-name" maxlength="255"></label>
+      <label id="managed-pattern-label" hidden>Batch filename pattern<input id="managed-pattern" maxlength="255" value="{stem}_{index}{ext}"><small>{stem}, {index}, {uuid}, {ext} (extension includes the dot).</small></label>
+      <button class="primary" id="managed-preview" type="submit">Preview file changes</button>
+    </form>
+    <p id="managed-message" role="status"></p>
+    <section id="managed-preview-output" hidden tabindex="0" aria-label="Exact file change preview"></section>
+    <section id="managed-status" hidden aria-label="File operation progress">
+      <h3 id="managed-status-name"></h3>
+      <progress id="managed-progress" aria-label="File operation progress"></progress>
+      <p id="managed-details"></p>
+      <label id="managed-confirm-label" class="inline-check" hidden><input id="managed-confirm" type="checkbox">I confirm the exact reviewed file changes.</label>
+      <div class="scan-preview-actions">
+        <button id="managed-apply" class="primary" type="button" hidden disabled>Apply confirmed changes</button>
+        <button id="managed-cancel" type="button" hidden>Cancel operation</button>
+        <button id="managed-resume" type="button" hidden disabled>Resume confirmed changes</button>
+      </div>
+    </section>
+    <section id="managed-history" hidden aria-label="File location history">
+      <h3>File location history</h3>
+      <div id="managed-history-items"></div>
+    </section>
+  </section>
   <p>Scan and review changes to registered file locations.</p>
   <button type="button" class="primary" id="scan-full">Scan for changes</button>
   <details id="scan-scope">

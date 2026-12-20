@@ -64,14 +64,15 @@ const StudioScans = (() => {
     if (roots.length) { scopeInitialized = true; scopeContext = context; }
     $('#scan-selected').disabled = busy || active(status) || !root.value;
   }
-  function open() {
+  function open(preserveInspector = false) {
     StudioSearch.dismissDropdown();
-    if (!$('#inspector').hidden) closeInspector();
+    if (!preserveInspector && !$('#inspector').hidden) closeInspector();
     for (const menu of document.querySelectorAll('.browse-controls > details[open], #ai-tools[open]')) menu.open = false;
     populateRoots();
     $('#library-management').hidden = false;
     $('#library-management-toggle').setAttribute('aria-expanded','true');
     $('#close-library-management').focus({preventScroll:true});
+    StudioMoves.list();
     if (!caps) api('capabilities').then(data => {
       populateRoots(data.roots);
     }).catch(error => report(error.message, true));
@@ -82,7 +83,7 @@ const StudioScans = (() => {
     const focused = panel.contains(document.activeElement);
     panel.hidden = true;
     $('#library-management-toggle').setAttribute('aria-expanded','false');
-    if (returnFocus || focused) $('#library-management-toggle').focus({preventScroll:true});
+    if (!StudioMoves.dismissFocus() && (returnFocus || focused)) $('#library-management-toggle').focus({preventScroll:true});
     return true;
   }
   function showSelection() {
@@ -363,5 +364,5 @@ const StudioScans = (() => {
       if (!panel.hidden && !panel.contains(event.target) && !$('#library-management-toggle').contains(event.target)) dismiss();
     }, true);
   }
-  return {init,dismiss};
+  return {init,dismiss,open};
 })();

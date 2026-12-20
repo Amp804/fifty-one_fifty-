@@ -41,6 +41,8 @@ async function checkGallery(browser, width, scale) {
   const top = async node => Math.round((await node.boundingBox()).y);
   const originalTop = await top(bar);
   await loc('#grid .photo-check').first().check();
+  assert.ok(await loc('#move-selection').isHidden(), 'Read-only fixture has no move action');
+  assert.ok(await loc('#managed-files').isHidden(), 'Read-only fixture has no managed controls');
   const uuid = await loc('#grid .identity-link a').first().innerText();
   assert.match(uuid, /^[0-9a-f-]{36}$/i);
   async function screenshot(name) {
@@ -388,14 +390,244 @@ async function checkLibraryManagement(browser, width) {
   await page.close();
 }
 
+async function checkManagedFiles(browser, width) {
+  const {page, errors} = await fixturePage(browser, width, 1);
+  const requests = [];
+  let operation = null, previewCount = 0, selectedIds = [];
+  const roots = [{root_id:'fixture',name:'Fixture source',available:true},
+    {root_id:'fixture-destination',name:'Fixture destination',available:true},
+    {root_id:'unavailable',name:'Unavailable',available:false}];
+  const moveRows = ids => ids.map((id,i) => ({file_id:id,asset_id:'fixture-uuid-'+id,
+    old_root_id:'fixture',old_relative_path:'old/photo-'+id+'.jpg',
+    destination_root_id:'fixture-destination',destination_relative_path:'new/photo-'+(i+1)+'.jpg',
+    original_filename:'photo-'+id+'.jpg'}));
+  await page.route('**/studio/file-operations**', async route => {
+    const request = route.request(), url = new URL(request.url()), body = request.postDataJSON();
+    assert.equal(url.searchParams.get('profile'),'fixture');
+    requests.push({path:url.pathname,method:request.method(),body});
+    const suffix = url.pathname.replace('/studio/file-operations','');
+    let data;
+    if (suffix === '/capabilities') data = {enabled:true,roots};
+    else if (suffix === '/history') {
+      const row = operation.moves[0];
+      data = {items:[{...row,operation_id:operation.operation_id,operation_type:'move',
+        timestamp:'2026-12-19T12:00:00Z',verification_status:'verified',recovery_status:'complete'}]};
+    } else if (!suffix) data = {items:operation ? [operation] : []};
+    else if (suffix === '/preview') {
+      previewCount++;
+      operation = {operation_id:'operation-'+previewCount,preview_digest:'preview-'+previewCount,
+        moves:moveRows(body.file_ids),folder_creations:[{root_id:'fixture-destination',relative_path:'new'}],
+        status:previewCount === 1 ? 'blocked' : 'ready',
+        blocked:previewCount === 1 ? [{file_id:body.file_ids[0],reason:'Destination collision'}]:[]};
+      data = operation;
+    } else if (suffix.endsWith('/apply')) {
+      assert.deepEqual(body,{preview_digest:operation.preview_digest,acknowledgement:'MOVE_MANAGED_FILES'});
+      operation.status = 'running'; operation.progress = {phase:'moving',completed:0,total:2}; data = operation;
+    } else if (suffix.endsWith('/cancel')) {
+      operation.status = 'paused'; operation.recovery_required = true;
+      operation.progress = {phase:'interrupted',completed:1,total:2}; data = operation;
+    } else if (suffix.endsWith('/resume')) {
+      assert.deepEqual(body,{preview_digest:operation.preview_digest,acknowledgement:'MOVE_MANAGED_FILES'});
+      operation.status = 'complete'; operation.recovery_required = false;
+      operation.progress = {phase:'verified',completed:2,total:2}; data = operation;
+    } else data = operation;
+    await route.fulfill({json:{ok:true,data}});
+  });
+  await page.goto(base+'/studio?profile=fixture');
+  const loc = selector => page.locator(selector);
+  await loc('#grid[aria-busy=false] .photo-check').first().waitFor();
+  assert.ok(await loc('#move-selection').isHidden());
+  selectedIds = await loc('#grid .photo-card[data-file-id]').evaluateAll(cards => cards.slice(0,2).map(card => Number(card.dataset.fileId)));
+  await loc('#grid .photo-check').nth(0).check();
+  await loc('#grid .photo-check').nth(1).check();
+  await loc('#move-selection').waitFor();
+  const filters = loc('#filters'), scroll = loc('#gallery-scroll');
+  const position = await filters.boundingBox();
+  await loc('#filter-toggle').click();
+  await loc('input[name=include]').fill('warm');
+  await page.keyboard.press('Escape');
+  const scrolled = await scroll.evaluate(el => {el.scrollTop=130; return el.scrollTop});
+  await loc('#move-selection').focus();
+  await page.keyboard.press('Enter');
+  await loc('#managed-form').waitFor();
+  assert.equal(await loc('#managed-scope').innerText(),'2 files selected for review');
+  assert.ok(await loc('#search-dropdown').isHidden());
+  assert.equal(Math.round((await filters.boundingBox()).y),Math.round(position.y));
+  assert.equal(await loc('#managed-root option[value=unavailable]').isDisabled(),true);
+  await loc('#managed-root').selectOption('fixture-destination');
+  await loc('#managed-folder').fill('new');
+  await loc('#managed-create').check();
+  await loc('#managed-mode').selectOption('batch');
+  await loc('#managed-pattern').fill('{stem}_{index}{ext}');
+  await loc('#managed-preview').click();
+  await loc('#managed-preview-output').waitFor();
+  assert.match(await loc('#managed-preview-output').innerText(),/Destination collision/);
+  assert.ok(await loc('#managed-apply').isHidden());
+  assert.deepEqual(requests.find(r => r.path.endsWith('/preview')).body,
+    {file_ids:selectedIds,action:'move',destination_root_id:'fixture-destination',folder:'new',
+      create_folders:true,rename_mode:'batch',pattern:'{stem}_{index}{ext}'});
+  await loc('#managed-mode').selectOption('uuid');
+  await loc('#managed-preview').click();
+  await loc('#managed-apply').waitFor();
+  assert.match(await loc('#managed-preview-output').innerText(),/old\/photo-/);
+  assert.match(await loc('#managed-preview-output').innerText(),/new\/photo-1.jpg/);
+  assert.match(await loc('#managed-preview-output').innerText(),/Create folder: fixture-destination \/ new/);
+  assert.ok(await loc('#managed-apply').isDisabled());
+  await loc('#managed-confirm').check();
+  await page.keyboard.press('Escape');
+  assert.ok(await loc('#library-management').isHidden());
+  assert.equal(await loc('#selection-count').innerText(),'2 selected');
+  assert.equal(await scroll.evaluate(el => el.scrollTop),scrolled);
+  assert.ok(await loc('#move-selection').evaluate(el => el === document.activeElement));
+  assert.equal(requests.filter(r => r.path.endsWith('/apply')).length,0);
+  await loc('#library-management-toggle').click();
+  await loc('#managed-apply').click();
+  await loc('#managed-cancel').waitFor();
+  await loc('#managed-cancel').click();
+  await loc('#managed-resume').waitFor();
+  assert.match(await loc('#managed-details').innerText(),/1 of 2 files/);
+  assert.ok(await loc('#managed-resume').isDisabled());
+  if (process.env.STUDIO_TEST_SCREENSHOTS) await page.screenshot({path:path.join(process.env.STUDIO_TEST_SCREENSHOTS,'managed-paused-'+width+'.png'),animations:'disabled'});
+  await page.reload();
+  await loc('#grid[aria-busy=false] .photo-check').first().waitFor();
+  await loc('#library-management-toggle').click();
+  await loc('#managed-resume').waitFor();
+  assert.ok(await loc('#managed-resume').isDisabled());
+  assert.match(await loc('#managed-preview-output').innerText(),/new\/photo-1.jpg/);
+  await loc('#managed-confirm').check();
+  await loc('#managed-resume').click();
+  await page.waitForFunction(() => document.querySelector('#managed-status-name').textContent === 'Complete');
+  await page.waitForFunction(() => document.querySelector('#grid').getAttribute('aria-busy') === 'false');
+  await loc('#close-library-management').click();
+  await loc('#grid .photo-open').first().click();
+  await loc('#inspector-content [data-managed-control]').first().waitFor();
+  await loc('#inspector-content').getByRole('button',{name:'File location history'}).click();
+  await loc('#managed-history .scan-result').waitFor();
+  assert.match(await loc('#managed-history').innerText(),/verified/);
+  await page.keyboard.press('Escape');
+  assert.ok(await loc('#inspector').isVisible());
+  await loc('#inspector-content').getByRole('button',{name:'Move or rename'}).click();
+  await loc('#managed-form').waitFor();
+  await loc('#managed-action').selectOption('rename');
+  await loc('#managed-mode').selectOption('name');
+  await loc('#managed-name').fill('new-name.jpg');
+  await loc('#managed-preview').click();
+  await loc('#managed-apply').waitFor();
+  assert.deepEqual(requests.filter(r=>r.path.endsWith('/preview')).at(-1).body,
+    {file_ids:[selectedIds[0]],action:'rename',destination_root_id:null,folder:null,create_folders:false,rename_mode:'name',new_name:'new-name.jpg'});
+  assert.deepEqual(errors,[]);
+  console.log('Studio managed files ('+width+'px): exact blocked and ready preview, confirmed cancel and resume, reload restoration, history, individual rename');
+  await page.close();
+}
+async function checkLiveManagedFiles(browser) {
+  const {page, errors} = await fixturePage(browser,1280,1);
+  const loc = selector => page.locator(selector);
+  page.on('response', async response => {
+    if (response.url().includes('/studio/file-operations') && response.request().method() === 'POST') {
+      try { const result = await response.json(); console.log('Managed fixture '+response.request().method()+' '+new URL(response.url()).pathname+' '+response.status()+' '+JSON.stringify(result.data?.status || result.detail)); } catch {}
+    }
+  });
+  const request = async (suffix, params={}) => {
+    const query = new URLSearchParams({profile:'fixture',...params});
+    const response = await page.request.get(base+'/studio/'+suffix+'?'+query);
+    assert.ok(response.ok(), 'Fixture API request failed: '+suffix);
+    return (await response.json()).data;
+  };
+  await page.goto(base+'/studio?profile=fixture');
+  await loc('#grid[aria-busy=false] .photo-card[data-file-id]').first().waitFor();
+  const capabilities = await request('file-operations/capabilities');
+  assert.equal(capabilities.enabled,true);
+  const cards = loc('#grid .photo-card[data-file-id]');
+  const selected = await cards.evaluateAll(nodes => nodes.slice(0,2).map(node => Number(node.dataset.fileId)));
+  const before = await Promise.all(selected.map(id=>request('files/'+id)));
+  assert.ok(before.every(row=>row.asset_id));
+  const destination = capabilities.roots.find(root => root.available && root.root_id !== before[0].logical_root_id);
+  assert.ok(destination,'Fixture requires a second destination root');
+  await loc('#grid .photo-check').nth(0).check();
+  await loc('#grid .photo-check').nth(1).check();
+  await loc('#move-selection').click();
+  await loc('#managed-root').selectOption(destination.root_id);
+  await loc('#managed-folder').fill('browser-reviewed');
+  await loc('#managed-create').check();
+  await loc('#managed-preview').click();
+  await loc('#managed-apply').waitFor();
+  assert.match(await loc('#managed-preview-output').innerText(), /browser-reviewed/);
+  assert.ok(await loc('#managed-apply').isDisabled());
+  assert.equal((await request('files/'+selected[0])).relative_path,before[0].relative_path);
+  if (process.env.STUDIO_TEST_SCREENSHOTS) {
+    await page.screenshot({path:path.join(process.env.STUDIO_TEST_SCREENSHOTS,'managed-live-preview.png'),animations:'disabled'});
+  }
+  await loc('#managed-confirm').check();
+  await loc('#managed-apply').click();
+  try {
+    await page.waitForFunction(() => ['Complete','Blocked','Paused','Indeterminate'].includes(document.querySelector('#managed-status-name').textContent),null,{timeout:30000});
+    assert.equal(await loc('#managed-status-name').innerText(),'Complete');
+  } catch(error) {
+    console.error('Managed fixture status',await loc('#managed-status').innerText(),await loc('#managed-message').innerText());
+    console.error('Managed fixture saved operations',JSON.stringify(await request('file-operations')));
+    throw error;
+  }
+  await page.waitForFunction(() => document.querySelector('#grid').getAttribute('aria-busy')==='false');
+  await loc('#close-library-management').click();
+  assert.equal(await loc('#selection-count').innerText(),'2 selected');
+  const moved = await Promise.all(selected.map(id=>request('files/'+id)));
+  for (let i=0;i<moved.length;i++) {
+    assert.equal(moved[i].asset_id,before[i].asset_id);
+    assert.equal(moved[i].file_id,before[i].file_id);
+    assert.equal(moved[i].logical_root_id,destination.root_id);
+    assert.equal(moved[i].relative_path.replaceAll('\\','/'),'browser-reviewed/'+before[i].filename);
+    assert.equal(moved[i].available,true);
+  }
+  const card = loc('.photo-card[data-file-id="'+selected[0]+'"]');
+  await card.locator('.photo-open').click();
+  await loc('#inspector-content [data-managed-control]').first().waitFor();
+  await loc('#inspector-content').getByRole('button',{name:'Move or rename'}).click();
+  await loc('#managed-action').selectOption('rename');
+  await loc('#managed-mode').selectOption('uuid');
+  await loc('#managed-preview').click();
+  await loc('#managed-apply').waitFor();
+  const extension = moved[0].filename.slice(moved[0].filename.lastIndexOf('.'));
+  assert.match(await loc('#managed-preview-output').innerText(),new RegExp(moved[0].asset_id));
+  await loc('#managed-confirm').check();
+  await loc('#managed-apply').click();
+  try {
+    await page.waitForFunction(() => ['Complete','Blocked','Paused','Indeterminate'].includes(document.querySelector('#managed-status-name').textContent),null,{timeout:30000});
+    assert.equal(await loc('#managed-status-name').innerText(),'Complete');
+  } catch(error) {
+    console.error('Managed fixture status',await loc('#managed-status').innerText(),await loc('#managed-message').innerText());
+    console.error('Managed fixture saved operations',JSON.stringify(await request('file-operations')));
+    throw error;
+  }
+  await page.waitForFunction(() => document.querySelector('#grid').getAttribute('aria-busy')==='false');
+  await loc('#close-library-management').click();
+  const renamed = await request('files/'+selected[0]);
+  assert.equal(renamed.asset_id,before[0].asset_id);
+  assert.equal(renamed.filename,renamed.asset_id+extension);
+  assert.equal(renamed.available,true);
+  const history = await request('file-operations/history',{file_id:selected[0]});
+  assert.ok(history.items.length>=2,'Expected both move and rename history');
+  assert.ok(history.items.every(row => row.asset_id === renamed.asset_id && row.file_id === selected[0]));
+  await loc('#inspector-content').getByRole('button',{name:'File location history'}).click();
+  await loc('#managed-history .scan-result').first().waitFor();
+  assert.ok((await loc('#managed-history .scan-result').count())>=2);
+  if (process.env.STUDIO_TEST_SCREENSHOTS) {
+    await page.screenshot({path:path.join(process.env.STUDIO_TEST_SCREENSHOTS,'managed-live-history.png'),animations:'disabled'});
+  }
+  assert.deepEqual(errors,[]);
+  console.log('Studio live fixture managed moves and UUID rename: stable IDs, current locations, history, and retained selection');
+  await page.close();
+}
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.STUDIO_TEST_CHROMIUM, headless: true });
   try {
+    if (process.argv.includes('--live-managed')) { await checkLiveManagedFiles(browser); return; }
     await checkGallery(browser, 1280, 1);
     await checkGallery(browser, 390, 1.5);
     await checkLibraryManagement(browser, 1280);
     await checkLibraryManagement(browser, 390);
     await checkLiveScan(browser);
+    await checkManagedFiles(browser, 1280);
+    await checkManagedFiles(browser, 390);
     if (process.argv.includes('--inspector-reference')) {
       for (const entry of ['inspector', 'uuid', 'drop']) {
         await checkReferenceSearch(browser, entry);

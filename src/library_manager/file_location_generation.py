@@ -15,6 +15,7 @@ import re
 import sqlite3
 from typing import Any, Mapping
 
+from library_manager.guarded_operation_checkpoint_v2 import inspect_guarded_operation_checkpoint_schema_connection as inspect_checkpoint_v2
 from library_manager.guarded_operation_checkpoint import (
     inspect_guarded_operation_checkpoint_schema_connection,
     inspect_guarded_operation_checkpoint_lookup_connection,
@@ -255,12 +256,17 @@ def _schema_rows(conn: sqlite3.Connection) -> dict[str, tuple[str, str, str | No
 
 def inspect_file_location_namespace_generation_connection(
     conn: sqlite3.Connection,
-    *, lookup_only: bool = False,
+    *, lookup_only: bool = False, checkpoint_version: int = 1,
 ) -> dict[str, Any]:
     """Strictly inspect the additive generation foundation without mutation."""
 
-    checkpoint = (inspect_guarded_operation_checkpoint_lookup_connection(conn)
-                  if lookup_only else inspect_guarded_operation_checkpoint_schema_connection(conn))
+    if checkpoint_version == 2:
+        checkpoint = inspect_checkpoint_v2(conn)
+    elif checkpoint_version == 1:
+        checkpoint = (inspect_guarded_operation_checkpoint_lookup_connection(conn)
+                      if lookup_only else inspect_guarded_operation_checkpoint_schema_connection(conn))
+    else:
+        raise ValueError("Unsupported checkpoint schema version")
     observed = _schema_rows(conn)
     expected: dict[str, tuple[str, str, str]] = {
         FILE_LOCATION_NAMESPACE_STATE_TABLE: ("table", FILE_LOCATION_NAMESPACE_STATE_TABLE, STATE_TABLE_SQL),
@@ -376,6 +382,7 @@ def install_file_location_namespace_generation_in_transaction(
     conn: sqlite3.Connection,
     *,
     installed_at: str,
+    checkpoint_version: int = 1,
     installer_implementation: str = "library_manager.file_location_namespace_generation",
 ) -> Mapping[str, Any]:
     """Install the complete additive foundation in a caller-owned transaction."""
@@ -386,12 +393,13 @@ def install_file_location_namespace_generation_in_transaction(
         raise ValueError("installed_at must be a canonical UTC millisecond timestamp")
     if not isinstance(installer_implementation, str) or _TOKEN_RE.fullmatch(installer_implementation) is None:
         raise ValueError("installer_implementation must be a bounded normalized token")
-    current = inspect_file_location_namespace_generation_connection(conn)
+    current = inspect_file_location_namespace_generation_connection(conn, checkpoint_version=checkpoint_version)
     if current["schema_ready"]:
         return current
     if current["schema_status"] != "absent":
         raise FileLocationNamespaceGenerationError("partial generation foundation requires explicit remediation")
-    checkpoint = inspect_guarded_operation_checkpoint_schema_connection(conn)
+    checkpoint = (inspect_checkpoint_v2(conn) if checkpoint_version == 2 else
+                  inspect_guarded_operation_checkpoint_schema_connection(conn))
     if checkpoint.get("schema_ready") is not True:
         raise FileLocationNamespaceGenerationError("guarded checkpoint identity is unavailable")
     identity = str(checkpoint["database_identity_sha256"])
@@ -407,7 +415,7 @@ def install_file_location_namespace_generation_in_transaction(
     )
     for _name, (_target, sql) in _TRIGGER_SQL.items():
         conn.execute(sql)
-    installed = inspect_file_location_namespace_generation_connection(conn)
+    installed = inspect_file_location_namespace_generation_connection(conn, checkpoint_version=checkpoint_version)
     if not installed["schema_ready"]:
         raise FileLocationNamespaceGenerationError("generation foundation post-install verification failed")
     return installed

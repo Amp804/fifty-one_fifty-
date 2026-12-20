@@ -17,10 +17,12 @@ from PIL import UnidentifiedImageError, Image
 
 from library_manager.config import load_config
 from library_manager.db.readonly import QueryTimeoutError
+from library_manager.file_location import filesystem_io_path
 from library_manager.studio import StudioRepository, StudioUnavailable
 from .deps import get_db
 from .envelope import envelope
 from .studio_scans import router as library_scan_router
+from .studio_file_operations import router as file_operations_router
 from library_manager import studio_search as search, studio_inference as inference
 from starlette.concurrency import run_in_threadpool
 
@@ -37,6 +39,7 @@ def local_request(request: Request) -> None:
 
 router = APIRouter(prefix='/studio', tags=['studio'], dependencies=[Depends(local_request)])
 router.include_router(library_scan_router)
+router.include_router(file_operations_router)
 STATIC = Path(__file__).resolve().parents[1] / 'studio_web'
 Profile = Literal['production', 'fixture']
 FileID = Annotated[int, Query(ge=1, le=9_223_372_036_854_775_807)]
@@ -71,7 +74,7 @@ def index():
 
 
 @router.get('/assets/{name}', include_in_schema=False)
-def asset(name: Literal['studio.css', 'studio.js', 'studio_drafts.js','studio_search.js','countries.js','studio_scans.js']):
+def asset(name: Literal['studio.css', 'studio.js', 'studio_drafts.js','studio_search.js','countries.js','studio_scans.js','studio_moves.js']):
     return FileResponse(STATIC / name, headers=HEADERS)
 
 
@@ -255,7 +258,7 @@ async def analyze(request: Request,mode: Literal['face','dino','crop','siglip'],
         raw=data
         if file_id is not None:
             repo=repository(profile)
-            with repo.resolve_path(repo.file(file_id)).open('rb') as stream: raw=stream.read(maximum+1)
+            with filesystem_io_path(repo.resolve_path(repo.file(file_id))).open('rb') as stream: raw=stream.read(maximum+1)
             if len(raw)>maximum: raise StudioUnavailable('Reference exceeds 12 MiB.')
         if description and mode!='siglip': raise StudioUnavailable('Description search uses the SigLIP text model.')
         if bool(description)==bool(raw): raise StudioUnavailable('Choose one image or one description.')

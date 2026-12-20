@@ -104,6 +104,7 @@ function updateSelection() {
   $('#add-draft').disabled=!selectedFiles.size;
   $('#consolidation-preview').hidden=state.view!=='photos' || !state.personId;
   updateTagScope();
+  StudioMoves.selectionChanged();
 }
 function renderActiveFilters() {
   const chips=$('#active-filters');
@@ -452,6 +453,7 @@ async function openInspector(id, focus=true) {
     actions.append(useReference);
     if(row.available) actions.append(safeLink('Open file ↗',row.location_uri),safeLink('Folder ↗',row.folder_uri));
     else actions.append(element('span',row.availability_reason));
+    StudioMoves.inspectorActions(actions,row);
     content.append(actions);
     const browseFolder=element('button','Browse this folder');
     const folder=row.relative_path.split(/[\\/]/).slice(0,-1).join('/');
@@ -544,6 +546,7 @@ document.addEventListener('keydown',e=>{
 window.addEventListener('pagehide',()=>{state.scroll=$('#gallery-scroll').scrollTop;persist();});
 StudioSearch.init();
 StudioScans.init();
+StudioMoves.init();
 $('#studio-start').hidden=true;
 $('.workspace').hidden=false;
 restoreForm(); load(true);

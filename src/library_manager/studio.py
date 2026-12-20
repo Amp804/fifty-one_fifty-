@@ -19,6 +19,7 @@ from PIL import Image, ImageOps
 from library_manager.asset_identity import read_asset_identities
 from library_manager.config import AppConfig
 from library_manager.db.readonly import ReadOnlySQLite, QueryTimeoutError
+from library_manager.file_location import filesystem_io_path, _resolve_io_path
 from library_manager.root_resolution import LibraryRootResolver, ResolvedLibraryRoot
 from library_manager.search_execution import SearchExecutionOptions, _append_tag_filters
 
@@ -322,13 +323,13 @@ class StudioRepository:
         # Reject symlinks/junctions, including root ancestors. Never fall back to
         # the obsolete files.path column or mark a missing location deleted.
         for part in [*reversed(target.parents), target]:
-            details = part.lstat()
+            details = filesystem_io_path(part).lstat()
             if stat.S_ISLNK(details.st_mode) or getattr(details, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0):
                 raise StudioUnavailable('Current path traverses a link or reparse point.')
-        if not target.is_file():
+        if not filesystem_io_path(target).is_file():
             raise StudioUnavailable('Current file is missing or outside its logical root.')
-        resolved = target.resolve()
-        if not resolved.is_relative_to(root.resolve()):
+        resolved = _resolve_io_path(target)
+        if not resolved.is_relative_to(_resolve_io_path(root)):
             raise StudioUnavailable('Current file is missing or outside its logical root.')
         return resolved
 
@@ -354,7 +355,8 @@ MAX_CACHE_BYTES = 64 * 1024 * 1024
 
 def thumbnail_bytes(path: Path, size: int, bbox: Any = None) -> bytes:
     global _CACHE_BYTES
-    before = path.stat()
+    io_path = filesystem_io_path(path)
+    before = io_path.stat()
     fingerprint = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
     key = (str(path), fingerprint, size, json.dumps(bbox))
     with _LOCK:
@@ -364,7 +366,7 @@ def thumbnail_bytes(path: Path, size: int, bbox: Any = None) -> bytes:
     if not _DECODERS.acquire(timeout=2):
         raise StudioUnavailable('Thumbnail decoder is busy. Try again shortly.')
     try:
-        with path.open('rb') as stream:
+        with io_path.open('rb') as stream:
             current = os.fstat(stream.fileno())
             if fingerprint != (current.st_dev,current.st_ino,current.st_size,current.st_mtime_ns,current.st_ctime_ns):
                 raise StudioUnavailable('File changed while opening the preview.')
