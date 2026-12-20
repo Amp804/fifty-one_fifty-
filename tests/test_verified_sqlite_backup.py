@@ -127,6 +127,56 @@ class VerifiedSQLiteBackupTests(unittest.TestCase):
             writer.close()
         self.assertEqual(result["logical_verification"]["row_count"], 3)
 
+    def test_successful_publication_retires_wal_probe_sidecars(self) -> None:
+        self._create_source(journal_mode="wal")
+
+        def verify_with_independent_probe(connection, deadline):
+            path = Path(connection.execute("PRAGMA database_list").fetchone()[2])
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as probe:
+                self.assertEqual(probe.execute("SELECT count(*) FROM sample").fetchone()[0], 3)
+            return self._verify(connection, deadline)
+
+        with closing(sqlite3.connect(self.source)) as keeper:
+            keeper.execute("SELECT count(*) FROM sample").fetchone()
+            expected = self._capture(self.source, keeper, time.monotonic() + 30)
+            result = self.engine.create_verified_backup(
+                self.source, self.backups, deadline=time.monotonic() + 30,
+                expected_source_evidence=expected, capture_source_evidence=self._capture,
+                logical_verifier=verify_with_independent_probe, immutable_verification=True,
+            )
+        self.assertTrue(result["cleanup_complete"])
+        self.assertTrue(result["postpublication_verified"])
+        cleanup = result["temporary_cleanup"]
+        self.assertEqual(cleanup["candidate_count"], 4)
+        self.assertEqual(
+            set(cleanup["removed_roles"]) | set(cleanup["proven_absent_roles"]),
+            {"database", "wal", "shm", "journal"},
+        )
+        self.assertEqual([path.name for path in self.backups.iterdir()], [result["name"]])
+
+    def test_successful_publication_reports_unobserved_sidecar(self) -> None:
+        self._create_source()
+        original_publish = self.engine._publish_backup
+        sidecar = None
+
+        def publish_with_unobserved_sidecar(reservation, *args):
+            nonlocal sidecar
+            sidecar = Path(str(reservation.temporary_path) + "-journal")
+            sidecar.write_bytes(b"unobserved")
+            return original_publish(reservation, *args)
+
+        with patch.object(self.engine, "_publish_backup", side_effect=publish_with_unobserved_sidecar):
+            result = self._run_backup()
+        self.assertTrue(result["postpublication_verified"])
+        self.assertFalse(result["cleanup_complete"])
+        self.assertIn(
+            {"artifact_role": "journal", "reason": "ownership_not_observed"},
+            result["temporary_cleanup"]["failures"],
+        )
+        self.assertIsNotNone(sidecar)
+        self.assertEqual(sidecar.read_bytes(), b"unobserved")
+        self.assertTrue((self.backups / result["name"]).is_file())
+
     def test_validation_has_no_backup_side_effects(self) -> None:
         self._create_source()
         source_before = self._source_digest()
@@ -435,6 +485,22 @@ class VerifiedSQLiteBackupTests(unittest.TestCase):
         self.assertFalse(any(path.exists() for path in sidecars))
         self.assertEqual(neighbor.read_bytes(), b"unrelated")
 
+    @unittest.skipUnless(os.name == "nt", "Windows access-time behaviour")
+    def test_access_time_change_does_not_invalidate_observed_sidecar(self) -> None:
+        self._create_source()
+        reservation = self.engine._reserve_backup_destination(self.source, self.backups)
+        journal = Path(str(reservation.temporary_path) + "-journal")
+        journal.write_bytes(b"owned")
+        sealed = self.engine._observe_owned_temporary_sidecars(reservation)
+        original = os.lstat(journal)
+        os.utime(journal, ns=(original.st_atime_ns + 2_000_000_000, original.st_mtime_ns))
+        self.assertNotEqual(os.lstat(journal).st_atime_ns, original.st_atime_ns)
+        self.engine._validate_sidecars_after_connection_close(reservation, sealed)
+        self.assertEqual(reservation.runtime_state.sidecar_observation_failures, 0)
+        self.engine._seal_temporary_database_after_connection_close(reservation)
+        self.assertEqual(self.engine._cleanup_backup_temporary(reservation), "failed_cleanup_proven")
+        self.assertFalse(journal.exists())
+
     def test_replaced_or_hardlinked_sidecar_is_preserved(self) -> None:
         self._create_source()
         reservation = self.engine._reserve_backup_destination(self.source, self.backups)
@@ -472,9 +538,11 @@ class VerifiedSQLiteBackupTests(unittest.TestCase):
         replacement = self.backups / "replacement.bin"
         replacement.write_bytes(b"replacement")
         original_open = backup_module._open_windows_delete_handle
+        substitutions = []
 
         def substitute(path: Path):
             if path == journal and replacement.exists():
+                substitutions.append(path)
                 os.replace(replacement, journal)
             return original_open(path)
 
@@ -485,8 +553,31 @@ class VerifiedSQLiteBackupTests(unittest.TestCase):
             status = self.engine._cleanup_backup_temporary(reservation)
 
         self.assertEqual(status, "failed_cleanup_unproven")
+        self.assertEqual(substitutions, [journal])
         self.assertTrue(journal.exists())
         self.assertEqual(journal.read_bytes(), b"replacement")
+
+    @unittest.skipUnless(os.name == "nt", "identity-bound delete is Windows-specific")
+    def test_same_inode_mutation_at_delete_boundary_is_preserved(self) -> None:
+        self._create_source()
+        reservation = self.engine._reserve_backup_destination(self.source, self.backups)
+        journal = Path(str(reservation.temporary_path) + "-journal")
+        journal.write_bytes(b"owned")
+        self.engine._observe_owned_temporary_sidecars(reservation)
+        original_open = backup_module._open_windows_delete_handle
+        mutations = []
+
+        def mutate(path: Path):
+            if path == journal:
+                mutations.append(path)
+                journal.write_bytes(b"changed before handle acquisition")
+            return original_open(path)
+
+        with patch.object(backup_module, "_open_windows_delete_handle", side_effect=mutate):
+            status = self.engine._cleanup_backup_temporary(reservation)
+        self.assertEqual(status, "failed_cleanup_unproven")
+        self.assertEqual(mutations, [journal])
+        self.assertEqual(journal.read_bytes(), b"changed before handle acquisition")
 
     def test_reservation_evidence_failure_cleans_owned_temporary(self) -> None:
         self._create_source()
