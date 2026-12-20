@@ -1306,6 +1306,9 @@ def _inspect_asset_identity_schema_connection(
     generation_facts = inspect_file_location_namespace_generation_connection(conn)
     generation_status = str(generation_facts.get("schema_status"))
     generation_detected = bool(generation_facts.get("extension_detected"))
+    lookup_generation_status = generation_status
+    if generation_detected and generation_status != "ready":
+        lookup_generation_status = str(inspect_file_location_namespace_generation_connection(conn, lookup_only=True).get("schema_status"))
     if generation_detected and generation_status != "ready":
         contract_difference = True
         incompatible_reasons.append(
@@ -1746,7 +1749,7 @@ def _inspect_asset_identity_schema_connection(
         and files_index_collations_ready
         and files_index_write_program_ready
         and not files_write_dependency_errors
-        and (not generation_detected or generation_status == "ready")
+        and (not generation_detected or lookup_generation_status == "ready")
         and all(table_contract.get(name, False) for name in _EXPECTED_TABLE_SQL)
         and all(index_contract.get(name, False) for name in _EXPECTED_TABLE_SQL)
         and all(foreign_key_contract.get(name, False) for name in _EXPECTED_TABLE_SQL)

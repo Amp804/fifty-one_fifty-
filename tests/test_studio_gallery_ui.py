@@ -11,6 +11,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from PIL import Image
 import uvicorn
 
 from library_manager.api.app import create_app
@@ -24,6 +25,8 @@ class GalleryDropdownTests(unittest.TestCase):
             self.skipTest("Set STUDIO_TEST_CHROMIUM and provide Node with playwright-core")
         with tempfile.TemporaryDirectory() as temp, socket.socket() as sock:
             config = create_reference_fixture(Path(temp) / "demo")
+            # One unregistered synthetic image exercises the real scan result UI.
+            Image.new("RGB", (17, 11), "#558877").save(config.parent / "synthetic_media" / "scan-new.png")
             with patch.dict(os.environ, {
                 "LIBRARY_MANAGER_CONFIG": str(config),
                 "LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE": "1",

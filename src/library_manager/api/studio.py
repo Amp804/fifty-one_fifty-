@@ -20,6 +20,7 @@ from library_manager.db.readonly import QueryTimeoutError
 from library_manager.studio import StudioRepository, StudioUnavailable
 from .deps import get_db
 from .envelope import envelope
+from .studio_scans import router as library_scan_router
 from library_manager import studio_search as search, studio_inference as inference
 from starlette.concurrency import run_in_threadpool
 
@@ -35,6 +36,7 @@ def local_request(request: Request) -> None:
 
 
 router = APIRouter(prefix='/studio', tags=['studio'], dependencies=[Depends(local_request)])
+router.include_router(library_scan_router)
 STATIC = Path(__file__).resolve().parents[1] / 'studio_web'
 Profile = Literal['production', 'fixture']
 FileID = Annotated[int, Query(ge=1, le=9_223_372_036_854_775_807)]
@@ -69,7 +71,7 @@ def index():
 
 
 @router.get('/assets/{name}', include_in_schema=False)
-def asset(name: Literal['studio.css', 'studio.js', 'studio_drafts.js','studio_search.js','countries.js']):
+def asset(name: Literal['studio.css', 'studio.js', 'studio_drafts.js','studio_search.js','countries.js','studio_scans.js']):
     return FileResponse(STATIC / name, headers=HEADERS)
 
 

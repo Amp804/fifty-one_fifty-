@@ -108,8 +108,9 @@ class AssetReconciliationRequest:
 class AssetLocationReconciliationService:
     """Classify one observed/proposed asset-location change without mutation."""
 
-    def __init__(self, db: ReadOnlySQLite, config: AppConfig | None = None):
+    def __init__(self, db: ReadOnlySQLite, config: AppConfig | None = None, *, lookup_only: bool = False):
         self.db = db
+        self.lookup_only = lookup_only
         self.config = config or load_config()
         self.root_resolver = LibraryRootResolver(db, self.config)
         self.workflow_resolver = self._load_workflow_resolver()
@@ -133,6 +134,7 @@ class AssetLocationReconciliationService:
             )
 
         schema = inspect_asset_identity_schema(self.db)
+        identity_ready = bool(schema.get("lookup_ready" if self.lookup_only else "schema_ready"))
         warnings: list[str] = []
         conflicts: list[dict[str, Any]] = []
         evidence: list[dict[str, Any]] = []
@@ -141,7 +143,7 @@ class AssetLocationReconciliationService:
         possible_matches_truncated = False
         classifications: list[str] = []
 
-        if schema.get("table_exists") and not schema.get("schema_ready"):
+        if schema.get("table_exists") and not identity_ready:
             plan = plan_asset_identity_backfill(self.db)
             if int(plan.get("duplicate_asset_id_count") or 0):
                 classifications.append("duplicate_asset_id")
@@ -187,7 +189,7 @@ class AssetLocationReconciliationService:
 
         selected_row, selector_errors = self._select_file(
             normalized,
-            schema_ready=bool(schema.get("schema_ready")),
+            schema_ready=identity_ready,
             observed_ids=observed_ids,
         )
         conflicts.extend(selector_errors)
@@ -200,8 +202,8 @@ class AssetLocationReconciliationService:
 
         selected_file_id = int(selected_row["file_id"]) if selected_row is not None else None
         identities = (
-            read_asset_identities(self.db, [selected_file_id])
-            if selected_file_id is not None and schema.get("schema_ready")
+            read_asset_identities(self.db, [selected_file_id], lookup_only=self.lookup_only)
+            if selected_file_id is not None and identity_ready
             else {}
         )
         selected_asset_id = identities.get(selected_file_id) if selected_file_id is not None else None
@@ -305,8 +307,8 @@ class AssetLocationReconciliationService:
 
         occupant_ids = [int(row["file_id"]) for row in destination_occupants]
         occupant_asset_ids = (
-            read_asset_identities(self.db, occupant_ids)
-            if occupant_ids and schema.get("schema_ready")
+            read_asset_identities(self.db, occupant_ids, lookup_only=self.lookup_only)
+            if occupant_ids and identity_ready
             else {}
         )
         destination_other_rows = [
@@ -398,8 +400,9 @@ class AssetLocationReconciliationService:
                 read_asset_identities(
                     self.db,
                     [int(row["file_id"]) for row in hash_matches],
+                    lookup_only=self.lookup_only,
                 )
-                if hash_matches and schema.get("schema_ready")
+                if hash_matches and identity_ready
                 else {}
             )
             possible_matches = [
@@ -569,6 +572,7 @@ class AssetLocationReconciliationService:
             "decision_certainty": decision_certainty,
             "identity": {
                 "schema_ready": bool(schema.get("schema_ready")),
+                "lookup_ready": bool(schema.get("lookup_ready")),
                 "migration_required": bool(schema.get("migration_required")),
                 "file_id": selected_file_id,
                 "asset_id": selected_asset_id,

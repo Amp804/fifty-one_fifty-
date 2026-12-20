@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>fifty_one_fifty · Library</title><link rel="stylesheet" href="/studio/assets/studio.css"><script src="/studio/assets/studio_drafts.js" defer></script><script src="/studio/assets/countries.js" defer></script><script src="/studio/assets/studio_search.js" defer></script><script src="/studio/assets/studio.js" defer></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>fifty_one_fifty · Library</title><link rel="stylesheet" href="/studio/assets/studio.css"><script src="/studio/assets/studio_drafts.js" defer></script><script src="/studio/assets/countries.js" defer></script><script src="/studio/assets/studio_search.js" defer></script><script src="/studio/assets/studio_scans.js" defer></script><script src="/studio/assets/studio.js" defer></script></head>
 <body>
 <section id="studio-start" aria-labelledby="start-title" style="max-width:34rem;margin:12vh auto;padding:2rem;background:#202628;color:#e8edeb;border-radius:12px;font:16px/1.55 'Segoe UI',sans-serif;color-scheme:dark">
   <h1 id="start-title">Open your local Studio</h1>
@@ -19,6 +19,7 @@
       <button data-view="datasets"><span>▤</span>Datasets</button>
       <button data-view="tags"><span>⌑</span>Tags &amp; Attributes</button>
       <button data-view="suggestions"><span>✧</span>Suggestions</button>
+      <button id="library-management-toggle" type="button" aria-expanded="false" aria-controls="library-management"><span aria-hidden="true">▱</span>Library Management</button>
     </nav>
     <div class="sidebar-bottom"><span class="status-dot"></span><strong>Local workspace</strong><p>Read-only browsing<br>Original files stay in your library.</p><span id="profile-badge" class="badge">Connecting…</span></div>
   </aside>
@@ -110,6 +111,49 @@
     </div>
   </main>
 </div>
+<aside id="library-management" aria-labelledby="library-management-heading" hidden>
+  <div class="inspector-heading">
+    <h2 id="library-management-heading">Library Management</h2>
+    <button type="button" id="close-library-management" aria-label="Close Library Management">✕</button>
+  </div>
+  <p>Scan and review changes to registered file locations.</p>
+  <button type="button" class="primary" id="scan-full">Scan for changes</button>
+  <details id="scan-scope">
+    <summary>Scan selected folder</summary>
+    <label>Root<select id="scan-root"><option value="">Choose a configured root</option></select></label>
+    <label>Folder<input id="scan-folder" maxlength="1000" placeholder="Root-relative folder (optional)"></label>
+    <details><summary>Advanced options</summary>
+      <label class="inline-check"><input type="checkbox" id="scan-recursive" checked>Include subfolders</label>
+    </details>
+    <button type="button" id="scan-selected" disabled>Scan folder</button>
+  </details>
+  <section id="scan-status" hidden aria-label="Scan progress">
+    <h3 id="scan-status-text" role="status"></h3>
+    <p id="scan-status-scope"></p>
+    <progress id="scan-progress" aria-label="Scan progress"></progress>
+    <p id="scan-progress-details"></p>
+    <button type="button" id="scan-cancel" hidden>Cancel scan</button>
+  </section>
+  <p id="scan-message" role="status"></p>
+  <section id="scan-review" hidden>
+    <h3>Review scan results</h3>
+    <p id="scan-coverage"></p>
+    <details id="scan-root-coverage" hidden><summary>Root coverage</summary><div id="scan-root-coverage-list"></div></details>
+    <label>Classification<select id="scan-classification"><option value="">All classifications</option></select></label>
+    <div class="scan-preview-actions">
+      <small id="scan-selection-count">0 of 20 selected for preview</small>
+      <button type="button" id="scan-preview" disabled>Preview reconciliation</button>
+    </div>
+    <section id="scan-preview-output" aria-live="polite" hidden></section>
+    <div id="scan-results" aria-busy="false"></div>
+    <div class="scan-pagination">
+      <button type="button" id="scan-previous" disabled>← Previous</button>
+      <span id="scan-page" aria-live="polite"></span>
+      <button type="button" id="scan-next" disabled>Next →</button>
+    </div>
+  </section>
+</aside>
+
 <aside id="inspector" aria-label="Photo inspector" hidden>
   <div class="inspector-heading"><span class="eyebrow">PHOTO DETAILS</span><button id="close-inspector" aria-label="Close photo inspector">✕</button></div>
   <div id="inspector-content"></div>

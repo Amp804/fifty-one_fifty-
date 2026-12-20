@@ -18,6 +18,7 @@ const StudioSearch=(()=>{
     return inventoryPromise;
   }
   function openDropdown(groupId) {
+    StudioScans.dismiss();
     const panel = $('#search-dropdown');
     if (panel.hidden) {
       for (const menu of document.querySelectorAll('.browse-controls > details[open], #ai-tools[open]')) {

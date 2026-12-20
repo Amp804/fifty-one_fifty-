@@ -17,6 +17,7 @@ from typing import Any, Mapping
 
 from library_manager.guarded_operation_checkpoint import (
     inspect_guarded_operation_checkpoint_schema_connection,
+    inspect_guarded_operation_checkpoint_lookup_connection,
 )
 
 
@@ -254,10 +255,12 @@ def _schema_rows(conn: sqlite3.Connection) -> dict[str, tuple[str, str, str | No
 
 def inspect_file_location_namespace_generation_connection(
     conn: sqlite3.Connection,
+    *, lookup_only: bool = False,
 ) -> dict[str, Any]:
     """Strictly inspect the additive generation foundation without mutation."""
 
-    checkpoint = inspect_guarded_operation_checkpoint_schema_connection(conn)
+    checkpoint = (inspect_guarded_operation_checkpoint_lookup_connection(conn)
+                  if lookup_only else inspect_guarded_operation_checkpoint_schema_connection(conn))
     observed = _schema_rows(conn)
     expected: dict[str, tuple[str, str, str]] = {
         FILE_LOCATION_NAMESPACE_STATE_TABLE: ("table", FILE_LOCATION_NAMESPACE_STATE_TABLE, STATE_TABLE_SQL),

@@ -162,7 +162,7 @@ function viewChrome() {
   const draftOpen=state.view==='datasets' && Boolean(state.draftName);
   if(draftOpen) $('#title').textContent=state.draftName;
   $('#draft-navigation').hidden=!draftOpen;
-  document.querySelectorAll('nav button').forEach(b=>{ b.classList.toggle('active',b.dataset.view===state.view); b.setAttribute('aria-current',b.dataset.view===state.view?'page':'false'); });
+  document.querySelectorAll('nav button[data-view]').forEach(b=>{ b.classList.toggle('active',b.dataset.view===state.view); b.setAttribute('aria-current',b.dataset.view===state.view?'page':'false'); });
   const browsing=['photos','tags'].includes(state.view), people=state.view==='people';
   $('#filters').hidden=!browsing && !people;
   if(!browsing) StudioSearch.dismissDropdown();
@@ -505,6 +505,7 @@ async function openInspector(id, focus=true) {
 function closeInspector() { detailController?.abort(); state.inspectorOpen=false; persist(); $('#inspector').hidden=true; if(lastFocus?.isConnected) lastFocus.focus({preventScroll:true}); }
 function navigate(view, reset=false) {
   StudioSearch.dismissDropdown();
+  StudioScans.dismiss();
   pageState[state.view]={offset:state.offset,scroll:$('#gallery-scroll').scrollTop,selected:state.selected,inspectorOpen:state.inspectorOpen};
   detailController?.abort(); $('#inspector').hidden=true;
   state.view=view;
@@ -535,12 +536,14 @@ $('#refresh').onclick=()=>{caps=null;load();}; $('#retry').onclick=()=>load();
 $('#close-inspector').onclick=closeInspector;
 document.addEventListener('keydown',e=>{
   if(e.key!=='Escape') return;
+  if(StudioScans.dismiss(true)) { e.preventDefault(); return; }
   if(StudioSearch.dismissDropdown(true)) { e.preventDefault(); return; }
   if(!$('#inspector').hidden) closeInspector();
   for(const menu of document.querySelectorAll('.browse-controls > details[open], #ai-tools[open]')){menu.open=false;$('summary',menu).focus();}
 });
 window.addEventListener('pagehide',()=>{state.scroll=$('#gallery-scroll').scrollTop;persist();});
 StudioSearch.init();
+StudioScans.init();
 $('#studio-start').hidden=true;
 $('.workspace').hidden=false;
 restoreForm(); load(true);
