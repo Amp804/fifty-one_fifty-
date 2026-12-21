@@ -49,3 +49,53 @@ People endpoints remain available and continue using their existing contract.
 A production migration would need separate schema compatibility review,
 identity reconciliation, verified backup, a reviewed migration and rollback
 plan, and explicit authorization. This fixture migration is not that plan.
+
+## Reviewed image associations
+
+After the person migration, `POST /studio/people-associations/migrate?profile=fixture`
+adds fixture-only association metadata, indexes and operation history. Existing
+`file_identity_links` remain in place. Confirmed links use the existing
+`source=manual, link_type=manual_confirmed` contract used by Studio; suggested
+and rejected links use distinct `manual_suggested` and `manual_rejected` types.
+Unrelated evidence links are not edited. Historical links may lack creation
+timestamps or association UUIDs because those facts cannot be reconstructed.
+
+Send `POST /studio/people-associations/preview?profile=fixture` a JSON selection:
+
+```json
+{"image_uuids":["<image-uuid>"],"person_uuids":["<person-uuid>"],
+ "action":"assign","status":"confirmed","replace":false,"faces":[]}
+```
+
+`action` may be `assign` or `remove`; `status` is `confirmed`, `suggested` or
+`rejected` for assignment and null for removal. The preview reports selected
+images and people, new and existing pairs, conflicts, malformed UUIDs and missing records.
+Changing an existing status or selected face needs `replace: true`; suggestions
+are never silently confirmed. To apply, POST `/studio/people-associations/apply`
+with `{"selection": <the same selection>, "preview_digest": "<digest>"}` and
+`profile=fixture`. The service recomputes the preview under its writer lock;
+changed names, links or pair history invalidate it. Missing records and
+conflicts block the entire transaction. The digest binds the review to current
+state; it is not an authentication credential.
+
+For an optional detection link, `faces` accepts entries of the form
+`{"image_uuid":"...","person_uuid":"...","region_id":123}`. The existing
+`image_regions` row must belong to that image and have a face region type.
+At most one face region per person-image pair is represented in this phase;
+a linked region cannot yet be cleared independently of the association.
+An image association does not require any face record and does not imply that
+other faces belong to the person.
+
+`GET /studio/people-associations/images/{image_uuid}/people` lists manual
+association statuses. `GET /studio/people-associations/people/{person_uuid}/images`
+accepts `status`, `offset`, and `limit` and returns a confirmed image count.
+Both are paginated. `GET /studio/people-associations/operations/{operation_id}`
+returns the reviewed request and before/after history. `POST` to its `/reverse`
+subpath compensates the operation only if every affected pair still matches and
+has no later operation. Reversal is itself recorded. A no-op review is recorded
+and conservatively blocks reversal of older overlapping operations.
+
+Each operation is limited to 200 images, 20 people and 1,000 image-person pairs.
+Duplicate existing manual links are reported as conflicts rather than merged.
+The identity and file-operation fixture safeguards still apply; no physical
+file action, production write or production migration is enabled.

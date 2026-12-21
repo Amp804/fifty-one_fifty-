@@ -22,6 +22,7 @@ from library_manager.studio import StudioRepository, StudioUnavailable
 from .deps import get_db
 from .envelope import envelope
 from .studio_people import router as people_edit_router
+from .studio_people_associations import router as people_association_router
 from .studio_scans import router as library_scan_router
 from .studio_file_operations import router as file_operations_router
 from library_manager import studio_search as search, studio_inference as inference
@@ -40,6 +41,7 @@ def local_request(request: Request) -> None:
 
 router = APIRouter(prefix='/studio', tags=['studio'], dependencies=[Depends(local_request)])
 router.include_router(people_edit_router)
+router.include_router(people_association_router)
 router.include_router(library_scan_router)
 router.include_router(file_operations_router)
 STATIC = Path(__file__).resolve().parents[1] / 'studio_web'
