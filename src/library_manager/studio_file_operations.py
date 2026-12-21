@@ -97,9 +97,9 @@ def _directory_identity(path: Path) -> dict[str, int]:
     return {"device": int(details.st_dev), "inode": int(details.st_ino)}
 
 
-def fixture_context(profile: str, *, known: FixtureContext | None = None) -> FixtureContext:
+def fixture_context(profile: str, *, known: FixtureContext | None = None, enable_variable: str = "STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS") -> FixtureContext:
     """A fixture profile by itself never authorizes physical or catalog writes."""
-    if profile != "fixture" or os.environ.get("STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS") != "1":
+    if profile != "fixture" or os.environ.get(enable_variable) != "1":
         raise FixtureOperationsUnavailable("Managed file operations require an explicitly enabled synthetic fixture.")
     try:
         root_text = os.environ.get("STUDIO_FIXTURE_OPERATIONS_ROOT")
