@@ -157,6 +157,24 @@ class ManagedOperationApiTests(unittest.TestCase):
         self.assertEqual(scan["summary"]["counts"]["unchanged"], 12)
         self.assertEqual(scan["summary"]["counts"]["missing"], 0)
 
+    def test_history_fallback_survives_multiple_moves(self):
+        before = self.row(5)
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.execute("UPDATE files SET original_filename=NULL WHERE file_id=?", (5,))
+            conn.commit()
+        first = self.preview(file_ids=[5], action="rename", rename_mode="uuid")
+        self.assertEqual(first["status"], "ready", first)
+        self.apply(first)
+        self.assertEqual(self.wait(first["operation_id"])["status"], "complete")
+        second = self.preview(file_ids=[5], action="move", destination_root_id="demo_destination", folder="people/example")
+        self.assertEqual(second["status"], "ready", second)
+        self.assertEqual(second["moves"][0]["original_filename"], before["filename"])
+        self.apply(second)
+        self.assertEqual(self.wait(second["operation_id"])["status"], "complete")
+        history = self.data("GET", "/history?file_id=5")
+        self.assertEqual(history["original_filename"], before["filename"])
+        self.assertEqual(len(history["items"]), 2)
+        self.assertTrue(all(item["verification_status"] == "verified_committed" for item in history["items"]))
     def test_uuid_and_batch_rename_and_history(self):
         before = self.protected()
         old = self.row(5)

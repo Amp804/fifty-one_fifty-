@@ -255,14 +255,23 @@ def plan_moves(context: FixtureContext, operation_id: str, request: dict) -> dic
         has_hashes = connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='asset_hashes'"
         ).fetchone() is not None
+        file_columns = {row["name"] for row in connection.execute("PRAGMA table_info(files)").fetchall()}
+        original_column = "f.original_filename" if "original_filename" in file_columns else "NULL"
         ordered_ids = sorted(ids)
         for offset in range(0, len(ordered_ids), 400):
             chunk = ordered_ids[offset:offset + 400]
             placeholders = ",".join("?" for _ in chunk)
             rows = connection.execute(
-                "SELECT ai.file_id,ai.asset_id,f.path,f.filename FROM asset_identities ai "
-                "JOIN files f ON f.file_id=ai.file_id WHERE f.file_id IN (" + placeholders + ")",
-                chunk,
+                "SELECT ai.file_id,ai.asset_id,f.path,f.filename, " + original_column + " AS original_filename, "
+                "CASE WHEN " + original_column + " IS NULL OR " + original_column + "='' THEN "
+                "(SELECT p.prepared_payload FROM guarded_operation_checkpoints p "
+                "JOIN guarded_operations o ON p.operation_id=o.operation_id "
+                "WHERE p.checkpoint_type='prepared' AND o.operation_kind=? "
+                "AND p.range_start_file_id=f.file_id AND p.range_end_file_id=f.file_id "
+                "ORDER BY p.recorded_at,p.sequence_number LIMIT 1) END AS original_payload "
+                "FROM asset_identities ai JOIN files f ON f.file_id=ai.file_id "
+                "WHERE f.file_id IN (" + placeholders + ")",
+                [MOVE_OPERATION_KIND, *chunk],
             ).fetchall()
             identities.update({row["file_id"]: dict(row) for row in rows})
             if has_hashes:
@@ -273,6 +282,35 @@ def plan_moves(context: FixtureContext, operation_id: str, request: dict) -> dic
                 ).fetchall()
                 for row in rows:
                     authoritative_hashes.setdefault(row["file_id"], []).append(row["content_hash"])
+    candidate_paths = {}
+    for index, fid in enumerate(sorted(ids), 1):
+        source = locations.locations.get(fid)
+        row = identities.get(fid)
+        if source is None or row is None:
+            continue
+        try:
+            uid = validate_asset_id(row["asset_id"])
+            destination_id = root_id if action == "move" else source.logical_root_id
+            parent = folder if action == "move" else str(PureWindowsPath(source.canonical_relative_path).parent)
+            parent = "" if parent == "." else parent
+            name = _filename(PureWindowsPath(source.canonical_relative_path).name, uid, request, index)
+            relative = canonicalize_relative_path(str(PureWindowsPath(parent) / name)).canonical_path
+            candidate_paths[fid] = str(join_root_relative(context.roots[destination_id], relative))
+        except (KeyError, OSError, RuntimeError, ValueError):
+            continue
+    destination_owners = {}
+    unique_paths = list(dict.fromkeys(candidate_paths.values()))
+    with db.read_snapshot() as connection:
+        for offset in range(0, len(unique_paths), 400):
+            chunk = unique_paths[offset:offset + 400]
+            values = ",".join("(?)" for _ in chunk)
+            rows = connection.execute(
+                "WITH candidates(path) AS (VALUES " + values + ") "
+                "SELECT path,(SELECT file_id FROM files WHERE files.path=candidates.path LIMIT 1) AS owner "
+                "FROM candidates", chunk,
+            ).fetchall()
+            destination_owners.update({row["path"]: row["owner"] for row in rows})
+    resolved_destination_roots = {}
     destinations, source_keys = set(), set()
     for index, fid in enumerate(sorted(ids), 1):
         try:
@@ -310,10 +348,13 @@ def plan_moves(context: FixtureContext, operation_id: str, request: dict) -> dic
                 raise ValueError("The proposed destination is the current location.")
             if key in destinations or not _destination_absent(destination):
                 raise ValueError("Destination filename collision.")
-            compat_owner = db.fetch_one("SELECT file_id FROM files WHERE path=?", (str(destination),))
-            if compat_owner and compat_owner["file_id"] != fid:
+            compat_owner = destination_owners.get(str(destination))
+            if compat_owner is not None and compat_owner != fid:
                 raise ValueError("The proposed destination is already registered.")
-            resolution = roots.resolve(dest_root_id, require_database=True, require_enabled=True)
+            resolution = resolved_destination_roots.get(dest_root_id)
+            if resolution is None:
+                resolution = roots.resolve(dest_root_id, require_database=True, require_enabled=True)
+                resolved_destination_roots[dest_root_id] = resolution
             collisions.append((fid, resolution.database_root_name, canonicalize_relative_path(relative).identity_key))
             destinations.add(key)
             source_keys.add(canonical_absolute_path_key(source.path))
@@ -322,7 +363,9 @@ def plan_moves(context: FixtureContext, operation_id: str, request: dict) -> dic
                     "old_stored_path": str(row["path"]), "source_identity": _stat_evidence(details),
                     "content_sha256": sha, "size_bytes": details.st_size,
                     "destination_root_id": dest_root_id, "destination_relative_path": relative,
-                    "original_filename": _stored_original(db, fid, PureWindowsPath(source.canonical_relative_path).name)})
+                    "original_filename": (str(row["original_filename"]) if row["original_filename"] else
+                        PureWindowsPath(parse_prepared_move(row["original_payload"])["source"]["relative_path"]).name
+                        if row["original_payload"] is not None else PureWindowsPath(source.canonical_relative_path).name)})
         except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
             blocked.append({"file_id": fid, "reason": str(exc)})
     if source_keys & destinations:
@@ -687,14 +730,24 @@ def file_history(context: FixtureContext, file_id: int) -> dict:
         "o.operation_kind=? AND p.range_start_file_id=? AND p.range_end_file_id=? ORDER BY p.recorded_at,p.sequence_number",
         (MOVE_OPERATION_KIND, file_id, file_id),
     )
+    stage_records = {}
+    with db.read_snapshot() as connection:
+        for offset in range(0, len(rows), 300):
+            chunk = rows[offset:offset + 300]
+            predicates = " OR ".join("(operation_id=? AND batch_number=?)" for _ in chunk)
+            parameters = [value for row in chunk for value in (row["operation_id"], row["batch_number"])]
+            for stage in connection.execute(
+                "SELECT operation_id,batch_number,checkpoint_type,recorded_at "
+                "FROM guarded_operation_checkpoints WHERE " + predicates, parameters
+            ).fetchall():
+                key = (stage["operation_id"], stage["batch_number"])
+                stage_records.setdefault(key, {})[stage["checkpoint_type"]] = stage["recorded_at"]
     items = []
     for row in rows:
         ledger = _ledger(context, row["operation_id"])
         move = parse_prepared_move(row["prepared_payload"])
         src, dst = move["source"], move["destination"]
-        stages = {r["checkpoint_type"]: r["recorded_at"] for r in db.fetch_all(
-            "SELECT checkpoint_type,recorded_at FROM guarded_operation_checkpoints WHERE operation_id=? AND batch_number=?",
-            (row["operation_id"], row["batch_number"]))}
+        stages = stage_records.get((row["operation_id"], row["batch_number"]), {})
         committed = "committed" in stages
         mapping = "mapping_applied" in stages
         if src["logical_root_id"] == dst["logical_root_id"] and PureWindowsPath(src["relative_path"]).parent == PureWindowsPath(dst["relative_path"]).parent:
