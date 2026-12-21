@@ -100,6 +100,27 @@ class ManagedOperationApiTests(unittest.TestCase):
             self.assertFalse(self.data("GET", "/capabilities")["enabled"])
             self.data("POST", "/preview", request, code=403)
 
+    def test_batch_preview_retains_valid_entries_and_blocks_unknown_file(self):
+        plan = self.preview(file_ids=[5, 999999], action="move",
+                            destination_root_id="demo_destination", folder="people/example")
+        self.assertEqual(plan["status"], "blocked")
+        self.assertEqual([row["file_id"] for row in plan["moves"]], [5])
+        self.assertEqual([row["file_id"] for row in plan["blocked"]], [999999])
+        self.assertIn("999999", plan["blocked"][0]["reason"])
+    def test_batch_preview_rejects_mismatched_authoritative_hash(self):
+        with closing(sqlite3.connect(self.db)) as conn:
+            changed = conn.execute(
+                "UPDATE asset_hashes SET content_hash=? WHERE file_id=? AND hash_algorithm='sha256'",
+                ("0" * 64, 5),
+            ).rowcount
+            self.assertGreater(changed, 0)
+            conn.commit()
+        plan = self.preview(file_ids=[5, 6], action="move",
+                            destination_root_id="demo_destination", folder="people/example")
+        self.assertEqual(plan["status"], "blocked")
+        self.assertEqual([row["file_id"] for row in plan["moves"]], [6])
+        self.assertEqual([row["file_id"] for row in plan["blocked"]], [5])
+        self.assertIn("authoritative hash", plan["blocked"][0]["reason"])
     def test_multiple_move_new_folders_preserve_protected_rows_and_scanner(self):
         before = self.protected()
         old = {fid: self.row(fid) for fid in (5, 6)}

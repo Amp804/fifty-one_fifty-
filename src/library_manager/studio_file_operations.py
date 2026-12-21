@@ -248,11 +248,38 @@ def plan_moves(context: FixtureContext, operation_id: str, request: dict) -> dic
     roots = LibraryRootResolver(db, context.config)
     folder = canonicalize_relative_path(request["folder"]).canonical_path if request.get("folder") else ""
     moves, folders, blocked, collisions = [], {}, [], []
+    locations = resolver.resolve_file_ids_with_errors(sorted(ids))
+    identities = {}
+    authoritative_hashes = {}
+    with db.read_snapshot() as connection:
+        has_hashes = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='asset_hashes'"
+        ).fetchone() is not None
+        ordered_ids = sorted(ids)
+        for offset in range(0, len(ordered_ids), 400):
+            chunk = ordered_ids[offset:offset + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = connection.execute(
+                "SELECT ai.file_id,ai.asset_id,f.path,f.filename FROM asset_identities ai "
+                "JOIN files f ON f.file_id=ai.file_id WHERE f.file_id IN (" + placeholders + ")",
+                chunk,
+            ).fetchall()
+            identities.update({row["file_id"]: dict(row) for row in rows})
+            if has_hashes:
+                rows = connection.execute(
+                    "SELECT file_id,content_hash FROM asset_hashes WHERE hash_algorithm='sha256' "
+                    "AND status IN ('ok','ready','verified') AND file_id IN (" + placeholders + ")",
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    authoritative_hashes.setdefault(row["file_id"], []).append(row["content_hash"])
     destinations, source_keys = set(), set()
     for index, fid in enumerate(sorted(ids), 1):
         try:
-            source = resolver.resolve_file_id(fid)
-            row = db.fetch_one("SELECT ai.asset_id,f.path,f.filename FROM asset_identities ai JOIN files f ON f.file_id=ai.file_id WHERE f.file_id=?", (fid,))
+            if fid in locations.errors:
+                raise locations.errors[fid]
+            source = locations.locations[fid]
+            row = identities.get(fid)
             if row is None:
                 raise ValueError("File has no authoritative registered UUID.")
             uid = validate_asset_id(row["asset_id"])
@@ -266,10 +293,9 @@ def plan_moves(context: FixtureContext, operation_id: str, request: dict) -> dic
                 sha = _sha256_verified(verified)
             if _stat_evidence(filesystem_io_path(source.path).lstat()) != _stat_evidence(details):
                 raise ValueError("The source changed during preview.")
-            if db.table_exists("asset_hashes"):
-                hashes = db.fetch_all("SELECT content_hash FROM asset_hashes WHERE file_id=? AND hash_algorithm='sha256' AND status IN ('ok','ready','verified')", (fid,))
-                if hashes and any(not isinstance(item["content_hash"], str) or item["content_hash"].lower() != sha for item in hashes):
-                    raise ValueError("Current source bytes differ from authoritative hash evidence. Review the modified file first.")
+            hashes = authoritative_hashes.get(fid, [])
+            if hashes and any(not isinstance(item, str) or item.lower() != sha for item in hashes):
+                raise ValueError("Current source bytes differ from authoritative hash evidence. Review the modified file first.")
             dest_root_id = root_id if action == "move" else source.logical_root_id
             dest_root = context.roots[dest_root_id]
             parent = folder if action == "move" else str(PureWindowsPath(source.canonical_relative_path).parent)
