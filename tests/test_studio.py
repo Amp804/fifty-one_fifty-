@@ -89,6 +89,17 @@ class StudioTests(unittest.TestCase):
         self.assertTrue(all(p['photo_count']>0 for p in people))
         self.assertEqual(self.repo.browse(person='alex_demo',person_id=2)['items'],[])
 
+    def test_unnamed_person_is_visible_without_a_search(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'profiles.sqlite'
+            path.write_bytes(self.config.database.fixture_path.read_bytes())
+            with closing(sqlite3.connect(path)) as conn:
+                conn.execute("INSERT INTO identities(identity_id, identity_type, canonical_label) VALUES (4, 'person', NULL)")
+                conn.commit()
+            repo = StudioRepository(ReadOnlySQLite(path), self.config)
+            self.assertIn(4, [row['identity_id'] for row in repo.people()['items']])
+            self.assertNotIn(4, [row['identity_id'] for row in repo.people(q='Demo')['items']])
+
     def test_unassigned_does_not_promote_folder_evidence(self):
         rows=self.repo.browse(assignment='unassigned')['items']
         self.assertTrue(all(r['file_id']%3==0 for r in rows))

@@ -160,7 +160,7 @@ class StudioRepository:
         if person_id is not None and not query:
             return 'i.identity_id=?', [person_id]
         pattern = '%' + literal_like(query) + '%'
-        clause = "i.canonical_label LIKE ? ESCAPE '!' COLLATE NOCASE"
+        clause = "COALESCE(i.canonical_label, '') LIKE ? ESCAPE '!' COLLATE NOCASE"
         values = [pattern]
         if caps['aliases']:
             clause += " OR EXISTS (SELECT 1 FROM identity_aliases a WHERE a.identity_id=i.identity_id AND a.alias_text LIKE ? ESCAPE '!' COLLATE NOCASE)"
