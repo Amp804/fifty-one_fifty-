@@ -141,7 +141,7 @@ for(const [key,label] of Object.entries(fieldLabels)) {
 function renderPerson(row) {
   const card=element('article',undefined,'photo-card people-card');
   const portrait=element('button',undefined,'portrait-open');
-  portrait.setAttribute('aria-label','Open photos of ' + row.canonical_label);
+  portrait.setAttribute('aria-label','Open photos of ' + (row.canonical_label || 'Unnamed person'));
   portrait.onclick=()=>{
     state.personId=row.identity_id; state.personName=row.canonical_label; resetPhotoFilters(); navigate('photos',true);
   };
@@ -150,9 +150,7 @@ function renderPerson(row) {
     const img=element('img'); img.src=media(row.representative_file_id,256,row.use_face_crop); img.alt='Representative photo'; img.loading='lazy'; fallback.hidden=true; imageError(img,fallback); portrait.append(img);
   }
   portrait.append(fallback);card.append(portrait,element('h3',row.canonical_label || 'Unnamed person'));
-  card.append(element('p',`${row.photo_count} manually assigned photos · Person #${row.identity_id}`));
-  card.append(element('p',row.aliases.map(a=>a.alias_text).join(' · ') || 'No stored aliases'));
-  const button=element('button','View photos →'); button.onclick=portrait.onclick; card.append(button);
+  card.append(element('p',`${row.photo_count} confirmed photo${row.photo_count === 1 ? '' : 's'}`));
   return card;
 }
 function viewChrome() {
