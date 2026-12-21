@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>fifty_one_fifty · Library</title><link rel="stylesheet" href="/studio/assets/studio.css"><script src="/studio/assets/studio_drafts.js" defer></script><script src="/studio/assets/countries.js" defer></script><script src="/studio/assets/studio_search.js" defer></script><script src="/studio/assets/studio_scans.js" defer></script><script src="/studio/assets/studio_moves.js" defer></script><script src="/studio/assets/studio.js" defer></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>fifty_one_fifty · Library</title><link rel="stylesheet" href="/studio/assets/studio.css"><script src="/studio/assets/studio_drafts.js" defer></script><script src="/studio/assets/countries.js" defer></script><script src="/studio/assets/studio_search.js" defer></script><script src="/studio/assets/studio_scans.js" defer></script><script src="/studio/assets/studio_moves.js" defer></script><script src="/studio/assets/studio_people_editor.js" defer></script><script src="/studio/assets/studio.js" defer></script></head>
 <body>
 <section id="studio-start" aria-labelledby="start-title" style="max-width:34rem;margin:12vh auto;padding:2rem;background:#202628;color:#e8edeb;border-radius:12px;font:16px/1.55 'Segoe UI',sans-serif;color-scheme:dark">
   <h1 id="start-title">Open your local Studio</h1>
@@ -90,7 +90,7 @@
     </form>
     <div id="gallery-scroll" role="region" aria-label="Gallery workspace" tabindex="0">
     <div id="view-note" class="view-note" hidden></div>
-    <div id="draft-navigation" hidden><button type="button" class="text-button" id="all-drafts">← Dataset drafts</button></div>
+    <button type="button" id="people-create" hidden>Create person</button><div id="draft-navigation" hidden><button type="button" class="text-button" id="all-drafts">← Dataset drafts</button></div>
     <div class="collection-bar"><div><span class="status-dot"></span><span id="result-count" aria-live="polite">Connecting to your library…</span><button id="clear-person" hidden class="text-button">← All photos</button></div><div class="view-options"><label class="thumbnail-label">Thumbnail size<input id="thumbnail-size" type="range" min="180" max="340" value="240" step="20"></label><label>Sort<select id="sort" form="filters" name="sort"><option value="file_id">File ID</option><option value="filename">Filename</option><option value="tags">Tags</option><option value="person">Person</option><option value="date_added">Date added (first seen)</option></select></label><button id="direction" aria-label="Reverse sort order">↑</button></div></div>
     <div class="browse-controls">
       <div class="selection-tools"><span id="selection-count" aria-live="polite">0 selected</span><button id="select-page" type="button">Select page</button><button id="clear-selection" type="button">Clear selection</button><details id="ai-tools"><summary>AI tools</summary><div class="menu-panel"><strong>Selected files</strong><p id="ai-selection-note">Select one or more files.</p><button disabled>Run existing AI tool · adapter needed</button><button disabled>Use Search by for face similarity</button><button disabled>Body-region compatibility · planned</button><p>No AI job runs from this menu yet.</p></div></details></div>
@@ -192,6 +192,19 @@
   </section>
 </aside>
 
+<aside id="people-editor" aria-labelledby="people-editor-title" hidden>
+  <div class="inspector-heading"><h2 id="people-editor-title">Person</h2><button id="people-editor-close" type="button" aria-label="Close person editor">✕</button></div>
+  <form id="people-editor-form">
+    <label>Display name<input id="people-name" maxlength="500" autocomplete="off" placeholder="Unnamed person"></label>
+    <label>Notes<textarea id="people-notes" maxlength="10000" rows="4"></textarea></label>
+    <label class="inline-check"><input id="people-favorite" type="checkbox">Favorite</label>
+    <label class="inline-check"><input id="people-pinned" type="checkbox">Pinned</label>
+    <fieldset><legend>Aliases</legend><div id="people-alias-list"></div><label>New alias<input id="people-alias-input" maxlength="500"></label><button id="people-alias-add" type="button">Add alias</button></fieldset>
+    <details id="people-technical" hidden><summary>Details</summary><p>Person UUID: <span id="people-uuid"></span></p><button type="button" id="people-copy-uuid">Copy UUID</button></details>
+    <p id="people-editor-message" role="status" aria-live="polite"></p>
+    <button type="submit" id="people-save" class="primary">Save</button><button type="button" id="people-cancel">Cancel</button>
+  </form>
+</aside>
 <aside id="inspector" aria-label="Photo inspector" hidden>
   <div class="inspector-heading"><span class="eyebrow">PHOTO DETAILS</span><button id="close-inspector" aria-label="Close photo inspector">✕</button></div>
   <div id="inspector-content"></div>

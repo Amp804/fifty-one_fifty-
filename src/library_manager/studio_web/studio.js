@@ -151,6 +151,7 @@ function renderPerson(row) {
   }
   portrait.append(fallback);card.append(portrait,element('h3',row.canonical_label || 'Unnamed person'));
   card.append(element('p',`${row.photo_count} confirmed photo${row.photo_count === 1 ? '' : 's'}`));
+  if(StudioPeopleEditor.available() && row.person_uuid) {const edit=element('button','Edit profile');edit.type='button';edit.onclick=()=>StudioPeopleEditor.open(row.person_uuid);card.append(edit);}
   return card;
 }
 function viewChrome() {
@@ -163,6 +164,7 @@ function viewChrome() {
   $('#draft-navigation').hidden=!draftOpen;
   document.querySelectorAll('nav button[data-view]').forEach(b=>{ b.classList.toggle('active',b.dataset.view===state.view); b.setAttribute('aria-current',b.dataset.view===state.view?'page':'false'); });
   const browsing=['photos','tags'].includes(state.view), people=state.view==='people';
+  $('#people-create').hidden=!(people && StudioPeopleEditor.available());
   $('#filters').hidden=!browsing && !people;
   if(!browsing) StudioSearch.dismissDropdown();
   $('#filter-toggle').hidden=!browsing;
@@ -542,6 +544,7 @@ document.addEventListener('keydown',e=>{
   for(const menu of document.querySelectorAll('.browse-controls > details[open], #ai-tools[open]')){menu.open=false;$('summary',menu).focus();}
 });
 window.addEventListener('pagehide',()=>{state.scroll=$('#gallery-scroll').scrollTop;persist();});
+StudioPeopleEditor.init(profile,()=>load()).then(enabled=>{if(enabled){$('.header-right .badge').textContent='FIXTURE EDITING';$('.sidebar-bottom p').textContent='Fixture editing enabled. Original files stay in your library.';}if(state.view==='people')load();});
 StudioSearch.init();
 StudioScans.init();
 StudioMoves.init();

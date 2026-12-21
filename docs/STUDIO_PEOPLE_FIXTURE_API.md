@@ -99,3 +99,15 @@ Each operation is limited to 200 images, 20 people and 1,000 image-person pairs.
 Duplicate existing manual links are reported as conflicts rather than merged.
 The identity and file-operation fixture safeguards still apply; no physical
 file action, production write or production migration is enabled.
+
+## Studio editor launcher
+
+Run `tools\launch_people_fixture.bat` from this checkout, then open the URL
+printed by the launcher. It creates `people_editor_demo` in the designated run
+directory only when absent, and reopens that fixture on later runs. It does not
+reset existing edits or enable fixture file operations. The People gallery
+shows Create person and Edit profile only when the fixture editor is enabled.
+
+Profile fields and aliases are saved through separate API requests. If one
+request fails, earlier successful changes remain saved; the editor reports this
+and allows a retry. Cancel discards changes still held in the editor.

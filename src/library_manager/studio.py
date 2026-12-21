@@ -181,7 +181,8 @@ class StudioRepository:
         if not caps['people']:
             raise StudioUnavailable('Person profiles are unavailable in this catalog.')
         clause, args = self._person_filter(q, None, caps)
-        rows = self.db.fetch_all(f'''SELECT i.identity_id, i.canonical_label FROM identities i
+        uuid_field = ', i.person_uuid' if 'person_uuid' in self.columns('identities') else ''
+        rows = self.db.fetch_all(f'''SELECT i.identity_id, i.canonical_label{uuid_field} FROM identities i
             WHERE {PERSON} AND ({clause}) ORDER BY i.canonical_label COLLATE NOCASE, i.identity_id LIMIT ? OFFSET ?''', [*args, limit+1, offset])
         more, rows = len(rows) > limit, rows[:limit]
         for row in rows:
