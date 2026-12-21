@@ -15,7 +15,7 @@ $env:LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE = '1'
 $env:STUDIO_FIXTURE_OPERATIONS_ROOT = $fixture
 $env:STUDIO_ENABLE_FIXTURE_PEOPLE = '1'
 $env:STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS = '0'
-& $Python -c "from library_manager.studio_people import migrate; migrate('fixture')"
+& $Python -c "from library_manager.studio_people import migrate; from library_manager.studio_people_associations import migrate as migrate_links; migrate('fixture'); migrate_links('fixture')"
 if ($LASTEXITCODE -ne 0) { throw 'The existing fixture could not be safely prepared; no reset was attempted.' }
 Write-Host "Open http://127.0.0.1:$Port/studio?profile=fixture"
 Write-Host "Fixture edits persist at $fixture. Press Ctrl+C to stop."

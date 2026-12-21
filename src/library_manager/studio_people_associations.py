@@ -258,7 +258,10 @@ def people_for_image(profile, image_uuid, offset, limit):
         found = conn.execute('SELECT file_id FROM asset_identities WHERE asset_id=?', (image_uuid,)).fetchone()
         if not found: raise KeyError('Image not found.')
         rows = conn.execute('''SELECT i.person_uuid,i.identity_id,i.canonical_label,l.link_type,l.source,
-            l.studio_association_uuid,l.studio_created_at,l.studio_updated_at,l.studio_face_region_id
+            l.studio_association_uuid,l.studio_created_at,l.studio_updated_at,l.studio_face_region_id,
+            (SELECT MIN(p.file_id) FROM file_identity_links p JOIN files pf ON pf.file_id=p.file_id
+             WHERE p.identity_id=i.identity_id AND lower(trim(p.source))='manual'
+               AND lower(trim(p.link_type))='manual_confirmed') AS representative_file_id
             FROM file_identity_links l JOIN identities i ON i.identity_id=l.identity_id
             WHERE l.file_id=? AND lower(trim(i.identity_type))='person' AND lower(trim(l.source))='manual'
               AND lower(trim(l.link_type)) IN ('manual_confirmed','manual_suggested','manual_rejected')

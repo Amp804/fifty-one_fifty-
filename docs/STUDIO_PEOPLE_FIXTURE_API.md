@@ -111,3 +111,20 @@ shows Create person and Edit profile only when the fixture editor is enabled.
 Profile fields and aliases are saved through separate API requests. If one
 request fails, earlier successful changes remain saved; the editor reports this
 and allows a retry. Cancel discards changes still held in the editor.
+
+## Studio assignment panel
+
+The fixture launcher prepares the association schema on startup. Select photos
+in the gallery and choose **Assign people**, or open a photo inspector and
+choose **Manage people**. Search names and aliases, select up to 20 people,
+then review the requested status or removal before confirming. A status change
+requires the explicit replacement checkbox. Existing states appear alongside
+people for a single selected photo; for multiple photos the preview reports
+aggregate existing and new counts. The panel keeps the photo selection when
+closed or while creating a person.
+
+An operation can be undone from the panel while it remains open. The API
+rejects stale previews or unsafe reversals; review again after a conflict.
+The panel supports at most 200 photos and 1,000 pairs per operation, and
+requires registered image UUIDs. These controls are available only when the
+fixture People editor is enabled.

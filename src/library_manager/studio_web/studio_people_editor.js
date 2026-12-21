@@ -1,7 +1,7 @@
 'use strict';
 const StudioPeopleEditor = (() => {
   const el = id => document.getElementById(id);
-  let profile, active = false, person = null, aliases = [], focusBefore = null, busy = false, refresh = () => {};
+  let profile, active = false, person = null, aliases = [], focusBefore = null, busy = false, refresh = () => {}, onDone = null;
   async function request(route, method='GET', body) {
     const response = await fetch(`/studio/people-edit${route}?profile=${encodeURIComponent(profile)}`, {
       method, cache:'no-store', headers:body === undefined ? {} : {'Content-Type':'application/json'},
@@ -21,13 +21,15 @@ const StudioPeopleEditor = (() => {
     });
     if (!aliases.length) {const text=document.createElement('p');text.textContent='No aliases yet.';list.append(text);}
   }
-  function close() {
+  function close(saved=null) {
     if(busy) return;
     el('people-editor').hidden=true;
-    if(focusBefore?.isConnected) focusBefore.focus({preventScroll:true});
+    const callback=onDone;onDone=null;
+    if(callback) callback(saved);
+    else if(focusBefore?.isConnected) focusBefore.focus({preventScroll:true});
   }
-  async function open(uuid=null) {
-    focusBefore=document.activeElement; person=null; aliases=[];
+  async function open(uuid=null, callback=null) {
+    onDone=callback; focusBefore=document.activeElement; person=null; aliases=[];
     el('people-editor').hidden=false; el('people-editor-title').textContent=uuid?'Edit person':'Create person';
     el('people-editor-message').textContent=uuid?'Loading…':''; el('people-editor-form').reset();
     el('people-technical').hidden=true;el('people-save').disabled=true;aliasList();el('people-editor-close').focus();
@@ -58,14 +60,14 @@ const StudioPeopleEditor = (() => {
         person=await request('/'+person.person_uuid+'/aliases','POST',{alias_text:alias.alias_text});
         const added=person.aliases.find(a=>!before.has(a.alias_id));if(added) alias.alias_id=added.alias_id;
       }
-      busy=false;close();refresh();
+      busy=false;const delegated=Boolean(onDone);close(person);if(!delegated) refresh();
     } catch(error) {
       el('people-editor-message').textContent=`${error.message} Some changes may already have been saved; retry or reopen this profile.`;
     } finally {busy=false;el('people-save').disabled=false;}
   }
   async function init(currentProfile, onRefresh) {
     profile=currentProfile;refresh=onRefresh;
-    el('people-create').onclick=()=>open();el('people-editor-close').onclick=close;el('people-cancel').onclick=close;
+    el('people-create').onclick=()=>open();el('people-editor-close').onclick=()=>close();el('people-cancel').onclick=()=>close();
     el('people-editor-form').onsubmit=save;
     el('people-alias-add').onclick=()=>{const input=el('people-alias-input'), value=input.value.trim();if(value){aliases.push({alias_text:value});input.value='';aliasList();input.focus();}};
     el('people-copy-uuid').onclick=async()=>{try{await navigator.clipboard.writeText(el('people-uuid').textContent);el('people-editor-message').textContent='UUID copied.';}catch{el('people-editor-message').textContent='Could not copy; select the UUID to copy it.';}};

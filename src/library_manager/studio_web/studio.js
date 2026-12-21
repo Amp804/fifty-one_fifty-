@@ -101,11 +101,21 @@ function updateSelection() {
   $('#selection-count').textContent=`${selectedFiles.size} selected`;
   $('#ai-selection-note').textContent=selectedFiles.size?`${selectedFiles.size} file${selectedFiles.size===1?'':'s'} selected across pages. Tool execution is unavailable until a controlled adapter is connected.`:'Select one or more files. Selection is retained across pages (up to 500).';
   $('#clear-selection').disabled=!selectedFiles.size;
+  $('#assign-people').hidden=!(selectedFiles.size && StudioPeopleEditor.available());
   $('#add-draft').disabled=!selectedFiles.size;
   $('#consolidation-preview').hidden=state.view!=='photos' || !state.personId;
   updateTagScope();
   StudioMoves.selectionChanged();
 }
+function openPeopleAssignment(refs) {
+  const wasInspector=state.inspectorOpen && state.selected;
+  if(wasInspector) $('#inspector').hidden=true;
+  StudioPeopleAssign.open(refs,changed=>{
+    if(changed){state.scroll=$('#gallery-scroll').scrollTop;load(true);}
+    else if(wasInspector)openInspector(state.selected,false);
+  });
+}
+$('#assign-people').onclick=()=>openPeopleAssignment([...selectedFiles.values()]);
 function renderActiveFilters() {
   const chips=$('#active-filters');
   const overflowWasOpen = Boolean(chips.querySelector('details[open]'));
@@ -466,10 +476,14 @@ async function openInspector(id, focus=true) {
     const origins=row.people.filter(p=>p.country_of_origin_code);
     for(const p of origins) people.append(element('p',p.canonical_label+' · country of origin '+p.country_of_origin_code));
     if(origins.length&&!row.people_truncated)people.append(safeLink('Download person-origin XMP','/studio/files/'+id+'/origin.xmp?profile='+profile));
-    people.append(element('p',row.people.map(p=>`${p.canonical_label} (#${p.identity_id})`).join(', ')||'No manual assignment'));
-    people.append(element('small','Only manual / manual_confirmed links to person profiles appear here. More than one person can be assigned.'));
-    people.append(element('p',`Aliases: ${row.aliases.map(a=>`${a.alias_text} (#${a.identity_id})`).join(', ')||'None stored'}`));
-    const assign=element('button','Assign person · unavailable'); assign.disabled=true; people.append(assign); content.append(people);
+    if(StudioPeopleEditor.available() && row.asset_id) {
+      StudioPeopleAssign.attach(people,row,person=>{closeInspector();state.personId=person.identity_id;state.personName=person.canonical_label||'Unnamed person';resetPhotoFilters();navigate('photos',true);});
+      const manage=element('button','Manage people');manage.type='button';manage.onclick=()=>openPeopleAssignment([StudioDrafts.member(row)]);people.append(manage);
+    } else {
+      people.append(element('p',row.people.map(p=>`${p.canonical_label} (#${p.identity_id})`).join(', ')||'No manual assignment'));
+      people.append(element('small','Only manual / manual_confirmed links to person profiles appear here. More than one person can be assigned.'));
+    }
+    people.append(element('p',`Aliases: ${row.aliases.map(a=>`${a.alias_text} (#${a.identity_id})`).join(', ')||'None stored'}`)); content.append(people);
     const tags=section('Tags & attributes');
     if(row.tags.length) for(const tag of row.tags) { const chip=element('span',tag.tag_norm||tag.tag,'chip'); chip.title=`Original: ${tag.tag || 'not stored'} · Source: ${tag.source || 'unspecified'}`; tags.append(chip); }
     else tags.append(element('p','No stored tags'));
@@ -544,7 +558,8 @@ document.addEventListener('keydown',e=>{
   for(const menu of document.querySelectorAll('.browse-controls > details[open], #ai-tools[open]')){menu.open=false;$('summary',menu).focus();}
 });
 window.addEventListener('pagehide',()=>{state.scroll=$('#gallery-scroll').scrollTop;persist();});
-StudioPeopleEditor.init(profile,()=>load()).then(enabled=>{if(enabled){$('.header-right .badge').textContent='FIXTURE EDITING';$('.sidebar-bottom p').textContent='Fixture editing enabled. Original files stay in your library.';}if(state.view==='people')load();});
+StudioPeopleAssign.init(profile);
+StudioPeopleEditor.init(profile,()=>load()).then(enabled=>{if(enabled){$('.header-right .badge').textContent='FIXTURE EDITING';$('.sidebar-bottom p').textContent='Fixture editing enabled. Original files stay in your library.';}if(state.view==='people')load();else updateSelection();});
 StudioSearch.init();
 StudioScans.init();
 StudioMoves.init();

@@ -78,7 +78,7 @@ def index():
 
 
 @router.get('/assets/{name}', include_in_schema=False)
-def asset(name: Literal['studio.css', 'studio.js', 'studio_drafts.js','studio_search.js','countries.js','studio_scans.js','studio_moves.js','studio_people_editor.js']):
+def asset(name: Literal['studio.css', 'studio.js', 'studio_drafts.js','studio_search.js','countries.js','studio_scans.js','studio_moves.js','studio_people_editor.js','studio_people_assign.js']):
     return FileResponse(STATIC / name, headers=HEADERS)
 
 
