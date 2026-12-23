@@ -178,3 +178,17 @@ body.selection-active #grid .select-photo{opacity:1}
 #grid:is([data-layout=justified],[data-layout=square],[data-layout=original]) .person-label{display:flex;gap:3px;overflow:visible} .person-names{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.people-overflow{flex:none;white-space:nowrap}
 
 @media(max-width:760px){.view-options{flex-wrap:wrap;justify-content:flex-start}.view-options #sort{width:120px}.view-options #display-mode{max-width:150px}.view-options .thumbnail-label{display:flex!important}}
+
+#people-attributes {margin:18px 0}
+#people-attributes > small {display:block;color:#a9bdb0;line-height:1.5;margin-bottom:9px}
+.attribute-category {border-top:1px solid #3a4840;padding:10px 0}
+.attribute-category > summary {cursor:pointer;font-weight:600;color:#d5e6da;padding:5px 0}
+.attribute-entry {padding:10px 0;border-bottom:1px solid #303c35}
+.attribute-entry h4 {margin:0 0 8px;font-size:13px;font-weight:600}
+#people-editor .attribute-entry label {margin:7px 0;font-size:11px}
+#people-editor .attribute-entry select {width:100%;background:#121817;color:var(--text);border:1px solid #47554d;border-radius:7px;padding:8px}
+.attribute-entry small {display:block;color:#adc2b4;line-height:1.45}
+.attribute-value-row {display:flex;align-items:center;gap:8px;margin:7px 0}
+.attribute-value-row input {flex:1;min-width:0}
+.attribute-value-row button {flex:none;font-size:11px}
+.attribute-entry button {font-size:11px}

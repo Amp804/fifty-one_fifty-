@@ -3,11 +3,14 @@
 This backend adds manual person-level attributes to the existing People identity
 records. It does not run inference or enable production writes. The existing
 marked-fixture guard, separate People enable switch, loopback restriction and
-fixture run-area boundary apply. No frontend or advanced search is included.
+fixture run-area boundary apply. The People editor supports these attributes;
+advanced search is not included.
 
-After the existing People fixture migration, call `POST
-/studio/person-attributes/migrate?profile=fixture`. This additive migration is
-transactional and repeatable, and is not a production migration. The API offers:
+The persistent People fixture launcher runs the attribute migration on startup
+without resetting fixture edits. For other disposable fixtures, after the People
+migration, call `POST /studio/person-attributes/migrate?profile=fixture`. This
+additive migration is transactional and repeatable, and is not a production
+migration. The API offers:
 
 - `GET /studio/person-attributes/definitions` (paginated).
 - `PUT /studio/person-attributes/definitions/{key}` to create or edit a custom

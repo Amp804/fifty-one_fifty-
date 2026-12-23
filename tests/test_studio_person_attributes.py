@@ -52,6 +52,7 @@ class PersonAttributeTests(unittest.TestCase):
         values=self.values();self.assertEqual(values['race']['value'],['  Example A ','Example B']);self.assertEqual(values['race']['normalized'],['example a','example b'])
         self.assertAlmostEqual(values['height']['normalized'],177.8);self.assertEqual(values['height']['unit'],'in')
         self.assertEqual(values['sex']['state'],'unknown');self.assertEqual(values['country_of_origin']['source'],'reviewed')
+        before_migration=self.values();self.assertEqual(self.client.post(self.base+'/migrate?profile=fixture').status_code,200);self.assertEqual(self.values(),before_migration)
         self.assertEqual(self.update([{'key':'height','state':'known','value':1.8,'unit':'m'},{'key':'sex','state':'missing'}]).status_code,200)
         self.assertNotIn('sex',self.values());history=self.client.get(self.base+'/people/'+self.person+'/history?profile=fixture').json()['data']['items']
         self.assertEqual(len(history),6);self.assertTrue(any(h['key']=='height' and h['before']['normalized']==177.8 for h in history))
