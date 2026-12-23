@@ -23,6 +23,7 @@ from library_manager.studio import StudioRepository, StudioUnavailable
 from .deps import get_db
 from .envelope import envelope
 from .studio_image_classification import router as image_classification_router
+from .studio_person_attributes import router as person_attributes_router
 from .studio_people import router as people_edit_router
 from .studio_people_associations import router as people_association_router
 from .studio_scans import router as library_scan_router
@@ -43,6 +44,7 @@ def local_request(request: Request) -> None:
 
 router = APIRouter(prefix='/studio', tags=['studio'], dependencies=[Depends(local_request)])
 router.include_router(image_classification_router)
+router.include_router(person_attributes_router)
 router.include_router(people_edit_router)
 router.include_router(people_association_router)
 router.include_router(library_scan_router)
