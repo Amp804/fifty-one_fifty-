@@ -23,7 +23,7 @@ let pageState = {};
 function persist() { try { sessionStorage.setItem(storageKey, JSON.stringify(state)); } catch {} }
 function element(tag, text, className) { const node = document.createElement(tag); if(text !== undefined) node.textContent = text; if(className) node.className=className; return node; }
 function notice(text='', error=false) { $('#notice').textContent=text; $('#notice').hidden=!text; $('#notice').classList.toggle('error',error); }
-function empty(title, description, retry=false) { $('#empty-title').textContent=title; $('#empty-description').textContent=description; $('#empty').hidden=false; $('#retry').hidden=!retry; }
+function empty(title, description, retry=false) { $('#empty-title').textContent=title; $('#empty-description').textContent=description; $('#empty').hidden=false; $('#retry').hidden=!retry; $('#reset-search').hidden=!retry || !['photos','tags'].includes(state.view); }
 async function api(route, params={}, signal) {
   const query = new URLSearchParams({profile});
   for (const [key,value] of Object.entries(params)) {
@@ -255,7 +255,7 @@ async function load(restoreScroll=false) {
   } catch(error) {
     if(error.name==='AbortError' || requestId!==serial) return;
     $('#grid').replaceChildren(); $('#result-count').textContent='Unable to load';
-    notice(error.message,true); empty('Search could not finish','Check the reference and active filters, then retry.',true);
+    notice(error.message,true); empty('Search could not finish',`${error.message} You can retry or explicitly clear the search and filters.`,true);
     $('#profile-badge').textContent=profile==='fixture'?'DEMO · SYNTHETIC CATALOG':'LOCAL CATALOG';
   } finally { if(requestId===serial) {$('#grid').setAttribute('aria-busy','false');$('#select-page').disabled=!items.length;updateSelection();} }
 }
@@ -548,7 +548,7 @@ $('#go-page').onclick=()=>{const page=Number($('#jump-page').value);const offset
 $('#jump-page').onkeydown=e=>{if(e.key==='Enter') {e.preventDefault();$('#go-page').click();}};
 $('#select-page').onclick=()=>{for(const row of items) if(selectedFiles.size<500) selectedFiles.set(row.file_id,StudioDrafts.member(row));$('#grid').replaceChildren(...StudioSearch.cards(items));updateSelection();};
 $('#clear-selection').onclick=()=>{selectedFiles.clear();$('#grid').replaceChildren(...StudioSearch.cards(items));updateSelection();};
-$('#refresh').onclick=()=>{caps=null;load();}; $('#retry').onclick=()=>load();
+$('#refresh').onclick=()=>{caps=null;load();}; $('#retry').onclick=()=>load(); $('#reset-search').onclick=()=>$('#clear').click();
 $('#close-inspector').onclick=closeInspector;
 document.addEventListener('keydown',e=>{
   if(e.key!=='Escape') return;

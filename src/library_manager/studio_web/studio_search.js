@@ -110,10 +110,12 @@ const StudioSearch=(()=>{
     $('#device-status').textContent='Preferred: '+($('#gpu-device').selectedOptions[0]?.textContent||prefs.device)+' · '+lastInference;
   }
   async function wire(route,query,body,signal,raw=false) {
-    const response=await fetch('/studio/search/'+route+'?'+new URLSearchParams({...query,profile}),{
-      method:'POST',headers:raw?{}:{'Content-Type':'application/json'},body:raw?body:JSON.stringify(body),signal});
-    const data=await response.json();
-    if(!response.ok)throw Error(typeof data.detail==='string'?data.detail:'Invalid search criteria.');
+    let response;
+    try {response=await fetch('/studio/search/'+route+'?'+new URLSearchParams({...query,profile}),{
+      method:'POST',headers:raw?{}:{'Content-Type':'application/json'},body:raw?body:JSON.stringify(body),signal});}
+    catch(error){if(error.name==='AbortError')throw error;throw Error('Cannot reach the local Studio service. Check the launcher window and retry.');}
+    let data;try{data=await response.json();}catch{throw Error(`Studio returned an unreadable response (HTTP ${response.status}). Check the launcher window.`);}
+    if(!response.ok){const detail=Array.isArray(data.detail)?data.detail.map(item=>[...(item.loc||[]).filter(x=>x!=='body'),item.msg].filter(Boolean).join(': ')).join('; '):data.detail;throw Error(typeof detail==='string'&&detail?detail:`Search failed (HTTP ${response.status}).`);}
     return data.data;
   }
   async function analyze(description,signal,force=false) {

@@ -102,11 +102,22 @@ file action, production write or production migration is enabled.
 
 ## Studio editor launcher
 
-Run `tools\launch_people_fixture.bat` from this checkout, then open the URL
-printed by the launcher. It creates `people_editor_demo` in the designated run
-directory only when absent, and reopens that fixture on later runs. It does not
-reset existing edits or enable fixture file operations. The People gallery
-shows Create person and Edit profile only when the fixture editor is enabled.
+Double-click `tools\launch_people_fixture.bat` in this checkout. The launcher
+opens the fixture in the default browser after verifying it is ready. Keep the
+launcher window open; Ctrl+C or closing the window stops its fixture service.
+It prints the exact URL and log paths if the browser does not open. Port 8000 is
+preferred; when occupied, an available port from 8001 through 8099 is used.
+A second launcher reopens a verified running instance. Explicit `-Port` requests
+fail clearly if the port is unavailable. `-NoBrowser` is available for tests.
+
+The launcher creates `people_editor_demo` in the designated run directory only
+when absent, and reopens that fixture on later runs. It never resets existing
+edits or enables fixture file operations. A browser treats different ports as
+different origins, so its saved filters from a previous port remain there and
+are not automatically copied or cleared. If a saved filter fails, the error
+shows its reason and offers an explicit **Clear search and filters** action.
+The People gallery shows Create person and Edit profile only when the fixture
+editor is enabled.
 
 Profile fields and aliases are saved through separate API requests. If one
 request fails, earlier successful changes remain saved; the editor reports this

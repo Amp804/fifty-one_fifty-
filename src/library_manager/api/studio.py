@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import json
+import os
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -80,6 +81,22 @@ def index():
 @router.get('/assets/{name}', include_in_schema=False)
 def asset(name: Literal['studio.css', 'studio.js', 'studio_drafts.js','studio_search.js','countries.js','studio_scans.js','studio_moves.js','studio_people_editor.js','studio_people_assign.js']):
     return FileResponse(STATIC / name, headers=HEADERS)
+
+
+@router.get('/fixture-ready', include_in_schema=False)
+def fixture_ready():
+    # Only launchers that explicitly enabled the marked disposable fixture can
+    # answer this probe. Do not touch any configured production catalog.
+    launch_id = os.environ.get('STUDIO_FIXTURE_LAUNCH_ID')
+    if not launch_id:
+        raise HTTPException(404, 'Fixture launcher not active.')
+    from library_manager.studio_people import checked_context
+    from library_manager.studio_file_operations import FixtureOperationsUnavailable
+    try:
+        checked_context('fixture')
+    except FixtureOperationsUnavailable as exc:
+        raise HTTPException(503, 'Synthetic fixture is not ready.') from exc
+    return {'fixture': True, 'launch_id': launch_id}
 
 
 @router.get('/capabilities')
