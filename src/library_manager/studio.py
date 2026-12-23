@@ -57,7 +57,7 @@ class StudioRepository:
         people = ({'identity_id', 'identity_type', 'canonical_label'} <= self.columns('identities')
                   and {'file_id', 'identity_id', 'link_type', 'source'} <= self.columns('file_identity_links'))
         aliases = people and {'identity_id', 'alias_text'} <= self.columns('identity_aliases')
-        return dict(tags=tags, people=people, aliases=aliases, people_preferences={'person_favorite', 'person_pinned'} <= self.columns('identities'), date_added='first_seen' in files,
+        return dict(tags=tags, people=people, aliases=aliases, image_classification={'file_id','classification'} <= self.columns('studio_image_classifications'), people_preferences={'person_favorite', 'person_pinned'} <= self.columns('identities'), date_added='first_seen' in files,
                     sex=False, race=False, caption=False, editing=False, suggestions=False,
                     sorts=['file_id', 'filename'] + (['tags'] if tags else []) +
                           (['person'] if people else []) + (['date_added'] if 'first_seen' in files else []))
@@ -71,7 +71,7 @@ class StudioRepository:
         return result
 
     def browse(self, *, q: str = '', root: str = '', folder: str = '', extension: str = '',
-               person: str = '', person_id: int | None = None, assignment: str = 'all',
+               person: str = '', person_id: int | None = None, assignment: str = 'all', classification: str = 'all',
                include: tuple[str, ...] = (), exclude: tuple[str, ...] = (), tag_mode: str = 'all',
                sort: str = 'file_id', direction: str = 'asc', offset: int = 0, limit: int = 48,
                member_ids: tuple[int, ...] = (), same_name_as: int | None = None, advanced=None, where_only=False):
@@ -79,6 +79,7 @@ class StudioRepository:
             raise StudioUnavailable('Browse windows are limited to 60 files and a safely representable offset.')
         if tag_mode not in {'all', 'any'} or assignment not in {'all', 'assigned', 'unassigned'} or direction not in {'asc', 'desc'}:
             raise StudioUnavailable('Unsupported filter mode.')
+        if classification not in {'all','sfw','nsfw','unclassified'}: raise StudioUnavailable('Unsupported image classification.')
         if len(include) > 20 or len(exclude) > 20:
             raise StudioUnavailable('Use at most 20 tags per field.')
         caps = self.capabilities()
@@ -91,6 +92,13 @@ class StudioRepository:
         if (person or person_id is not None or assignment != 'all') and not caps['people']:
             raise StudioUnavailable('Person assignment filtering is unavailable in this catalog.')
         where, args = ['1=1'], []
+        if classification != 'all':
+            if not caps['image_classification']: raise StudioUnavailable('Image classification is unavailable in this catalog.')
+            if classification == 'unclassified':
+                where.append("NOT EXISTS (SELECT 1 FROM studio_image_classifications c WHERE c.file_id=f.file_id AND c.classification IN ('sfw','nsfw'))")
+            else:
+                where.append('EXISTS (SELECT 1 FROM studio_image_classifications c WHERE c.file_id=f.file_id AND c.classification=?)')
+                args.append(classification)
         if member_ids:
             if len(member_ids) > 48:
                 raise StudioUnavailable('Request up to 48 draft members per page.')
@@ -174,7 +182,7 @@ class StudioRepository:
         clause, values = self._person_filter(query, None, caps)
         return self.db.fetch_all(f'SELECT i.identity_id, i.canonical_label FROM identities i WHERE {PERSON} AND ({clause}) ORDER BY i.identity_id LIMIT 21', values)
 
-    def people(self, q: str = '', offset: int = 0, limit: int = 48, *, name: str = '', alias: str = '', favorite: bool = False, pinned: bool = False, min_photos: int | None = None, max_photos: int | None = None) -> dict:
+    def people(self, q: str = '', offset: int = 0, limit: int = 48, *, name: str = '', alias: str = '', favorite: bool = False, pinned: bool = False, min_photos: int | None = None, max_photos: int | None = None, image_class: str = 'all') -> dict:
         if not 1 <= limit <= 60 or not 0 <= offset <= 9_007_199_254_740_000:
             raise StudioUnavailable('People windows are limited to 60 profiles and a safely representable offset.')
         caps = self.capabilities()
@@ -193,6 +201,14 @@ class StudioRepository:
             if not caps['people_preferences']: raise StudioUnavailable('Favorite and pinned profiles are unavailable in this catalog.')
             if favorite: conditions.append('i.person_favorite=1')
             if pinned: conditions.append('i.person_pinned=1')
+        if image_class not in {'all','sfw','nsfw','unclassified'}: raise StudioUnavailable('Unsupported image classification.')
+        if image_class != 'all':
+            if not caps['image_classification']: raise StudioUnavailable('Image classification is unavailable in this catalog.')
+            condition = ("NOT EXISTS (SELECT 1 FROM studio_image_classifications c WHERE c.file_id=l.file_id AND c.classification IN ('sfw','nsfw'))"
+                         if image_class == 'unclassified' else
+                         'EXISTS (SELECT 1 FROM studio_image_classifications c WHERE c.file_id=l.file_id AND c.classification=?)')
+            conditions.append(f'EXISTS (SELECT 1 FROM file_identity_links l JOIN files f ON f.file_id=l.file_id WHERE l.identity_id=i.identity_id AND {CONFIRMED} AND {condition})')
+            if image_class != 'unclassified': args.append(image_class)
         if min_photos is not None and max_photos is not None and min_photos > max_photos:
             raise StudioUnavailable('Minimum photo count cannot exceed maximum.')
         count_sql = f"(SELECT COUNT(DISTINCT l.file_id) FROM file_identity_links l JOIN files f ON f.file_id=l.file_id WHERE l.identity_id=i.identity_id AND {CONFIRMED})"

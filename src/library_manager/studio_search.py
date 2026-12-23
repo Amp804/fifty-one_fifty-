@@ -58,6 +58,7 @@ class Parent(Layer):
     folder: str=''
     extension: str=''
     assignment: Literal['all','assigned','unassigned']='all'
+    classification: Literal['all','sfw','nsfw','unclassified']='all'
     include: tuple[str,...]=()
     exclude: tuple[str,...]=()
     tag_mode: Literal['all','any']='all'

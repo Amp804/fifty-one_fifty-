@@ -154,3 +154,18 @@ catalog supports those fields. Profile portraits open their confirmed gallery;
 right-click, Shift+F10 or the three-dot action menu opens the fixture editor
 when fixture editing is enabled. The editor and all association writes remain
 subject to the existing fixture-only guard.
+
+## Manual image classification
+
+The fixture launcher prepares a separate, fixture-only classification table.
+Use the inspector or selected-photo controls to mark registered images SFW,
+NSFW or Unclassified. These are manual image-level decisions and do not label
+people or modify image files. An append-only history records prior values,
+manual provenance and timestamps. Updates are transactional and limited to
+200 registered image UUIDs.
+
+The photo Filters dropdown can restrict results to one classification. People
+filters can find profiles with at least one confirmed photo in a classification;
+this does not assign that classification to the person. Missing records and
+explicitly unclassified records both appear in the Unclassified filter.
+The API and writer remain restricted to the existing marked fixture boundary.

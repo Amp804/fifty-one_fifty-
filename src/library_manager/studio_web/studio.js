@@ -47,10 +47,10 @@ function restoreForm() {
   }
   $('#q').value=state.view==='people'?state.peopleQuery:(state.filters.q||'');
   $('#thumbnail-size').value=displayPrefs.size;applyDisplay();
-  const pf=state.peopleFilters||{};for(const key of ['name','alias','min','max']) $('#people-filter-'+key).value=pf[key]||'';for(const key of ['favorite','pinned']) $('#people-filter-'+key).checked=Boolean(pf[key]);
+  const pf=state.peopleFilters||{};$('#people-filter-image_class').value=pf.image_class||'all';for(const key of ['name','alias','min','max']) $('#people-filter-'+key).value=pf[key]||'';for(const key of ['favorite','pinned']) $('#people-filter-'+key).checked=Boolean(pf[key]);
   $('#direction').textContent=state.direction==='asc'?'↑':'↓';
 }
-function collect() { if(state.view==='people') {state.peopleQuery=$('#q').value;state.peopleFilters={};for(const key of ['name','alias','min','max']){const value=$('#people-filter-'+key).value.trim();if(value!=='')state.peopleFilters[key]=value;}for(const key of ['favorite','pinned'])if($('#people-filter-'+key).checked)state.peopleFilters[key]=true;} else state.filters=Object.fromEntries(new FormData($('#filters'))); state.offset=0; state.scroll=0; persist(); }
+function collect() { if(state.view==='people') {state.peopleQuery=$('#q').value;state.peopleFilters={};if($('#people-filter-image_class').value!=='all')state.peopleFilters.image_class=$('#people-filter-image_class').value;for(const key of ['name','alias','min','max']){const value=$('#people-filter-'+key).value.trim();if(value!=='')state.peopleFilters[key]=value;}for(const key of ['favorite','pinned'])if($('#people-filter-'+key).checked)state.peopleFilters[key]=true;} else state.filters=Object.fromEntries(new FormData($('#filters'))); state.offset=0; state.scroll=0; persist(); }
 function media(id,size=512,face=false) { return `/studio/files/${id}/thumbnail?${new URLSearchParams({profile,size,face})}`; }
 function safeLink(text, uri) {
   // Only backend-verified local locations; textContent prevents catalog HTML execution.
@@ -91,6 +91,7 @@ function updateSelection() {
   $('#ai-selection-note').textContent=selectedFiles.size?`${selectedFiles.size} file${selectedFiles.size===1?'':'s'} selected across pages. Tool execution is unavailable until a controlled adapter is connected.`:'Select one or more files. Selection is retained across pages (up to 500).';
   $('#clear-selection').disabled=!selectedFiles.size;
   $('#assign-people').hidden=!(selectedFiles.size && StudioPeopleEditor.available());
+  $('#classification-selection').hidden=$('#classify-selected').hidden=!(selectedFiles.size && caps?.image_classification && StudioPeopleEditor.available());
   $('#add-draft').disabled=!selectedFiles.size;
   $('#consolidation-preview').hidden=state.view!=='photos' || !state.personId;
   updateTagScope();
@@ -105,21 +106,27 @@ function openPeopleAssignment(refs) {
   });
 }
 $('#assign-people').onclick=()=>openPeopleAssignment([...selectedFiles.values()]);
+async function classifyImages(refs, value) {
+  if(refs.length>200||refs.some(x=>!x.asset_id))throw Error('Select up to 200 registered photos with UUIDs.');
+  const response=await fetch(`/studio/image-classification?profile=${profile}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({image_uuids:refs.map(x=>x.asset_id),classification:value})});
+  const data=await response.json();if(!response.ok)throw Error(data.detail||'Classification could not be saved.');return data.data;
+}
+$('#classify-selected').onclick=async()=>{const button=$('#classify-selected');button.disabled=true;try{const result=await classifyImages([...selectedFiles.values()],$('#classification-choice').value);state.scroll=$('#gallery-scroll').scrollTop;await load(true);notice(`${result.changed} photo classifications saved.`);}catch(error){notice(error.message,true);}finally{button.disabled=false;}};
 function renderActiveFilters() {
   const chips=$('#active-filters');
   const overflowWasOpen = Boolean(chips.querySelector('details[open]'));
   chips.replaceChildren();
   if(state.view==='people'){
-    const pf=state.peopleFilters||{}, labels={name:'Name',alias:'Alias',favorite:'Favorite',pinned:'Pinned',min:'Minimum photos',max:'Maximum photos'};
+    const pf=state.peopleFilters||{}, labels={name:'Name',alias:'Alias',favorite:'Favorite',pinned:'Pinned',min:'Minimum photos',max:'Maximum photos',image_class:'Photo classification'};
     if(state.peopleQuery){const chip=element('button',`People: ${state.peopleQuery} ×`,'filter-chip');chip.type='button';chip.onclick=()=>{state.peopleQuery='';$('#q').value='';state.offset=0;persist();load();};chips.append(chip);}
     for(const [key,label] of Object.entries(labels)){if(pf[key]===undefined||pf[key]===false||pf[key]==='')continue;const chip=element('button',`${label}${pf[key]===true?'':': '+pf[key]} ×`,'filter-chip');chip.type='button';chip.onclick=()=>{delete state.peopleFilters[key];state.offset=0;restoreForm();persist();load();};chips.append(chip);}
     chips.hidden=!chips.childNodes.length;return;
   }
-  const labels={q:'Filename',root:'Root',folder:'Folder',person:'Person / alias',assignment:'Assignment',extension:'Type',include:state.filters.tag_mode==='any'?'Any tags':'All tags',exclude:'Exclude tags'};
+  const labels={classification:'Image classification',q:'Filename',root:'Root',folder:'Folder',person:'Person / alias',assignment:'Assignment',extension:'Type',include:state.filters.tag_mode==='any'?'Any tags':'All tags',exclude:'Exclude tags'};
   for(const [key,label] of Object.entries(labels)) {
-    const value=state.filters[key]; if(!value||(key==='assignment'&&value==='all')) continue;
+    const value=state.filters[key]; if(!value||(['assignment','classification'].includes(key)&&value==='all')) continue;
     const chip=element('button',`${label}: ${value} ×`,'filter-chip'); chip.type='button'; chip.setAttribute('aria-label',`Remove ${label} filter`);
-    chip.onclick=()=>{delete state.filters[key]; const input=$('#filters').elements.namedItem(key); if(input) input.value=key==='assignment'?'all':'';state.offset=0;persist();load();};chips.append(chip);
+    chip.onclick=()=>{delete state.filters[key]; const input=$('#filters').elements.namedItem(key); if(input) input.value=['assignment','classification'].includes(key)?'all':'';state.offset=0;persist();load();};chips.append(chip);
   }
   if(state.personId) chips.append(element('span',`Person: ${state.personName}`,'filter-chip'));
   if(state.sameNameAs) {
@@ -172,7 +179,7 @@ function viewChrome() {
   $('#filter-toggle').hidden=!browsing&&!people;
   $('#photo-filter-groups').hidden=people;$('#people-filter-groups').hidden=!people;
   $('#people-favorite-filter').hidden=!caps?.people_preferences;$('#people-pinned-filter').hidden=!caps?.people_preferences;
-  $('#people-filter-alias').closest('label').hidden=!caps?.aliases;applyDisplay();
+  $('#people-filter-alias').closest('label').hidden=!caps?.aliases;$('#people-classification-filter').hidden=!caps?.image_classification;applyDisplay();
   $('#q').placeholder=people?'Search people and aliases…':'Filename, tag:portrait, width>=1200…';
   $('#q').setAttribute('aria-label',people?'Search people and aliases':'Search filenames');
   $('.view-options').hidden=!browsing;
@@ -207,6 +214,7 @@ async function load(restoreScroll=false) {
       for(const key of ['person','assignment']) $('#filters').elements.namedItem(key).disabled=!caps.people;
       for(const key of ['include','exclude','tag_mode']) $('#filters').elements.namedItem(key).disabled=!caps.tags;
       $('#root').value = state.filters.root || '';
+      $('#classification-filter-label').hidden=!caps.image_classification;
       $('#profile-badge').textContent=profile==='fixture'?'DEMO · SYNTHETIC CATALOG':'LOCAL CATALOG';
       viewChrome();
     }
@@ -228,7 +236,7 @@ async function load(restoreScroll=false) {
     } else {
       const people=state.view==='people';
       const pf=state.peopleFilters||{};
-      const params=people?{q:state.peopleQuery||'',offset:state.offset,limit:48,...(pf.name?{name:pf.name}:{}),...(pf.alias?{alias:pf.alias}:{}),...(pf.favorite?{favorite:true}:{}),...(pf.pinned?{pinned:true}:{}),...(pf.min!==undefined?{min_photos:pf.min}:{}),...(pf.max!==undefined?{max_photos:pf.max}:{})}:{...state.filters,offset:state.offset,limit:48,direction:state.direction};
+      const params=people?{q:state.peopleQuery||'',offset:state.offset,limit:48,...(pf.name?{name:pf.name}:{}),...(pf.alias?{alias:pf.alias}:{}),...(pf.favorite?{favorite:true}:{}),...(pf.pinned?{pinned:true}:{}),...(pf.min!==undefined?{min_photos:pf.min}:{}),...(pf.max!==undefined?{max_photos:pf.max}:{}),...(pf.image_class?{image_class:pf.image_class}:{})}:{...state.filters,offset:state.offset,limit:48,direction:state.direction};
       if(!people && state.personId) params.person_id=state.personId;
       if(!people && state.sameNameAs) params.same_name_as=state.sameNameAs;
       const result=people?await api('people',params,signal):await StudioSearch.run(params,signal);
@@ -486,6 +494,15 @@ async function openInspector(id, focus=true) {
       people.append(element('small','Only manual / manual_confirmed links to person profiles appear here. More than one person can be assigned.'));
     }
     people.append(element('p',`Aliases: ${row.aliases.map(a=>`${a.alias_text} (#${a.identity_id})`).join(', ')||'None stored'}`)); content.append(people);
+    if(caps?.image_classification && StudioPeopleEditor.available() && row.asset_id){
+      const classification=section('Image classification');
+      try{const current=await api('image-classification/'+row.asset_id,{},detailController.signal);if(state.selected!==id)return;
+        const label=element('label','Classification'),choice=element('select');choice.setAttribute('aria-label','Image classification');
+        for(const value of ['unclassified','sfw','nsfw']){const option=element('option',value==='unclassified'?'Unclassified':value.toUpperCase());option.value=value;choice.append(option);}choice.value=current.classification;
+        const save=element('button','Save classification');save.type='button';save.onclick=async()=>{save.disabled=true;try{await classifyImages([StudioDrafts.member(row)],choice.value);notice('Image classification saved.');}catch(error){notice(error.message,true);}finally{save.disabled=false;}};
+        label.append(choice);classification.append(label,save);content.append(classification);
+      }catch(error){if(error.name!=='AbortError'){classification.append(element('p',error.message));content.append(classification);}}
+    }
     const tags=section('Tags & attributes');
     if(row.tags.length) for(const tag of row.tags) { const chip=element('span',tag.tag_norm||tag.tag,'chip'); chip.title=`Original: ${tag.tag || 'not stored'} · Source: ${tag.source || 'unspecified'}`; tags.append(chip); }
     else tags.append(element('p','No stored tags'));

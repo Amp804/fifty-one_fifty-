@@ -49,7 +49,7 @@ $env:LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE = '1'
 $env:STUDIO_FIXTURE_OPERATIONS_ROOT = $fixture
 $env:STUDIO_ENABLE_FIXTURE_PEOPLE = '1'
 $env:STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS = '0'
-& $Python -c "from library_manager.studio_people import migrate; from library_manager.studio_people_associations import migrate as migrate_links; migrate('fixture'); migrate_links('fixture')"
+& $Python -c "from library_manager.studio_people import migrate; from library_manager.studio_people_associations import migrate as migrate_links; from library_manager.studio_image_classification import migrate as migrate_class; migrate('fixture'); migrate_links('fixture'); migrate_class('fixture')"
 if ($LASTEXITCODE -ne 0) { throw 'The existing fixture could not be safely prepared; no reset was attempted.' }
 $env:STUDIO_FIXTURE_LAUNCH_ID = [guid]::NewGuid().ToString()
 $env:STUDIO_FIXTURE_PARENT_PID = [string]$PID

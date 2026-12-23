@@ -289,7 +289,7 @@ const StudioSearch=(()=>{
     const parents=[...body.parents];
     if(body.mode==='catalog'){
       const layer={rules:body.rules,branches:body.branches,within:body.within||null};
-      for(const key of ['q','root','folder','person','person_id','assignment','extension','tag_mode','same_name_as'])if(params[key])layer[key]=params[key];
+      for(const key of ['q','root','folder','person','person_id','assignment','classification','extension','tag_mode','same_name_as'])if(params[key])layer[key]=params[key];
       for(const key of ['include','exclude'])layer[key]=(params[key]||'').split(',').map(v=>v.trim().toLowerCase()).filter(Boolean);
       parents.push(layer);
     }

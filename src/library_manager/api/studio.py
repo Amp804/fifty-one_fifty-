@@ -22,6 +22,7 @@ from library_manager.file_location import filesystem_io_path
 from library_manager.studio import StudioRepository, StudioUnavailable
 from .deps import get_db
 from .envelope import envelope
+from .studio_image_classification import router as image_classification_router
 from .studio_people import router as people_edit_router
 from .studio_people_associations import router as people_association_router
 from .studio_scans import router as library_scan_router
@@ -41,6 +42,7 @@ def local_request(request: Request) -> None:
 
 
 router = APIRouter(prefix='/studio', tags=['studio'], dependencies=[Depends(local_request)])
+router.include_router(image_classification_router)
 router.include_router(people_edit_router)
 router.include_router(people_association_router)
 router.include_router(library_scan_router)
@@ -118,14 +120,14 @@ def terms(value: str) -> tuple[str, ...]:
 def files(profile: Profile = 'production', q: str = Query('', max_length=200),
           root: str = Query('', max_length=200), folder: str = Query('', max_length=1000),
           extension: str = Query('', max_length=20), person: str = Query('', max_length=200),
-          person_id: int | None = Query(None, ge=1), assignment: Literal['all','assigned','unassigned'] = 'all',
+          person_id: int | None = Query(None, ge=1), assignment: Literal['all','assigned','unassigned'] = 'all', classification: Literal['all','sfw','nsfw','unclassified'] = 'all',
           include: str = Query('', max_length=1000), exclude: str = Query('', max_length=1000),
           tag_mode: Literal['all','any'] = 'all', sort: Literal['file_id','filename','tags','person','date_added'] = 'file_id',
           direction: Literal['asc','desc'] = 'asc', offset: int = Query(0, ge=0, le=9_007_199_254_740_000),
           limit: int = Query(48, ge=1, le=60), same_name_as: FileID | None = None,
           member_id: list[FileID] | None = Query(None, max_length=48)):
     return execute(lambda: envelope(repository(profile).browse(q=q,root=root,folder=folder,extension=extension,
-        person=person,person_id=person_id,assignment=assignment,include=terms(include),exclude=terms(exclude),
+        person=person,person_id=person_id,assignment=assignment,classification=classification,include=terms(include),exclude=terms(exclude),
         tag_mode=tag_mode,sort=sort,direction=direction,offset=offset,limit=limit,
         same_name_as=same_name_as,member_ids=tuple(member_id or ()))))
 
@@ -135,9 +137,10 @@ def people(profile: Profile = 'production', q: str = Query('', max_length=200),
            offset: int = Query(0, ge=0, le=9_007_199_254_740_000), limit: int = Query(48, ge=1, le=60),
            name: str = Query('', max_length=200), alias: str = Query('', max_length=200),
            favorite: bool = False, pinned: bool = False,
-           min_photos: int | None = Query(None, ge=0, le=1000000), max_photos: int | None = Query(None, ge=0, le=1000000)):
+           min_photos: int | None = Query(None, ge=0, le=1000000), max_photos: int | None = Query(None, ge=0, le=1000000),
+           image_class: Literal['all','sfw','nsfw','unclassified'] = 'all'):
     return execute(lambda: envelope(repository(profile).people(q,offset,limit,name=name,alias=alias,
-        favorite=favorite,pinned=pinned,min_photos=min_photos,max_photos=max_photos)))
+        favorite=favorite,pinned=pinned,min_photos=min_photos,max_photos=max_photos,image_class=image_class)))
 
 
 @router.get('/files/{file_id}')
@@ -241,13 +244,13 @@ def stored_embedding(file_id: FileID,mode: Literal['face','dino','crop','siglip'
 
 @router.post('/search/query')
 def query(body: search.Search, profile: Profile='production', q: str='',root: str='',folder: str='',person: str='',
-          person_id: FileID | None=None,assignment: Literal['all','assigned','unassigned']='all',extension: str='',
+          person_id: FileID | None=None,assignment: Literal['all','assigned','unassigned']='all',classification: Literal['all','sfw','nsfw','unclassified']='all',extension: str='',
           include: str='',exclude: str='',tag_mode: Literal['all','any']='all', sort: str='file_id',
           direction: Literal['asc','desc']='asc',offset: int=Query(0,ge=0,le=9_007_199_254_740_000),limit: int=Query(48,ge=1,le=60),
           same_name_as: FileID | None=None):
     def run():
         repo=repository(profile)
-        data=repo.browse(q=q,root=root,folder=folder,person=person,person_id=person_id,assignment=assignment,
+        data=repo.browse(q=q,root=root,folder=folder,person=person,person_id=person_id,assignment=assignment,classification=classification,
                          extension=extension,include=terms(include),exclude=terms(exclude),tag_mode=tag_mode,
                          sort=sort,direction=direction,offset=offset,limit=limit,same_name_as=same_name_as,advanced=body)
         if body.duplicates: search.duplicate_evidence(repo,data['items'])
