@@ -139,3 +139,18 @@ rejects stale previews or unsafe reversals; review again after a conflict.
 The panel supports at most 200 photos and 1,000 pairs per operation, and
 requires registered image UUIDs. These controls are available only when the
 fixture People editor is enabled.
+
+## Gallery display and People filters
+
+The photo gallery offers Justified, Square and Original aspect display modes
+and a thumbnail size slider. These preferences are stored in the current
+browser. Photo cards show confirmed People names; file and technical details
+remain in the inspector. Selection appears on hover or keyboard focus, while
+selected or using touch.
+
+The People search bar and Filters dropdown support display name, alias and
+confirmed-photo count ranges. Favorite and pinned filters appear only when the
+catalog supports those fields. Profile portraits open their confirmed gallery;
+right-click, Shift+F10 or the three-dot action menu opens the fixture editor
+when fixture editing is enabled. The editor and all association writes remain
+subject to the existing fixture-only guard.

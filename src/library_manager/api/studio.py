@@ -132,8 +132,12 @@ def files(profile: Profile = 'production', q: str = Query('', max_length=200),
 
 @router.get('/people')
 def people(profile: Profile = 'production', q: str = Query('', max_length=200),
-           offset: int = Query(0, ge=0, le=9_007_199_254_740_000), limit: int = Query(48, ge=1, le=60)):
-    return execute(lambda: envelope(repository(profile).people(q,offset,limit)))
+           offset: int = Query(0, ge=0, le=9_007_199_254_740_000), limit: int = Query(48, ge=1, le=60),
+           name: str = Query('', max_length=200), alias: str = Query('', max_length=200),
+           favorite: bool = False, pinned: bool = False,
+           min_photos: int | None = Query(None, ge=0, le=1000000), max_photos: int | None = Query(None, ge=0, le=1000000)):
+    return execute(lambda: envelope(repository(profile).people(q,offset,limit,name=name,alias=alias,
+        favorite=favorite,pinned=pinned,min_photos=min_photos,max_photos=max_photos)))
 
 
 @router.get('/files/{file_id}')

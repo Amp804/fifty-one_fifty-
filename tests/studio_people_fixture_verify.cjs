@@ -18,7 +18,7 @@ const base=process.argv[2], phase=process.argv[3], dir=process.env.STUDIO_TEST_S
    await page.locator('#grid[aria-busy="false"] .photo-card').first().waitFor();
    const saved=JSON.parse(fs.readFileSync(manifest,'utf8'));
    await page.locator('[data-view="people"]').click();await page.getByRole('heading',{name:saved.name,exact:true}).waitFor();
-   const card=page.locator('.people-card').filter({hasText:saved.name});await card.getByRole('button',{name:'Edit profile'}).click();
+   const card=page.locator('.people-card').filter({hasText:saved.name});await card.locator('.person-actions summary').click();await card.getByRole('button',{name:'Edit profile'}).click();
    await page.waitForFunction(value=>document.querySelector('#people-name').value===value,saved.name);
    assert.equal(await page.locator('#people-notes').inputValue(),'Synthetic verification after edit');
    assert.match(await page.locator('#people-alias-list').innerText(),/verify-alias/);await page.locator('#people-cancel').click();
@@ -45,7 +45,7 @@ const base=process.argv[2], phase=process.argv[3], dir=process.env.STUDIO_TEST_S
    const stamp=Date.now();const name='Synthetic Verification '+stamp, second='Synthetic Verification Partner '+stamp;
    async function create(value,alias){await page.locator('#people-create').click();await page.locator('#people-name').fill(value);await page.locator('#people-notes').fill('Synthetic verification');if(alias){await page.locator('#people-alias-input').fill(alias);await page.locator('#people-alias-add').click();}await page.locator('#people-save').click();await page.locator('#people-editor').waitFor({state:'hidden'});await page.getByRole('heading',{name:value,exact:true}).waitFor();}
    await create(name,'verify-alias-'+stamp);await create(second,null);
-   let person=page.locator('.people-card').filter({hasText:name}).filter({hasNotText:second});await person.getByRole('button',{name:'Edit profile'}).click();
+   let person=page.locator('.people-card').filter({hasText:name}).filter({hasNotText:second});await person.locator('.person-actions summary').click();await person.getByRole('button',{name:'Edit profile'}).click();
    await page.waitForFunction(v=>document.querySelector('#people-name').value===v,name);await page.locator('#people-notes').fill('Synthetic verification after edit');await page.locator('#people-save').click();await page.locator('#people-editor').waitFor({state:'hidden'});
    await page.locator('#q').fill('verify-alias-'+stamp);await page.locator('#filters button[type=submit]').click();await page.getByRole('heading',{name,exact:true}).waitFor();
    await page.locator('[data-view="photos"]').click();

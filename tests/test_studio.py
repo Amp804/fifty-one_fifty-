@@ -100,6 +100,27 @@ class StudioTests(unittest.TestCase):
             self.assertIn(4, [row['identity_id'] for row in repo.people()['items']])
             self.assertNotIn(4, [row['identity_id'] for row in repo.people(q='Demo')['items']])
 
+    def test_people_filters_use_existing_identity_and_confirmed_counts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'people.sqlite'
+            path.write_bytes(self.config.database.fixture_path.read_bytes())
+            with closing(sqlite3.connect(path)) as conn:
+                conn.execute('ALTER TABLE identities ADD COLUMN person_favorite INTEGER DEFAULT 0')
+                conn.execute('ALTER TABLE identities ADD COLUMN person_pinned INTEGER DEFAULT 0')
+                conn.execute('UPDATE identities SET person_favorite=1 WHERE identity_id=1')
+                conn.execute('UPDATE identities SET person_pinned=1 WHERE identity_id=2')
+                conn.commit()
+            repo = StudioRepository(ReadOnlySQLite(path), self.config)
+            self.assertEqual([x['identity_id'] for x in repo.people(name='Alex')['items']], [1])
+            self.assertEqual([x['identity_id'] for x in repo.people(alias='alex_demo')['items']], [1])
+            self.assertEqual([x['identity_id'] for x in repo.people(favorite=True)['items']], [1])
+            self.assertEqual([x['identity_id'] for x in repo.people(pinned=True)['items']], [2])
+            counts = {x['identity_id']: x['photo_count'] for x in repo.people()['items']}
+            self.assertEqual([x['identity_id'] for x in repo.people(min_photos=counts[1],max_photos=counts[1])['items']],
+                             [key for key, value in counts.items() if value == counts[1]])
+            self.assertRaises(StudioUnavailable, repo.people, min_photos=10, max_photos=1)
+        self.assertRaises(StudioUnavailable, self.repo.people, favorite=True)
+
     def test_unassigned_does_not_promote_folder_evidence(self):
         rows=self.repo.browse(assignment='unassigned')['items']
         self.assertTrue(all(r['file_id']%3==0 for r in rows))

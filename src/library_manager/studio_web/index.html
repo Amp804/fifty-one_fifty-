@@ -34,6 +34,7 @@
       <div id="active-filters" aria-label="Active filters"></div>
       <div id="drop-target" aria-hidden="true">Drop a reference</div>
       <section id="search-dropdown" aria-label="Search filters" hidden>
+      <div id="photo-filter-groups">
       <details class="search-group" name="search-group">
         <summary id="search-by">Search by</summary>
         <div id="mode-panel" class="search-pop">
@@ -86,12 +87,24 @@
         </div>
       </details>
       <button id="clear" type="button" class="text-button">Clear all filters</button>
+      </div>
+      <div id="people-filter-groups" hidden>
+        <details class="search-group" open><summary>People</summary><div id="people-filter-fields">
+          <label>Display name<input id="people-filter-name" maxlength="200"></label>
+          <label>Alias<input id="people-filter-alias" maxlength="200"></label>
+          <label class="inline-check" id="people-favorite-filter"><input id="people-filter-favorite" type="checkbox">Favorites only</label>
+          <label class="inline-check" id="people-pinned-filter"><input id="people-filter-pinned" type="checkbox">Pinned only</label>
+          <label>Minimum confirmed photos<input id="people-filter-min" type="number" min="0" max="1000000"></label>
+          <label>Maximum confirmed photos<input id="people-filter-max" type="number" min="0" max="1000000"></label>
+          <button type="button" id="people-apply">Apply filters</button><button type="button" id="people-clear" class="text-button">Clear People filters</button>
+        </div></details>
+      </div>
       </section>
     </form>
     <div id="gallery-scroll" role="region" aria-label="Gallery workspace" tabindex="0">
     <div id="view-note" class="view-note" hidden></div>
     <button type="button" id="people-create" hidden>Create person</button><div id="draft-navigation" hidden><button type="button" class="text-button" id="all-drafts">← Dataset drafts</button></div>
-    <div class="collection-bar"><div><span class="status-dot"></span><span id="result-count" aria-live="polite">Connecting to your library…</span><button id="clear-person" hidden class="text-button">← All photos</button></div><div class="view-options"><label class="thumbnail-label">Thumbnail size<input id="thumbnail-size" type="range" min="180" max="340" value="240" step="20"></label><label>Sort<select id="sort" form="filters" name="sort"><option value="file_id">File ID</option><option value="filename">Filename</option><option value="tags">Tags</option><option value="person">Person</option><option value="date_added">Date added (first seen)</option></select></label><button id="direction" aria-label="Reverse sort order">↑</button></div></div>
+    <div class="collection-bar"><div><span class="status-dot"></span><span id="result-count" aria-live="polite">Connecting to your library…</span><button id="clear-person" hidden class="text-button">← All photos</button></div><div class="view-options"><label>Display<select id="display-mode"><option value="justified">Justified</option><option value="square">Square</option><option value="original">Original aspect</option></select></label><label class="thumbnail-label">Thumbnail size<input id="thumbnail-size" type="range" min="180" max="340" value="240" step="20"></label><label>Sort<select id="sort" form="filters" name="sort"><option value="file_id">File ID</option><option value="filename">Filename</option><option value="tags">Tags</option><option value="person">Person</option><option value="date_added">Date added (first seen)</option></select></label><button id="direction" aria-label="Reverse sort order">↑</button></div></div>
     <div class="browse-controls">
       <div class="selection-tools"><span id="selection-count" aria-live="polite">0 selected</span><button id="select-page" type="button">Select page</button><button id="clear-selection" type="button">Clear selection</button><button id="assign-people" type="button" hidden>Assign people</button><details id="ai-tools"><summary>AI tools</summary><div class="menu-panel"><strong>Selected files</strong><p id="ai-selection-note">Select one or more files.</p><button disabled>Run existing AI tool · adapter needed</button><button disabled>Use Search by for face similarity</button><button disabled>Body-region compatibility · planned</button><p>No AI job runs from this menu yet.</p></div></details></div>
       <details id="organize"><summary>Organize</summary><div class="menu-panel">
@@ -101,7 +114,7 @@
         <button type="button" id="export-uuids">Download fixed UUID list</button><button type="button" id="export-handoff">Export selected file locations and tags</button>
         <button type="button" id="consolidation-preview" hidden>Preview person folder consolidation</button>
       </div></details>
-      <details id="settings"><summary>⚙ Settings</summary><div class="menu-panel"><details id="gpu-settings"><summary>AI &amp; GPU</summary><label>Preferred search device<select id="gpu-device"><option value="auto">Auto</option><option value="cpu">CPU</option></select></label><label class="inline-check"><input type="checkbox" id="gpu-fallback">Allow CPU fallback</label><label class="inline-check"><input type="checkbox" id="gpu-warm">Keep model warm</label><button type="button" id="release-model">Release models</button><p id="device-status"></p></details><details><summary>Inspector sections</summary><div id="inspector-fields"></div></details><label class="appearance-option"><input type="checkbox" id="show-borders">Show module borders</label><details open><summary>Photo information</summary><div id="photo-fields"></div><p>Choose any combination. More information stays in the inspector. Preferences are saved in this browser.</p></details></div></details>
+      <details id="settings"><summary>⚙ Settings</summary><div class="menu-panel"><details id="gpu-settings"><summary>AI &amp; GPU</summary><label>Preferred search device<select id="gpu-device"><option value="auto">Auto</option><option value="cpu">CPU</option></select></label><label class="inline-check"><input type="checkbox" id="gpu-fallback">Allow CPU fallback</label><label class="inline-check"><input type="checkbox" id="gpu-warm">Keep model warm</label><button type="button" id="release-model">Release models</button><p id="device-status"></p></details><details><summary>Inspector sections</summary><div id="inspector-fields"></div></details><label class="appearance-option"><input type="checkbox" id="show-borders">Show module borders</label></div></details>
       <div class="page-controls"><button id="previous-top" aria-label="Previous page" disabled>←</button><span id="page-number-top">Page 1</span><button id="next-top" aria-label="Next page" disabled>→</button><label>Go to page<input id="jump-page" type="number" min="1" step="1" value="1"></label><button id="go-page">Go</button></div>
     </div>
     <div id="notice" role="status" hidden></div>
@@ -221,5 +234,5 @@
   <div class="inspector-heading"><span class="eyebrow">PHOTO DETAILS</span><button id="close-inspector" aria-label="Close photo inspector">✕</button></div>
   <div id="inspector-content"></div>
 </aside>
-<template id="photo-card"><article class="photo-card"><label class="select-photo"><input type="checkbox" class="photo-check"><span>Select</span></label><button class="photo-open"><div class="image-wrap"><img loading="lazy" decoding="async" alt=""><span class="preview-fallback" hidden>Preview unavailable</span><span class="open-hint">Inspect ↗</span></div></button><div class="card-info"><div class="card-top"><strong class="filename"></strong><span class="file-type"></span></div><div class="identity-link"></div><div class="card-bottom"><span class="person-label"></span><span class="file-id"></span></div><div class="extra-fields"></div><details class="card-more"><summary>Details</summary><div class="hover-details"></div></details></div></article></template>
+<template id="photo-card"><article class="photo-card"><label class="select-photo"><input type="checkbox" class="photo-check"><span>Select</span></label><button class="photo-open"><div class="image-wrap"><img loading="lazy" decoding="async" alt=""><span class="preview-fallback" hidden>Preview unavailable</span><span class="open-hint">Inspect ↗</span></div></button><div class="card-info"><div class="card-bottom"><span class="person-label"></span></div></div></article></template>
 </body></html>

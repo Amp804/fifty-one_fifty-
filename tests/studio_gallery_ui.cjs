@@ -43,7 +43,8 @@ async function checkGallery(browser, width, scale) {
   await loc('#grid .photo-check').first().check();
   assert.ok(await loc('#move-selection').isHidden(), 'Read-only fixture has no move action');
   assert.ok(await loc('#managed-files').isHidden(), 'Read-only fixture has no managed controls');
-  const uuid = await loc('#grid .identity-link a').first().innerText();
+  const firstId = await loc('#grid .photo-card[data-file-id]').first().getAttribute('data-file-id');
+  const uuid = (await (await page.request.get(base+'/studio/files/'+firstId+'?profile=fixture')).json()).data.asset_id;
   assert.match(uuid, /^[0-9a-f-]{36}$/i);
   async function screenshot(name) {
     if (width === 1280 && process.env.STUDIO_TEST_SCREENSHOTS) {
@@ -151,7 +152,7 @@ async function checkGallery(browser, width, scale) {
   await page.keyboard.press('Escape');
   await loc('[data-view="people"]').click();
   await loc('#grid .portrait-open').first().waitFor();
-  assert.ok(await trigger.isHidden());
+  assert.ok(await trigger.isVisible());
   assert.ok(await loc('#q').isVisible());
   await loc('#grid .portrait-open').first().click();
   await waitGrid();
@@ -185,7 +186,7 @@ async function checkReferenceSearch(browser, entry) {
   };
   await page.goto(base + '/studio?profile=fixture');
   await inspect.waitFor();
-  const uuid = await anchor.locator('.identity-link a').innerText();
+  const uuid = (await (await page.request.get(base+'/studio/files/1?profile=fixture')).json()).data.asset_id;
   assert.match(uuid, /^[0-9a-f-]{36}$/i);
   await loc('#filter-toggle').click();
   await loc('input[name=include]').fill('warm');

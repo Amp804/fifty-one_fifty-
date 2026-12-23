@@ -57,7 +57,7 @@ class StudioRepository:
         people = ({'identity_id', 'identity_type', 'canonical_label'} <= self.columns('identities')
                   and {'file_id', 'identity_id', 'link_type', 'source'} <= self.columns('file_identity_links'))
         aliases = people and {'identity_id', 'alias_text'} <= self.columns('identity_aliases')
-        return dict(tags=tags, people=people, aliases=aliases, date_added='first_seen' in files,
+        return dict(tags=tags, people=people, aliases=aliases, people_preferences={'person_favorite', 'person_pinned'} <= self.columns('identities'), date_added='first_seen' in files,
                     sex=False, race=False, caption=False, editing=False, suggestions=False,
                     sorts=['file_id', 'filename'] + (['tags'] if tags else []) +
                           (['person'] if people else []) + (['date_added'] if 'first_seen' in files else []))
@@ -174,16 +174,34 @@ class StudioRepository:
         clause, values = self._person_filter(query, None, caps)
         return self.db.fetch_all(f'SELECT i.identity_id, i.canonical_label FROM identities i WHERE {PERSON} AND ({clause}) ORDER BY i.identity_id LIMIT 21', values)
 
-    def people(self, q: str = '', offset: int = 0, limit: int = 48) -> dict:
+    def people(self, q: str = '', offset: int = 0, limit: int = 48, *, name: str = '', alias: str = '', favorite: bool = False, pinned: bool = False, min_photos: int | None = None, max_photos: int | None = None) -> dict:
         if not 1 <= limit <= 60 or not 0 <= offset <= 9_007_199_254_740_000:
             raise StudioUnavailable('People windows are limited to 60 profiles and a safely representable offset.')
         caps = self.capabilities()
         if not caps['people']:
             raise StudioUnavailable('Person profiles are unavailable in this catalog.')
         clause, args = self._person_filter(q, None, caps)
+        conditions = [PERSON, f'({clause})']
+        if name:
+            conditions.append("COALESCE(i.canonical_label, '') LIKE ? ESCAPE '!' COLLATE NOCASE")
+            args.append('%' + literal_like(name) + '%')
+        if alias:
+            if not caps['aliases']: raise StudioUnavailable('Person aliases are unavailable in this catalog.')
+            conditions.append("EXISTS (SELECT 1 FROM identity_aliases a WHERE a.identity_id=i.identity_id AND a.alias_text LIKE ? ESCAPE '!' COLLATE NOCASE)")
+            args.append('%' + literal_like(alias) + '%')
+        if favorite or pinned:
+            if not caps['people_preferences']: raise StudioUnavailable('Favorite and pinned profiles are unavailable in this catalog.')
+            if favorite: conditions.append('i.person_favorite=1')
+            if pinned: conditions.append('i.person_pinned=1')
+        if min_photos is not None and max_photos is not None and min_photos > max_photos:
+            raise StudioUnavailable('Minimum photo count cannot exceed maximum.')
+        count_sql = f"(SELECT COUNT(DISTINCT l.file_id) FROM file_identity_links l JOIN files f ON f.file_id=l.file_id WHERE l.identity_id=i.identity_id AND {CONFIRMED})"
+        if min_photos is not None: conditions.append(count_sql+' >= ?'); args.append(min_photos)
+        if max_photos is not None: conditions.append(count_sql+' <= ?'); args.append(max_photos)
         uuid_field = ', i.person_uuid' if 'person_uuid' in self.columns('identities') else ''
-        rows = self.db.fetch_all(f'''SELECT i.identity_id, i.canonical_label{uuid_field} FROM identities i
-            WHERE {PERSON} AND ({clause}) ORDER BY i.canonical_label COLLATE NOCASE, i.identity_id LIMIT ? OFFSET ?''', [*args, limit+1, offset])
+        preference_fields = ', i.person_favorite, i.person_pinned' if caps['people_preferences'] else ''
+        rows = self.db.fetch_all(f'''SELECT i.identity_id, i.canonical_label{uuid_field}{preference_fields} FROM identities i
+            WHERE {' AND '.join(conditions)} ORDER BY i.canonical_label COLLATE NOCASE, i.identity_id LIMIT ? OFFSET ?''', [*args, limit+1, offset])
         more, rows = len(rows) > limit, rows[:limit]
         for row in rows:
             pid = row['identity_id']

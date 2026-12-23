@@ -136,3 +136,45 @@ body:not(.module-borders) :is(.sidebar,.toolbar,.photo-card,.card-bottom,.inspec
 .inspector-person .assignment-initial{width:44px;height:44px;flex:0 0 44px;border-radius:50%;background:#334b3c}
 
 #people-assignment .assignment-person input[type=checkbox]{width:16px;min-width:16px;padding:0;accent-color:var(--mint)}
+
+/* Photo display modes: metadata stays in the inspector. */
+#grid:is([data-layout=justified],[data-layout=square],[data-layout=original]) .photo-card:not(.related-stack){content-visibility:visible;contain-intrinsic-size:none;background:transparent;border:0;border-radius:5px;box-shadow:none;overflow:visible;transform:none}
+#grid:is([data-layout=justified],[data-layout=square],[data-layout=original]) .photo-card:not(.related-stack):hover{box-shadow:none;transform:none}
+#grid:is([data-layout=justified],[data-layout=square],[data-layout=original]) .photo-open{overflow:hidden;border-radius:5px}
+#grid:is([data-layout=justified],[data-layout=original]) .image-wrap{aspect-ratio:var(--aspect,1)}
+#grid[data-layout=square] .image-wrap{aspect-ratio:1}
+#grid[data-layout=square] .image-wrap img{object-fit:cover}
+#grid:is([data-layout=justified],[data-layout=square],[data-layout=original]) .card-info{padding:4px 2px 2px;min-height:0}
+#grid:is([data-layout=justified],[data-layout=square],[data-layout=original]) .card-bottom{border:0;padding:0;display:block}
+#grid:is([data-layout=justified],[data-layout=square],[data-layout=original]) .person-label{display:block;max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+#grid[data-layout=justified]{display:flex;flex-wrap:wrap;gap:8px;align-items:flex-start}
+#grid[data-layout=justified]>.photo-card:not(.related-stack){flex:var(--aspect,1) 1 calc(var(--tile) * var(--aspect,1));min-width:0}
+#grid[data-layout=justified]::after{content:'';flex:1000 1 0}
+#grid[data-layout=square]{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(var(--tile),100%),1fr));gap:8px;align-items:start}
+#grid[data-layout=original]{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(var(--tile),100%),1fr));grid-auto-rows:1px;gap:0 8px;align-items:start}
+#grid[data-layout=original]>.photo-card{grid-row-end:span var(--masonry-span,1);align-self:start;width:100%}
+#grid:is([data-layout=justified],[data-layout=square],[data-layout=original]) .select-photo{opacity:0;transition:opacity .15s}
+#grid:is([data-layout=justified],[data-layout=square],[data-layout=original]) .photo-card:hover .select-photo,
+#grid:is([data-layout=justified],[data-layout=square],[data-layout=original]) .photo-card:focus-within .select-photo,
+#grid:is([data-layout=justified],[data-layout=square],[data-layout=original]) .batch-selected .select-photo,
+body.selection-active #grid .select-photo{opacity:1}
+@media(hover:none){#grid .select-photo{opacity:1!important}}
+@media(max-width:1100px){.view-options .thumbnail-label{display:flex!important}}
+.view-options #display-mode{width:auto}
+#people-filter-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;padding:12px}
+#people-filter-fields button{align-self:end}
+#grid .people-card{background:transparent;border:0;box-shadow:none;overflow:visible;text-align:center;padding:10px;position:relative}
+#grid .people-card:hover{transform:none;box-shadow:none}
+.people-card .portrait-open{position:relative}
+.people-card .has-person-actions::after{content:'⋯';position:absolute;right:9px;bottom:9px;padding:1px 7px;border-radius:50%;background:#17211dcc;color:#fff;opacity:0;transition:opacity .15s}
+.people-card:hover .has-person-actions::after,.people-card:focus-within .has-person-actions::after{opacity:1}
+.person-actions{position:absolute;right:4px;top:4px;z-index:3;opacity:0}
+.people-card:hover .person-actions,.people-card:focus-within .person-actions,.person-actions[open]{opacity:1}
+.person-actions summary{cursor:pointer;list-style:none;font-size:22px;line-height:1;padding:5px 9px;border-radius:6px;background:#24312bd9}
+.person-actions summary::-webkit-details-marker{display:none}
+.person-actions button{display:block;position:absolute;right:0;top:100%;white-space:nowrap;box-shadow:0 6px 20px #0009}
+@media(hover:none){.person-actions{opacity:1}}
+
+#grid:is([data-layout=justified],[data-layout=square],[data-layout=original]) .person-label{display:flex;gap:3px;overflow:visible} .person-names{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.people-overflow{flex:none;white-space:nowrap}
+
+@media(max-width:760px){.view-options{flex-wrap:wrap;justify-content:flex-start}.view-options #sort{width:120px}.view-options #display-mode{max-width:150px}.view-options .thumbnail-label{display:flex!important}}

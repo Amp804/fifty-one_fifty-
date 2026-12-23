@@ -31,7 +31,7 @@ const StudioSearch=(()=>{
     if (group) group.open = true;
     panel.hidden = false;
     $('#filter-toggle').setAttribute('aria-expanded', 'true');
-    if (groupAlreadyOpen && $('#filter-fields').closest('details').open) {
+    if (state.view!=='people' && groupAlreadyOpen && $('#filter-fields').closest('details').open) {
       loadFields().catch(error => notice(error.message, true));
     }
   }
@@ -324,15 +324,8 @@ const StudioSearch=(()=>{
       const d=element('details',undefined,'photo-card related-stack');
       d.append(element('summary',(exact?'Exact file matches':'Possible variants')+' · '+group.size));
       const image=element('img');image.src=media(r.file_id,256);image.alt='Representative photo';$('summary',d).prepend(image);
-      for(const member of members){
-        const card=renderPhoto(member),info=$('.extra-fields',card);
-        const siblings=members.filter(m=>m!==member&&m.exact_hash&&m.exact_hash===member.exact_hash);
-        if(siblings.length)info.append(element('p','Same stored SHA-256 as '+siblings.map(m=>'#'+m.file_id).join(', '),'compact-field'));
-        for(const m of members)for(const [other,tier] of m.variant_candidates||[]){
-          if(m.file_id===member.file_id||other===member.file_id)info.append(element('p','Candidate · '+tier+' · #'+(other===member.file_id?m.file_id:other),'compact-field'));
-        }
-        d.append(card);
-      }out.push(d);
+      for(const member of members)d.append(renderPhoto(member));
+      out.push(d);
     }return out;
   }
   function init(){
