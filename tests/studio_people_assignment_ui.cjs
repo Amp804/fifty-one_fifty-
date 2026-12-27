@@ -1,0 +1,52 @@
+'use strict';
+const assert=require('node:assert/strict');const path=require('node:path');const {chromium}=require('playwright-core');
+(async()=>{
+ const browser=await chromium.launch({headless:true,executablePath:process.env.STUDIO_TEST_CHROMIUM});
+ const page=await browser.newPage({viewport:{width:1280,height:850},reducedMotion:'reduce'});const errors=[];page.on('pageerror',e=>errors.push(e.message));
+ const card=n=>page.locator(`.photo-card[data-file-id="${n}"]`);
+ const choose=async name=>{await page.getByRole('checkbox',{name:new RegExp(`^Select ${name} \\(person `)}).check();};
+ const review=async()=>{await page.locator('#assignment-preview').click();try{await page.locator('#assignment-confirm').waitFor({state:'visible',timeout:5000});}catch(e){throw Error('Preview failed: '+await page.locator('#assignment-review').innerText());}};
+ const apply=async()=>{await review();await page.locator('#assignment-confirm').click();await page.getByText(/associations? changed/).waitFor();};
+ const close=async()=>{await page.locator('#assignment-cancel').click();await page.locator('#people-assignment').waitFor({state:'hidden'});};
+ try{
+  await page.goto(process.argv[2]+'/studio?profile=fixture');await card(3).locator('.photo-check').check();
+  await page.locator('#assign-people').click();await choose('Demo Alex');await review();await page.keyboard.press('Escape');await page.locator('#people-assignment').waitFor({state:'hidden'});assert.equal(await page.locator('#assign-people').evaluate(el=>el===document.activeElement),true);
+  await card(3).locator('.photo-open').click();await page.getByText('No reviewed associations.').waitFor();await page.locator('#close-inspector').click();
+  await page.locator('#assign-people').click();await choose('Demo Alex');await review();
+  const changed=await page.evaluate(async()=>{
+    const get=async route=>{const r=await fetch('/studio/'+route+(route.includes('?')?'&':'?')+'profile=fixture');return (await r.json()).data;};
+    const post=async(route,body)=>{const r=await fetch('/studio/'+route+'?profile=fixture',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});return (await r.json()).data;};
+    const person=(await get('people-edit?q=Demo%20Alex')).items[0], image=(await get('files?limit=6')).items.find(x=>x.file_id===3);
+    const selection={image_uuids:[image.asset_id],person_uuids:[person.person_uuid],action:'assign',status:'suggested',replace:false,faces:[]};
+    const preview=await post('people-associations/preview',selection);return (await post('people-associations/apply',{selection,preview_digest:preview.preview_digest})).operation_id;
+  });
+  await page.locator('#assignment-confirm').click();await page.getByText(/Preview is stale/).waitFor();assert.equal(await page.locator('#assignment-confirm').isHidden(),true);
+  await page.request.post(process.argv[2]+`/studio/people-associations/operations/${changed}/reverse?profile=fixture`);await close();
+  await page.locator('#assign-people').click();await page.locator('#assignment-create').click();await page.locator('#people-name').fill('New Person');await page.locator('#people-alias-input').fill('Friendly Alias');await page.locator('#people-alias-add').click();await page.locator('#people-save').click();
+  await page.locator('#people-editor').waitFor({state:'hidden'});await page.getByText('1 person selected · New Person').waitFor();
+  await page.locator('#assignment-search').fill('Friendly Alias');await page.locator('#assignment-search-button').click();await page.getByRole('checkbox',{name:/^Select New Person \(person /}).waitFor();
+  await review();await page.screenshot({path:path.join(process.env.STUDIO_TEST_SCREENSHOTS,'people-assignment.png'),animations:'disabled'});
+  await page.locator('#assignment-confirm').click();await page.getByText('1 association changed. You can undo this operation.').waitFor();await page.locator('#assignment-undo').click();await page.getByText('Operation reversed.').waitFor();await apply();await close();
+  assert.equal(await card(3).locator('.photo-check').isChecked(),true);
+  await card(6).locator('.photo-check').check();await page.locator('#assign-people').click();await choose('Demo Sam');await apply();await close();
+  assert.equal(await card(3).locator('.photo-check').isChecked(),true);assert.equal(await card(6).locator('.photo-check').isChecked(),true);
+  await card(6).locator('.photo-check').uncheck();await page.locator('#assign-people').click();await choose('Demo Alex');await choose('Demo Sam');await apply();await close();
+  await card(3).locator('.photo-open').click();await page.locator('.inspector-person').filter({hasText:'New Person'}).waitFor();
+  await page.locator('.inspector-person').filter({hasText:'Demo Alex'}).waitFor();await page.locator('.inspector-person').filter({hasText:'Demo Sam'}).waitFor();
+  await page.screenshot({path:path.join(process.env.STUDIO_TEST_SCREENSHOTS,'people-assignment-inspector.png'),animations:'disabled'});
+  await page.getByRole('button',{name:'Manage people'}).click();await choose('Demo Alex');await page.locator('#assignment-action').selectOption('remove');await apply();await close();
+  await page.locator('.inspector-person').filter({hasText:'Demo Sam'}).waitFor();assert.equal(await page.locator('.inspector-person').filter({hasText:'Demo Alex'}).count(),0);
+  await page.reload();await card(3).locator('.photo-open').click();await page.locator('.inspector-person').filter({hasText:'New Person'}).waitFor();
+  assert.equal(await page.locator('.inspector-person').filter({hasText:'Demo Alex'}).count(),0);
+  await page.locator('#close-inspector').click();await card(6).locator('.photo-check').check();await page.locator('#assign-people').click();await choose('Demo Alex');
+  await page.locator('#assignment-action').selectOption('suggested');await apply();await close();
+  await card(6).locator('.photo-open').click();await page.locator('.inspector-person').filter({hasText:'Demo Alex'}).getByText('suggested').waitFor();
+  await page.getByRole('button',{name:'Manage people'}).click();await choose('Demo Alex');await page.locator('#assignment-preview').click();await page.getByText(/explicit replacement required/).waitFor();assert.equal(await page.locator('#assignment-confirm').isHidden(),true);await page.locator('#assignment-replace').check();await apply();await close();
+  await page.locator('.inspector-person').filter({hasText:'Demo Alex'}).getByText('confirmed').waitFor();
+  await page.getByRole('button',{name:'Manage people'}).click();await choose('Demo Alex');await page.locator('#assignment-action').selectOption('rejected');await page.locator('#assignment-replace').check();await apply();await close();
+  await page.locator('.inspector-person').filter({hasText:'Demo Alex'}).getByText('rejected').waitFor();
+  await page.locator('.inspector-person').filter({hasText:'Demo Alex'}).getByRole('button',{name:'Demo Alex'}).click();
+  await page.getByRole('heading',{name:'Demo Alex',exact:true}).waitFor();
+  assert.deepEqual(errors,[]);
+ }finally{await browser.close();}
+})().catch(e=>{console.error(e);process.exitCode=1;});

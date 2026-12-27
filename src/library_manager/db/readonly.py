@@ -888,6 +888,9 @@ class ReadOnlySQLite:
     def uri(self) -> str:
         return self.db_path.resolve().as_uri() + "?mode=ro"
 
+    def _prepare_connection(self, conn: sqlite3.Connection) -> None:
+        """Trusted subclasses can attach read-only views before sealing the facade."""
+
     def connect(
         self,
         *,
@@ -913,6 +916,7 @@ class ReadOnlySQLite:
         try:
             if not isinstance(conn, _DeadlineConnection):
                 raise RuntimeError("read-only SQLite deadline connection unavailable")
+            self._prepare_connection(conn)
             conn.begin_initialization_trace()
             conn.configure_deadline(active_deadline, self.query_timeout_ms)
             conn.row_factory = sqlite3.Row

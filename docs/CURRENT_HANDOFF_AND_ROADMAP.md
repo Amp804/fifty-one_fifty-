@@ -409,3 +409,36 @@ Start with the user's active scope. Keep the read-only folder inventory separate
 from any move, intake, UUID write or model job. The earlier SigLIP2 publication
 task is complete. Any production manifest still requires fresh verification and
 separate authorization. **DO NOT DELETE THE OLD LIBRARY COPY YET.**
+
+## People: future architecture after the manual foundation
+
+The following are roadmap requirements, not authorization to run migrations, move
+files, alter metadata or enable production writers. People remain virtual and
+identified by stable person UUIDs; existing person identities must be preserved.
+
+- **Physical identity folders:** optional reviewed consolidation through guarded
+  operations, preserving original filenames and one physical copy of a photo
+  even when multiple people are associated.
+- **Portable recovery:** versioned `person.json` records should include person
+  UUIDs, aliases, associated image UUIDs, confirmed attributes and provenance,
+  selected references and crop coordinates. Reconstruction after SQLite damage
+  must detect conflicts and complement verified backups.
+- **Metadata import:** retain raw and normalized EXIF, XMP, IPTC, Windows
+  Keywords and filename evidence; support reviewed spelling corrections,
+  synonyms, dictionaries, person links and user classifications.
+- **Representative processing:** reuse existing face, pose and body evidence;
+  select representatives before expensive processing. Record independent head
+  and torso orientations with manual correction, visibility, obstruction and
+  body crop coordinates; consider optional segmentation, DINO and other reference
+  embeddings without processing the entire library unnecessarily.
+- **Advanced search:** search representative references first, narrow to
+  associated photos and optionally expand to the full library. Provide manual
+  parameters, optional AI assistance, saved searches and smart collections.
+- **People management:** reviewed profile merge and split, duplicate detection,
+  optional face-grouping suggestions, reference quality management, virtual
+  albums and collections, and training dataset integration.
+
+Person-level attributes, image-specific appearances and image metadata must stay
+separate. Future inherited searches should resolve shared attributes at query time
+and permit appearance-level exceptions, rather than duplicating person data onto
+all images.

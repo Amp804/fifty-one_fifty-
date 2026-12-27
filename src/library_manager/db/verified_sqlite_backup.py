@@ -114,6 +114,7 @@ class _BackupRuntimeState:
     connection_retirement_failures: int = 0
     cursor_close_failures: int = 0
     sidecar_observation_failures: int = 0
+    sidecar_observation_errors: list[dict[str, Any]] = field(default_factory=list)
     backup_connections_opened: int = 0
     backup_connections_retired: int = 0
     active_backup_connection_ids: set[int] = field(default_factory=set)
@@ -213,6 +214,18 @@ def _artifact_stat_evidence(details: os.stat_result) -> dict[str, int]:
     return evidence
 
 
+def _artifact_evidence_matches(
+    expected: dict[str, int], observed: dict[str, int],
+) -> bool:
+    # Reads can update last-access time asynchronously, even after the
+    # reader has closed. It is recorded for diagnosis, but is not evidence
+    # that the object or its contents changed.
+    return (
+        {key: value for key, value in expected.items() if key != "atime_ns"}
+        == {key: value for key, value in observed.items() if key != "atime_ns"}
+    )
+
+
 def _stable_artifact_filesystem_identity(
     details: os.stat_result,
 ) -> dict[str, int]:
@@ -244,7 +257,9 @@ def _sidecar_complete_evidence_matches(
         and observation.parent_identity == parent_identity
         and observation.stable_filesystem_identity
         == _stable_artifact_filesystem_identity(details)
-        and observation.stat_evidence == _artifact_stat_evidence(details)
+        and _artifact_evidence_matches(
+            observation.stat_evidence, _artifact_stat_evidence(details)
+        )
     )
 
 
@@ -261,7 +276,9 @@ def _database_seal_matches(
         and seal.parent_identity == parent_identity
         and seal.stable_filesystem_identity
         == _stable_artifact_filesystem_identity(details)
-        and seal.stat_evidence == _artifact_stat_evidence(details)
+        and _artifact_evidence_matches(
+            seal.stat_evidence, _artifact_stat_evidence(details)
+        )
     )
 
 
@@ -338,8 +355,8 @@ def _open_windows_delete_handle(path: Path) -> tuple[Any, dict[str, int]]:
     create_file.restype = wintypes.HANDLE
     handle = create_file(
         str(path),
-        0x00010000,  # DELETE
-        0x00000001 | 0x00000002,  # FILE_SHARE_READ | FILE_SHARE_WRITE
+        0x00010000 | 0x00000080,  # DELETE | FILE_READ_ATTRIBUTES
+        0x00000001,  # FILE_SHARE_READ (deny competing data writes and replacement)
         None,
         3,  # OPEN_EXISTING
         0x00000080 | 0x00200000,  # NORMAL | OPEN_REPARSE_POINT
@@ -423,8 +440,8 @@ class VerifiedSQLiteBackup:
         """Delete only the object bound to an open Windows file handle.
 
         Pathname deletion is deliberately unsupported here.  The handle is
-        opened with delete sharing disabled, its stable identity is compared
-        after opening, and the delete disposition is applied to that handle.
+        opened with write/delete sharing disabled, its identity and mutation
+        evidence are rechecked after opening, and disposition uses that handle.
         This prevents a replacement at the candidate pathname from becoming
         the object removed by cleanup.
         """
@@ -451,15 +468,33 @@ class VerifiedSQLiteBackup:
                 )
                 or (
                     expected_stat_evidence is not None
-                    and _artifact_stat_evidence(details) != expected_stat_evidence
+                    and not _artifact_evidence_matches(
+                        expected_stat_evidence, _artifact_stat_evidence(details)
+                    )
                 )
             ):
                 return False
+            bound_identity = {
+                **_object_identity(details),
+                "link_count": int(details.st_nlink),
+            }
             handle, handle_identity = _open_windows_delete_handle(path)
-            if any(
-                key in expected_identity
-                and handle_identity.get(key) != expected_identity.get(key)
-                for key in ("device", "inode", "file_attributes", "link_count")
+            if handle_identity != bound_identity:
+                return False
+            # Recheck the pathname evidence while the handle excludes
+            # replacement and other data writers, then bind the disposition to
+            # that exact handle. Metadata/link-count changes still fail closed.
+            current = os.lstat(path)
+            if (
+                _object_identity(current) != _object_identity(details)
+                or int(current.st_nlink) != bound_identity["link_count"]
+                or (
+                    expected_stat_evidence is not None
+                    and not _artifact_evidence_matches(
+                        expected_stat_evidence, _artifact_stat_evidence(current)
+                    )
+                )
+                or _windows_handle_identity(handle) != bound_identity
             ):
                 return False
             _delete_windows_handle(handle)
@@ -487,10 +522,12 @@ class VerifiedSQLiteBackup:
         """Seal exact sidecars while the mutating SQLite connection remains open."""
 
         sealed: list[_OwnedTemporarySidecarObservation] = []
+        role = "reservation"
         try:
             if not self._cleanup_parent_is_proven(reservation):
                 raise OSError("backup parent identity is not proven")
             for artifact in reservation.owned_temporary_artifacts[1:]:
+                role = artifact.role
                 if (
                     artifact.path.parent != reservation.parent
                     or artifact.canonical_path_key
@@ -538,6 +575,10 @@ class VerifiedSQLiteBackup:
                 raise OSError("backup parent identity changed during observation")
         except BaseException:
             reservation.runtime_state.sidecar_observation_failures += 1
+            reservation.runtime_state.sidecar_observation_errors.append(
+                {"stage": "before_connection_close", "artifact_role": role,
+                 "reason": "sidecar_observation_unproven"}
+            )
             return ()
         return tuple(sealed)
 
@@ -546,16 +587,25 @@ class VerifiedSQLiteBackup:
         reservation: _BackupReservation,
         sealed: tuple[_OwnedTemporarySidecarObservation, ...],
     ) -> None:
-        """Accept close-time disappearance; otherwise require the exact seal."""
+        """Accept close-time disappearance or the same sealed object."""
 
+        role = "reservation"
+        changed_fields: list[str] = []
         try:
             if not self._cleanup_parent_is_proven(reservation):
                 raise OSError("backup parent identity is not proven")
             for observation in sealed:
+                role = observation.role
+                changed_fields = []
                 try:
                     details = os.lstat(observation.path)
                 except FileNotFoundError:
                     continue
+                current_evidence = _artifact_stat_evidence(details)
+                changed_fields = sorted(
+                    key for key in current_evidence.keys() | observation.stat_evidence.keys()
+                    if current_evidence.get(key) != observation.stat_evidence.get(key)
+                )
                 if (
                     os.path.islink(observation.path)
                     or not stat.S_ISREG(details.st_mode)
@@ -574,6 +624,10 @@ class VerifiedSQLiteBackup:
                 raise OSError("backup parent identity changed after close")
         except BaseException:
             reservation.runtime_state.sidecar_observation_failures += 1
+            reservation.runtime_state.sidecar_observation_errors.append(
+                {"stage": "after_connection_close", "artifact_role": role,
+                 "reason": "sidecar_seal_unproven", "changed_fields": changed_fields}
+            )
 
     def _seal_temporary_database_after_connection_close(
         self,
@@ -596,6 +650,10 @@ class VerifiedSQLiteBackup:
             )
         except BaseException:
             reservation.runtime_state.sidecar_observation_failures += 1
+            reservation.runtime_state.sidecar_observation_errors.append(
+                {"stage": "after_connection_close", "artifact_role": "database",
+                 "reason": "temporary_database_identity_unproven"}
+            )
 
     @staticmethod
     def _backup_retirement_is_proven(reservation: _BackupReservation) -> bool:
@@ -630,6 +688,7 @@ class VerifiedSQLiteBackup:
                     "sidecar_observation_failure_count": (
                         state.sidecar_observation_failures
                     ),
+                    "sidecar_observation_errors": state.sidecar_observation_errors,
                     "backup_connection_count": state.backup_connections_opened,
                     "retired_backup_connection_count": (
                         state.backup_connections_retired
@@ -1159,8 +1218,13 @@ class VerifiedSQLiteBackup:
         reservation: _BackupReservation | None,
         *,
         diagnostics: dict[str, Any] | None = None,
+        published_stat_evidence: dict[str, int] | None = None,
     ) -> str:
-        """Remove only containment- and ownership-proven temporary artifacts."""
+        """Remove only containment- and ownership-proven temporary artifacts.
+
+        Publication may explicitly supply the verified two-link seal to retire
+        the temporary name. Failure cleanup cannot remove that name.
+        """
 
         cleanup_evidence: dict[str, Any] = {
             "cleanup_version": self._policy.cleanup_version,
@@ -1204,9 +1268,19 @@ class VerifiedSQLiteBackup:
                     except OSError:
                         fail("reservation", "published_identity_check_failed")
                         published_identity_present = True
-                if published_identity_present:
+                if published_stat_evidence is not None:
+                    if (
+                        not published_identity_present
+                        or published_stat_evidence.get("link_count") != 2
+                        or not _artifact_evidence_matches(
+                            published_stat_evidence,
+                            _artifact_stat_evidence(os.lstat(reservation.final_path)),
+                        )
+                    ):
+                        fail("reservation", "published_backup_identity_unproven")
+                elif published_identity_present:
                     fail("reservation", "published_backup_identity_present")
-                elif not cleanup_evidence["failures"]:
+                if not cleanup_evidence["failures"]:
                     # Sidecars are removed before the database.  Every candidate
                     # is a direct child derived from the exact reserved nonce;
                     # no directory scan or glob participates.
@@ -1224,25 +1298,33 @@ class VerifiedSQLiteBackup:
                         except OSError:
                             fail(artifact.role, "identity_read_failed")
                             continue
+                        published_database = (
+                            artifact.role == "database"
+                            and published_stat_evidence is not None
+                        )
                         if (
                             os.path.islink(artifact.path)
                             or not stat.S_ISREG(details.st_mode)
                             or int(getattr(details, "st_file_attributes", 0) or 0)
                             & 0x400
-                            or int(getattr(details, "st_nlink", 0) or 0) != 1
+                            or int(getattr(details, "st_nlink", 0) or 0)
+                            != (2 if published_database else 1)
                         ):
                             fail(artifact.role, "artifact_identity_ambiguous")
                             continue
                         if artifact.role == "database":
                             observed_identity = _artifact_stat_evidence(details)
                             expected_identity = (
-                                reservation.runtime_state.temporary_database_stat_evidence
+                                published_stat_evidence if published_database
+                                else reservation.runtime_state.temporary_database_stat_evidence
                             )
                             if (
                                 expected_identity is None
                                 or artifact.reserved_identity
                                 != _object_identity(details)
-                                or observed_identity != expected_identity
+                                or not _artifact_evidence_matches(
+                                    expected_identity, observed_identity
+                                )
                             ):
                                 fail(artifact.role, "owned_identity_mismatch")
                                 continue
@@ -1263,6 +1345,12 @@ class VerifiedSQLiteBackup:
                                 fail(artifact.role, "owned_identity_mismatch")
                                 continue
                             observed_identity = _artifact_stat_evidence(details)
+                        if published_database and not _artifact_evidence_matches(
+                            published_stat_evidence,
+                            _artifact_stat_evidence(os.lstat(reservation.final_path)),
+                        ):
+                            fail(artifact.role, "published_backup_identity_unproven")
+                            continue
                         if (
                             not self._cleanup_parent_is_proven(reservation)
                             or artifact.path.parent != reservation.parent
@@ -1597,9 +1685,9 @@ class VerifiedSQLiteBackup:
                 "hashed",
                 recovery_status="failed_cleanup_unproven",
             )
-        # Rehash immediately before publication.  The resulting complete stat
-        # snapshot is the final seal, so atime changes caused by this read are
-        # captured rather than ignored.
+        # Rehash immediately before publication and capture the final stat
+        # seal. Read-access timestamps remain diagnostic; identity, mutation
+        # metadata and the content hash bind the object.
         final_seal, final_size, _chunks = (
             self._stream_hash_and_seal_temporary_database(
                 reservation,
@@ -1641,8 +1729,10 @@ class VerifiedSQLiteBackup:
         if (
             _object_identity(temporary_after_link) != reservation.temporary_identity
             or _object_identity(final_after_link) != reservation.temporary_identity
-            or _artifact_stat_evidence(temporary_after_link)
-            != _artifact_stat_evidence(final_after_link)
+            or not _artifact_evidence_matches(
+                _artifact_stat_evidence(temporary_after_link),
+                _artifact_stat_evidence(final_after_link),
+            )
         ):
             raise VerifiedSQLiteBackupError("backup_published_identity_mismatch", "hashed", recovery_status="failed_cleanup_unproven")
         post_link_temporary_evidence = _artifact_stat_evidence(
@@ -1652,56 +1742,29 @@ class VerifiedSQLiteBackup:
         directory_fsync = self._fsync_backup_directory(reservation.parent)
         self._require_backup_retirement_proven(reservation, "publication_unlink")
         if (
-            _artifact_stat_evidence(os.lstat(reservation.temporary_path))
-            != post_link_temporary_evidence
-            or _artifact_stat_evidence(os.lstat(reservation.final_path))
-            != post_link_final_evidence
+            not _artifact_evidence_matches(
+                post_link_temporary_evidence,
+                _artifact_stat_evidence(os.lstat(reservation.temporary_path)),
+            )
+            or not _artifact_evidence_matches(
+                post_link_final_evidence,
+                _artifact_stat_evidence(os.lstat(reservation.final_path)),
+            )
         ):
             raise VerifiedSQLiteBackupError(
                 "backup_published_evidence_changed",
                 "hashed",
                 recovery_status="failed_cleanup_unproven",
             )
-        temporary_cleanup: dict[str, Any] = {
-            "cleanup_version": self._policy.cleanup_version,
-            "candidate_count": 1,
-            "removed_roles": [],
-            "proven_absent_roles": [],
-            "failures": [],
-            "diagnostics_truncated": False,
-        }
-        try:
-            if not self._delete_owned_artifact(
-                reservation.temporary_path,
-                reservation.temporary_identity,
-                post_link_temporary_evidence,
-            ):
-                temporary_cleanup["failures"].append(
-                    {
-                        "artifact_role": "database",
-                        "reason": "identity_bound_remove_unavailable",
-                    }
-                )
-            elif os.path.lexists(reservation.temporary_path):
-                temporary_cleanup["failures"].append(
-                    {"artifact_role": "database", "reason": "removal_not_proven"}
-                )
-            else:
-                temporary_cleanup["removed_roles"].append("database")
-        except BaseException:
-            temporary_cleanup["failures"].append(
-                {"artifact_role": "database", "reason": "cleanup_internal_failure"}
-            )
+        temporary_cleanup: dict[str, Any] = {}
+        self._cleanup_backup_temporary(
+            reservation,
+            diagnostics=temporary_cleanup,
+            published_stat_evidence=post_link_temporary_evidence,
+        )
         temporary_cleanup["status"] = (
-            "complete" if not temporary_cleanup["failures"] else "incomplete"
+            "incomplete" if temporary_cleanup["failures"] else "complete"
         )
-        temporary_cleanup["removed_count"] = len(
-            temporary_cleanup["removed_roles"]
-        )
-        temporary_cleanup["proven_absent_count"] = len(
-            temporary_cleanup["proven_absent_roles"]
-        )
-        temporary_cleanup["failure_count"] = len(temporary_cleanup["failures"])
         return {
             "backup_state": "published_verified",
             "name": reservation.final_path.name,

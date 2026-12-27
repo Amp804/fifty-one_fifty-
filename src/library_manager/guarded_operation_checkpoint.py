@@ -771,6 +771,46 @@ def inspect_guarded_operation_checkpoint_schema_connection(conn: sqlite3.Connect
     return {"schema_label": GUARDED_OPERATION_CHECKPOINT_SCHEMA_LABEL, "schema_version": GUARDED_OPERATION_CHECKPOINT_SCHEMA_VERSION, "schema_ready": not missing and not altered and not unexpected and singleton_ready, "missing_objects": missing, "altered_objects": altered, "unexpected_protected_triggers": unexpected, "installation_singleton_ready": singleton_ready, "database_instance_id": str(installation[0][3]) if singleton_ready else None, "database_identity_sha256": database_identity_sha256(str(installation[0][3])) if singleton_ready else None}
 
 
+def inspect_guarded_operation_checkpoint_lookup_connection(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Inspect exact v1 or the maintained v2 checkpoint contract for reads only.
+
+    The v2 normalized object digest and installation definition digest are from
+    the maintained v2 implementation at 80d7b77. This code grants no v2 write,
+    installation, migration, or checkpoint mutation capability to this checkout.
+    """
+    legacy = inspect_guarded_operation_checkpoint_schema_connection(conn)
+    if legacy["schema_ready"]:
+        return legacy
+    expected = {**_TABLE_SQL, **_INDEX_SQL, **_TRIGGER_SQL}
+    placeholders = ", ".join("?" for _ in expected)
+    objects = conn.execute(
+        "SELECT name,type,sql FROM main.sqlite_schema "
+        f"WHERE name COLLATE NOCASE IN ({placeholders})", tuple(expected),
+    ).fetchall()
+    if len(objects) != len(expected) or any(row[0] not in expected or row[2] is None for row in objects):
+        return legacy
+    normalized = sorted((name, kind, _normal_sql(sql)) for name, kind, sql in objects)
+    digest = hashlib.sha256(json.dumps(normalized, ensure_ascii=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    if digest != "1f3a9062ad261cd702c7692c8ba0c10565830b27f77e7bccbd3251c73c2a70ff":
+        return legacy
+    protected = (INSTALLATION_TABLE, OPERATIONS_TABLE, CHECKPOINTS_TABLE)
+    trigger_marks = ", ".join("?" for _ in _TRIGGER_SQL)
+    if conn.execute("SELECT name FROM main.sqlite_schema WHERE type='trigger' "
+                    "AND tbl_name COLLATE NOCASE IN (?,?,?) "
+                    f"AND name COLLATE NOCASE NOT IN ({trigger_marks})", (*protected, *tuple(_TRIGGER_SQL))).fetchone():
+        return legacy
+    installation = conn.execute(f"SELECT singleton,schema_label,schema_version,database_instance_id,definition_sha256 FROM main.{INSTALLATION_TABLE}").fetchall()
+    if len(installation) != 1:
+        return legacy
+    row = installation[0]
+    if (tuple(row[:3]) != (1, "guarded_operation_checkpoint.v2", 2)
+            or not _valid_uuid(row[3])
+            or row[4] != "be84c8dd3847e421f9979a4ec03fa5b532bc795713d5e0d8a0ef4f5656955de0"):
+        return legacy
+    return {"schema_label": "guarded_operation_checkpoint.v2", "schema_version": 2,
+            "schema_ready": True, "database_identity_sha256": database_identity_sha256(str(row[3]))}
+
+
 def require_guarded_operation_checkpoint_schema(conn: sqlite3.Connection) -> dict[str, Any]:
     facts = inspect_guarded_operation_checkpoint_schema_connection(conn)
     if not facts["schema_ready"]:

@@ -28,3 +28,6 @@ package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+library_manager = ["studio_web/*.html", "studio_web/*.css", "studio_web/*.js", "studio_proofread.ps1"]

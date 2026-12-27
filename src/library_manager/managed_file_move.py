@@ -20,6 +20,7 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 import uuid
 
+from library_manager import guarded_operation_checkpoint as checkpoint_v1, guarded_operation_checkpoint_v2 as checkpoint_v2
 from library_manager.asset_identity import (
     ASSET_IDENTITY_SCHEMA_LABEL,
     ASSET_IDENTITY_SCHEMA_VERSION,
@@ -31,6 +32,7 @@ from library_manager.config import AppConfig, LibraryRootConfig, load_config, re
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.file_location import (
     CurrentFileLocationResolver,
+    filesystem_io_path,
     open_verified_root_relative,
 )
 from library_manager.guarded_operation_checkpoint import (
@@ -60,7 +62,7 @@ from library_manager.path_identity import (
     join_root_relative,
     path_is_equal_or_beneath,
 )
-from library_manager.relocation_compare import inspect_comparison_root
+from library_manager.relocation_compare import _resolve_filesystem_path, inspect_comparison_root
 from library_manager.root_resolution import LibraryRootResolutionError, LibraryRootResolver
 
 
@@ -193,7 +195,7 @@ def _create_file_handle(
         wintypes.HANDLE,
     )
     create_file.restype = wintypes.HANDLE
-    handle = create_file(str(path), access, share, None, _OPEN_EXISTING, flags, None)
+    handle = create_file(str(filesystem_io_path(path)), access, share, None, _OPEN_EXISTING, flags, None)
     if handle == _INVALID_HANDLE_VALUE:
         error = ctypes.get_last_error()
         raise ManagedFileMoveError(classification) from OSError(error, os.strerror(error), str(path))
@@ -392,11 +394,11 @@ def _safe_existing_parent(root: Path, destination: Path) -> tuple[os.stat_result
         for part in ((), *parts):
             if part:
                 current = current / str(part)
-            details = os.lstat(current)
+            details = os.lstat(filesystem_io_path(current))
             if _is_reparse(details) or not stat.S_ISDIR(details.st_mode):
                 raise ManagedFileMoveError("unsafe_destination_parent")
             chain.append(details)
-        if canonical_absolute_path_key(current.resolve(strict=True)) != canonical_absolute_path_key(current):
+        if canonical_absolute_path_key(_resolve_filesystem_path(current)) != canonical_absolute_path_key(current):
             raise ManagedFileMoveError("destination_parent_alias")
         return tuple(chain)
     except ManagedFileMoveError:
@@ -409,7 +411,7 @@ def _safe_existing_parent(root: Path, destination: Path) -> tuple[os.stat_result
 
 def _destination_absent(path: Path) -> bool:
     try:
-        os.lstat(path)
+        os.lstat(filesystem_io_path(path))
     except FileNotFoundError:
         return True
     except OSError as exc:
@@ -835,6 +837,13 @@ class ManagedFileMoveExecutor:
         if deadline is not None and self._clock() >= deadline:
             raise GuardedOperationDeadlineError(f"managed file move deadline exceeded before {stage}")
 
+    def _check_move_volume(self, source: Path, destination_parent: Path) -> None:
+        if int(os.lstat(filesystem_io_path(source)).st_dev) != int(os.lstat(filesystem_io_path(destination_parent)).st_dev):
+            raise ManagedFileMoveError("cross_volume_move")
+
+    def _checkpoint_boundary(self, operation: Mapping[str, Any]) -> None:
+        """Allow explicitly scoped executors to pause at durable boundaries."""
+
     def _inspect_move(
         self,
         db_path: Path,
@@ -869,13 +878,12 @@ class ManagedFileMoveExecutor:
         if not _destination_absent(destination):
             if not (allow_self_destination and canonical_absolute_path_key(destination) == canonical_absolute_path_key(source.path)):
                 raise ManagedFileMoveError("destination_exists")
-        if int(os.lstat(source.path).st_dev) != int(os.lstat(destination.parent).st_dev):
-            raise ManagedFileMoveError("cross_volume_move")
+        self._check_move_volume(source.path, destination.parent)
         if not collision_prechecked:
             with closing(_open_readonly(db_path)) as conn:
                 self._assert_database_destination_available(
                     conn, source.file_id, str(root.database_root_name), relative.identity_key)
-        source_details = os.lstat(source.path)
+        source_details = os.lstat(filesystem_io_path(source.path))
         with CurrentFileLocationResolver(database, config).open_resolved(source) as verified:
             content_sha256 = _sha256_verified(verified)
         return {
@@ -902,9 +910,30 @@ class ManagedFileMoveExecutor:
                 "absolute_path": str(destination),
                 "filesystem_root": str(destination_root),
                 "root_identity": root_safety["identity"],
-                "parent_identity": _stat_evidence(os.lstat(destination.parent)),
+                "parent_identity": _stat_evidence(os.lstat(filesystem_io_path(destination.parent))),
             },
         }
+
+    def _checkpoint_module(self, conn: Any):
+        # The legacy CLI keeps its original exact v1 writer contract. Only
+        # the separately gated Studio fixture executor overrides this method.
+        return checkpoint_v1
+
+    def _initialize_move_operation(self, conn, request, descriptor, config, *,
+                                   scope, operation_id, authorized, precondition, deadline):
+        return checkpoint_v1.initialize_guarded_operation(
+            conn, operation_id=operation_id, operation_kind=MOVE_OPERATION_KIND,
+            protected_scope=scope, descriptor_sha256=authorized,
+            expected_batch_count=descriptor["move_count"],
+            provenance=f"{descriptor['provenance']['requested_by']} | {descriptor['provenance']['reason']}",
+            precondition=precondition, deadline=deadline,
+        )
+
+    def _resume_move_operation(self, conn, request, authorized, deadline):
+        operation = checkpoint_v1.inspect_guarded_operation(conn, request.operation_id, deadline=deadline)
+        if operation["operation_kind"] != MOVE_OPERATION_KIND or operation["descriptor_sha256"] != authorized:
+            raise ManagedFileMoveError("operation_authorization_mismatch")
+        return operation
 
     def _descriptor(
         self,
@@ -918,8 +947,8 @@ class ManagedFileMoveExecutor:
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         prepared = prepared or {}
         with closing(_open_readonly(db_path)) as conn:
-            identity = inspect_asset_identity_schema_connection(conn)
-            checkpoint = inspect_guarded_operation_checkpoint_schema_connection(conn)
+            checkpoint = self._checkpoint_module(conn).inspect_guarded_operation_checkpoint_schema_connection(conn)
+            identity = inspect_asset_identity_schema_connection(conn, checkpoint_version=checkpoint["schema_version"])
             columns = _files_columns(conn)
             database_facts = _database_fact_digests(conn)
         if not REQUIRED_FILES_COLUMNS.issubset(columns):
@@ -1016,8 +1045,8 @@ class ManagedFileMoveExecutor:
                 "schema_ready": bool(identity.get("schema_ready")),
             },
             "checkpoint_schema": {
-                "label": "guarded_operation_checkpoint.v1",
-                "version": 1,
+                "label": checkpoint["schema_label"],
+                "version": checkpoint["schema_version"],
                 "schema_ready": bool(checkpoint.get("schema_ready")),
                 "database_identity_sha256": checkpoint.get("database_identity_sha256"),
                 "definition_sha256": checkpoint.get("definition_sha256"),
@@ -1153,7 +1182,7 @@ class ManagedFileMoveExecutor:
         error: BaseException,
         fallback: str,
     ) -> dict[str, Any]:
-        operation = inspect_guarded_operation(conn, operation_id)
+        operation = self._checkpoint_module(conn).inspect_guarded_operation(conn, operation_id)
         committed = self._durably_committed_move_count(conn, operation_id)
         return self._result(
             "blocked",
@@ -1185,20 +1214,19 @@ class ManagedFileMoveExecutor:
                 if descriptor["target"]["profile_database_match"] is not True:
                     return self._result("blocked", descriptor=descriptor, failure_classification="target_profile_mismatch")
                 return self._result("preview", descriptor=descriptor)
-        except (OSError, sqlite3.Error, ValueError, ManagedFileMoveError, GuardedOperationCheckpointError) as exc:
+        except (OSError, sqlite3.Error, ValueError, ManagedFileMoveError, GuardedOperationCheckpointError, checkpoint_v2.GuardedOperationCheckpointError) as exc:
             return self._result("blocked", failure_classification=_classification(exc, "preview_inspection_failed"))
 
     @staticmethod
     def _scope(database_identity: str) -> str:
         return "managed_files:move:" + database_identity[:48]
 
-    @staticmethod
-    def _operation_for_scope(conn: sqlite3.Connection, scope: str) -> dict[str, Any] | None:
+    def _operation_for_scope(self, conn: sqlite3.Connection, scope: str) -> dict[str, Any] | None:
         row = conn.execute(
             "SELECT operation_id FROM main.guarded_operations WHERE protected_scope=? ORDER BY rowid DESC LIMIT 1",
             (scope,),
         ).fetchone()
-        return None if row is None else inspect_guarded_operation(conn, str(row[0]))
+        return None if row is None else self._checkpoint_module(conn).inspect_guarded_operation(conn, str(row[0]))
 
     def _prepared(self, conn: sqlite3.Connection, operation_id: str) -> dict[int, dict[str, Any]]:
         rows = conn.execute(
@@ -1206,7 +1234,7 @@ class ManagedFileMoveExecutor:
             (operation_id,),
         ).fetchall()
         return {
-            int(row[0]): parse_prepared_move(retrieve_prepared_payload(conn, operation_id=operation_id, batch_number=int(row[0])))
+            int(row[0]): parse_prepared_move(self._checkpoint_module(conn).retrieve_prepared_payload(conn, operation_id=operation_id, batch_number=int(row[0])))
             for row in rows
         }
 
@@ -1216,11 +1244,11 @@ class ManagedFileMoveExecutor:
         source_details = None
         destination_details = None
         try:
-            source_details = os.lstat(source)
+            source_details = os.lstat(filesystem_io_path(source))
         except FileNotFoundError:
             pass
         try:
-            destination_details = os.lstat(destination)
+            destination_details = os.lstat(filesystem_io_path(destination))
         except FileNotFoundError:
             pass
         if source_details is not None and destination_details is not None:
@@ -1237,7 +1265,7 @@ class ManagedFileMoveExecutor:
             if not _destination_absent(destination):
                 raise ManagedFileMoveError("recovery_destination_exists")
             _safe_existing_parent(Path(str(move["destination"]["filesystem_root"])), destination)
-            if int(source_details.st_dev) != int(os.lstat(destination.parent).st_dev):
+            if int(source_details.st_dev) != int(os.lstat(filesystem_io_path(destination.parent)).st_dev):
                 raise ManagedFileMoveError("cross_volume_move")
             return "source"
         assert destination_details is not None
@@ -1323,7 +1351,9 @@ class ManagedFileMoveExecutor:
             return int(cursor.rowcount)
         def verify(effect_conn: Any, changed: Any) -> bool:
             return changed == 1 and self._database_state(effect_conn, move) == "destination"
-        append_mapping_applied_checkpoint(
+        checkpoint = self._checkpoint_module(conn)
+        append_mapping = append_mapping_applied_checkpoint if checkpoint is checkpoint_v1 else checkpoint.append_mapping_applied_checkpoint
+        append_mapping(
             conn, operation_id=operation_id, batch_number=batch,
             prepared_payload_sha256=_sha256(payload), effect_sha256=effect_hash,
             effect=effect, verify_effect=verify, deadline=deadline,
@@ -1349,9 +1379,9 @@ class ManagedFileMoveExecutor:
                 config=config,
                 deadline=deadline,
             )
-        except GuardedOperationCommitOutcomeError:
+        except (GuardedOperationCommitOutcomeError, checkpoint_v2.GuardedOperationCommitOutcomeError):
             raise
-        except GuardedOperationDeadlineError as exc:
+        except (GuardedOperationDeadlineError, checkpoint_v2.GuardedOperationDeadlineError) as exc:
             return self._durable_failure_result(
                 conn,
                 operation_id,
@@ -1365,6 +1395,7 @@ class ManagedFileMoveExecutor:
             ValueError,
             ManagedFileMoveError,
             GuardedOperationCheckpointError,
+            checkpoint_v2.GuardedOperationCheckpointError,
         ) as exc:
             return self._durable_failure_result(
                 conn,
@@ -1384,12 +1415,13 @@ class ManagedFileMoveExecutor:
         config: AppConfig,
         deadline: float,
     ) -> dict[str, Any]:
-        operation = inspect_guarded_operation(conn, operation_id, deadline=deadline)
+        operation = self._checkpoint_module(conn).inspect_guarded_operation(conn, operation_id, deadline=deadline)
         if not operation["chain_valid"]:
             raise ManagedFileMoveError("checkpoint_chain_invalid")
         expected = int(operation["expected_batch_count"])
         while operation["lifecycle"] == "active":
             self._check_deadline(deadline, "active stage")
+            self._checkpoint_boundary(operation)
             head = str(operation["head_checkpoint_type"])
             batch = int(operation["head_batch_number"])
             if head in {"initialized", "committed"}:
@@ -1419,12 +1451,14 @@ class ManagedFileMoveExecutor:
                         except (OSError, ValueError, ManagedFileMoveError, sqlite3.Error):
                             return False
                     try:
-                        complete_guarded_operation(
+                        checkpoint = self._checkpoint_module(conn)
+                        complete = complete_guarded_operation if checkpoint is checkpoint_v1 else checkpoint.complete_guarded_operation
+                        complete(
                             conn, operation_id=operation_id,
                             effect_sha256=_sha256(b"managed-file-move-complete.v1"),
                             terminal_predicate=terminal, deadline=deadline,
                         )
-                    except GuardedOperationPreconditionError as exc:
+                    except (GuardedOperationPreconditionError, checkpoint_v2.GuardedOperationPreconditionError) as exc:
                         return self._durable_failure_result(
                             conn,
                             operation_id,
@@ -1436,14 +1470,14 @@ class ManagedFileMoveExecutor:
                 next_batch = batch + 1
                 move = descriptor["moves"][next_batch - 1]
                 payload = encode_prepared_move(move)
-                append_prepared_checkpoint(
+                self._checkpoint_module(conn).append_prepared_checkpoint(
                     conn, operation_id=operation_id, batch_number=next_batch,
                     payload=payload, pair_count=1, range_start_file_id=int(move["file_id"]),
                     range_end_file_id=int(move["file_id"]), effect_sha256=move_effect_sha256(move),
                     deadline=deadline,
                 )
             elif head == "prepared":
-                move = parse_prepared_move(retrieve_prepared_payload(conn, operation_id=operation_id, batch_number=batch, deadline=deadline))
+                move = parse_prepared_move(self._checkpoint_module(conn).retrieve_prepared_payload(conn, operation_id=operation_id, batch_number=batch, deadline=deadline))
                 filesystem_state = self._filesystem_state(move)
                 database_state = self._database_state(conn, move)
                 if database_state == "destination" and filesystem_state != "destination":
@@ -1455,17 +1489,17 @@ class ManagedFileMoveExecutor:
                 else:
                     raise ManagedFileMoveError("checkpoint_database_state_contradiction")
             elif head == "mapping_applied":
-                move = parse_prepared_move(retrieve_prepared_payload(conn, operation_id=operation_id, batch_number=batch, deadline=deadline))
+                move = parse_prepared_move(self._checkpoint_module(conn).retrieve_prepared_payload(conn, operation_id=operation_id, batch_number=batch, deadline=deadline))
                 if self._filesystem_state(move) != "destination" or self._database_state(conn, move) != "destination":
                     raise ManagedFileMoveError("mapping_applied_effect_mismatch")
-                append_committed_checkpoint(
+                self._checkpoint_module(conn).append_committed_checkpoint(
                     conn, operation_id=operation_id, batch_number=batch,
                     effect_sha256=move_effect_sha256(move), deadline=deadline,
                 )
             else:
                 raise ManagedFileMoveError("unexpected_operation_head")
-            operation = inspect_guarded_operation(conn, operation_id, deadline=deadline)
-        operation = inspect_guarded_operation(conn, operation_id, deadline=deadline)
+            operation = self._checkpoint_module(conn).inspect_guarded_operation(conn, operation_id, deadline=deadline)
+        operation = self._checkpoint_module(conn).inspect_guarded_operation(conn, operation_id, deadline=deadline)
         committed = self._durably_committed_move_count(conn, operation_id)
         return self._result(
             "complete" if operation["lifecycle"] == "complete" else "active",
@@ -1495,8 +1529,8 @@ class ManagedFileMoveExecutor:
                     return self._result("blocked", descriptor=descriptor, failure_classification="target_profile_mismatch")
                 deadline = self._clock() + int(options["timeout_seconds"])
                 with closing(_open_writer(Path(request.database_path))) as conn:
-                    _install_deny_functions(conn)
-                    require_guarded_operation_checkpoint_schema(conn)
+                    self._checkpoint_module(conn)._install_deny_functions(conn)
+                    self._checkpoint_module(conn).require_guarded_operation_checkpoint_schema(conn)
                     scope = self._scope(str(checkpoint["database_identity_sha256"]))
                     existing = self._operation_for_scope(conn, scope)
                     if existing is not None and existing["lifecycle"] == "active":
@@ -1516,11 +1550,9 @@ class ManagedFileMoveExecutor:
                             return not self._destination_conflicts(read_conn, destination_requests)
                         except ManagedFileMoveError:
                             return False
-                    initialize_guarded_operation(
-                        conn, operation_id=operation_id, operation_kind=MOVE_OPERATION_KIND,
-                        protected_scope=scope, descriptor_sha256=authorized,
-                        expected_batch_count=len(manifest),
-                        provenance=f"{options['requested_by']} | {options['reason']}",
+                    self._initialize_move_operation(
+                        conn, request, descriptor, lease.config,
+                        scope=scope, operation_id=operation_id, authorized=authorized,
                         precondition=initialization_precondition, deadline=deadline,
                     )
                     return self._run_active(
@@ -1531,11 +1563,11 @@ class ManagedFileMoveExecutor:
                         config=lease.config,
                         deadline=deadline,
                     )
-        except GuardedOperationCommitOutcomeError as exc:
+        except (GuardedOperationCommitOutcomeError, checkpoint_v2.GuardedOperationCommitOutcomeError) as exc:
             return self._result("indeterminate", failure_classification=exc.classification)
-        except GuardedOperationDeadlineError:
+        except (GuardedOperationDeadlineError, checkpoint_v2.GuardedOperationDeadlineError):
             return self._result("blocked", failure_classification="deadline_exceeded")
-        except (OSError, sqlite3.Error, ValueError, ManagedFileMoveError, GuardedOperationCheckpointError) as exc:
+        except (OSError, sqlite3.Error, ValueError, ManagedFileMoveError, GuardedOperationCheckpointError, checkpoint_v2.GuardedOperationCheckpointError) as exc:
             return self._result("blocked", failure_classification=_classification(exc, "move_apply_failed"))
 
     def resume(self, request: ManagedFileMoveRequest) -> dict[str, Any]:
@@ -1549,10 +1581,8 @@ class ManagedFileMoveExecutor:
             with _ConfigurationLease(request.config_path) as lease:
                 assert lease.config is not None and lease.evidence is not None
                 with closing(_open_writer(Path(request.database_path))) as conn:
-                    _install_deny_functions(conn)
-                    operation = inspect_guarded_operation(conn, request.operation_id, deadline=deadline)
-                    if operation["operation_kind"] != MOVE_OPERATION_KIND or operation["descriptor_sha256"] != authorized:
-                        return self._result("blocked", operation_id=request.operation_id, failure_classification="operation_authorization_mismatch")
+                    self._checkpoint_module(conn)._install_deny_functions(conn)
+                    operation = self._resume_move_operation(conn, request, authorized, deadline)
                     if int(operation["expected_batch_count"]) != len(manifest):
                         return self._result("blocked", operation_id=request.operation_id, failure_classification="resume_manifest_mismatch")
                     prepared = self._prepared(conn, request.operation_id)
@@ -1574,11 +1604,11 @@ class ManagedFileMoveExecutor:
                         config=lease.config,
                         deadline=deadline,
                     )
-        except GuardedOperationCommitOutcomeError as exc:
+        except (GuardedOperationCommitOutcomeError, checkpoint_v2.GuardedOperationCommitOutcomeError) as exc:
             return self._result("indeterminate", operation_id=request.operation_id, failure_classification=exc.classification)
-        except GuardedOperationDeadlineError:
+        except (GuardedOperationDeadlineError, checkpoint_v2.GuardedOperationDeadlineError):
             return self._result("blocked", operation_id=request.operation_id, failure_classification="deadline_exceeded")
-        except (OSError, sqlite3.Error, ValueError, ManagedFileMoveError, GuardedOperationCheckpointError) as exc:
+        except (OSError, sqlite3.Error, ValueError, ManagedFileMoveError, GuardedOperationCheckpointError, checkpoint_v2.GuardedOperationCheckpointError) as exc:
             return self._result("blocked", operation_id=request.operation_id, failure_classification=_classification(exc, "move_resume_failed"))
 
 

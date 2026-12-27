@@ -287,17 +287,18 @@ class LibraryRootResolver:
         if not self.db.table_exists("files"):
             names: set[str] = set()
         else:
-            names = {
-                str(row["root_name"])
-                for row in self.db.fetch_all(
-                    """
-                    SELECT DISTINCT root_name
-                    FROM files
-                    WHERE root_name IS NOT NULL AND TRIM(root_name) <> ''
-                    ORDER BY root_name
-                    """
-                )
-            }
+            # Only these names are ever tested for membership. Use bounded
+            # existence probes instead of enumerating every file per thumbnail.
+            candidates = {name for root in self.config.library_roots
+                          for name in (root.root_id, root.root_name, _clean_text(root.database_root_name))
+                          if name and name.strip()}
+            names = set()
+            ordered = sorted(candidates)
+            for start in range(0, len(ordered), 100):
+                batch = ordered[start:start + 100]
+                probe = 'SELECT ? AS root_name WHERE EXISTS (SELECT 1 FROM files WHERE root_name=? AND root_name COLLATE BINARY=?)'
+                names.update(row['root_name'] for row in self.db.fetch_all(
+                    ' UNION ALL '.join([probe] * len(batch)), [v for name in batch for v in (name, name, name)]))
         self._file_root_names = names
         return names
 

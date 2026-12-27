@@ -1207,6 +1207,7 @@ def _reserved_alias_schema_result(
             ASSET_IDENTITY_RETIREMENT_TABLE.casefold() in owned_tables
         ),
         "schema_ready": False,
+        "lookup_ready": False,
         "migration_required": True,
         "missing_objects": [],
         "missing_object_count": 0,
@@ -1277,14 +1278,15 @@ def _reserved_alias_schema_result(
     }
 
 
-def inspect_asset_identity_schema_connection(conn: sqlite3.Connection) -> dict[str, Any]:
+def inspect_asset_identity_schema_connection(conn: sqlite3.Connection, *, checkpoint_version: int = 1) -> dict[str, Any]:
     """Inspect the complete versioned schema contract without changing it."""
 
-    return _public_schema_facts(_inspect_asset_identity_schema_connection(conn))
+    return _public_schema_facts(_inspect_asset_identity_schema_connection(conn, checkpoint_version=checkpoint_version))
 
 
 def _inspect_asset_identity_schema_connection(
     conn: sqlite3.Connection,
+    *, checkpoint_version: int = 1,
 ) -> dict[str, Any]:
     reserved_aliases = _reserved_attached_schema_aliases(conn)
     if reserved_aliases:
@@ -1302,9 +1304,12 @@ def _inspect_asset_identity_schema_connection(
     # absent extension preserves the pre-foundation asset-identity contract;
     # any detected but non-ready fragment is incompatible and must not leave
     # current-location writers appearing ready.
-    generation_facts = inspect_file_location_namespace_generation_connection(conn)
+    generation_facts = inspect_file_location_namespace_generation_connection(conn, checkpoint_version=checkpoint_version)
     generation_status = str(generation_facts.get("schema_status"))
     generation_detected = bool(generation_facts.get("extension_detected"))
+    lookup_generation_status = generation_status
+    if generation_detected and generation_status != "ready":
+        lookup_generation_status = str(inspect_file_location_namespace_generation_connection(conn, lookup_only=True).get("schema_status"))
     if generation_detected and generation_status != "ready":
         contract_difference = True
         incompatible_reasons.append(
@@ -1736,19 +1741,28 @@ def _inspect_asset_identity_schema_connection(
         )
 
     owned_present_count = len(objects)
-    all_contracts_ready = bool(
-        files_file_id_ready
+    # Extra mutation triggers do not change SELECT semantics. Keep the
+    # canonical mapping and lifecycle contracts mandatory for lookup.
+    lookup_ready = bool(
+        files_name_ready
+        and files_file_id_ready
         and files_path_guard_ready
         and files_index_collations_ready
         and files_index_write_program_ready
-        and files_write_dependencies_ready
+        and not files_write_dependency_errors
+        and (not generation_detected or lookup_generation_status == "ready")
         and all(table_contract.get(name, False) for name in _EXPECTED_TABLE_SQL)
         and all(index_contract.get(name, False) for name in _EXPECTED_TABLE_SQL)
         and all(foreign_key_contract.get(name, False) for name in _EXPECTED_TABLE_SQL)
         and all(trigger_contract.get(name, False) for name in _EXPECTED_TRIGGER_SQL)
-        and not unexpected_target_triggers
         and not runtime_namespace_conflicts
         and not missing_objects
+        and not wrong_object_type
+    )
+    all_contracts_ready = (
+        lookup_ready
+        and files_write_dependencies_ready
+        and not unexpected_target_triggers
         and not contract_difference
     )
     if (
@@ -1850,6 +1864,7 @@ def _inspect_asset_identity_schema_connection(
         in objects
         and str(objects[ASSET_IDENTITY_RETIREMENT_TABLE.casefold()][0]) == "table",
         "schema_ready": schema_ready,
+        "lookup_ready": lookup_ready,
         "migration_required": not schema_ready,
         "missing_objects": _bounded_strings(missing_objects),
         "missing_object_count": len(missing_objects),
@@ -2470,9 +2485,13 @@ def plan_asset_identity_backfill(db: ReadOnlySQLite) -> dict[str, Any]:
 def read_asset_identities(
     db: ReadOnlySQLite,
     file_ids: Sequence[int],
+    *,
+    lookup_only: bool = False,
 ) -> dict[int, str]:
+    """Read mappings, optionally allowing schemas with extra mutation triggers."""
     schema = inspect_asset_identity_schema(db)
-    if not schema["schema_ready"]:
+    readiness_key = "lookup_ready" if lookup_only else "schema_ready"
+    if not schema[readiness_key]:
         return {}
     identities: dict[int, str] = {}
     unique_ids = sorted({_validate_file_id(file_id) for file_id in file_ids})
