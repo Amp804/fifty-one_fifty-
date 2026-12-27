@@ -57,6 +57,8 @@ const StudioAttributeFilters=(()=>{
   function input(value,oninput,type='text'){const i=el('input');i.type=type;i.value=value??'';i.oninput=()=>{oninput(i.value);redrawSummary();};return i;}
   function condition(n,remove,fields=definitions){
     const box=el('fieldset',undefined,'attribute-condition');box.append(el('legend','Person condition'));
+    const existing=def(n.field);
+    if(existing?.archived || existing?.enabled===false) box.append(el('p',existing.archived?'Archived attribute · saved conditions remain active.':'Disabled attribute · saved conditions remain active.'));
     const picker=el('input'), fieldOptions=el('datalist');fieldOptions.id='attribute-fields-'+(++seq);
     for(const field of fields){const option=el('option');option.value=field.label;fieldOptions.append(option);}
     picker.setAttribute('list',fieldOptions.id);picker.value=def(n.field)?.label||n.field;

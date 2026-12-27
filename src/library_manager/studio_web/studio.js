@@ -191,7 +191,8 @@ function viewChrome() {
   $('#q').setAttribute('aria-label',people?'Search people and aliases':'Search filenames');
   $('.view-options').hidden=!browsing;
   $('#clear-person').hidden=!state.personId || !browsing;
-  $('#view-note').hidden=state.view!=='tags';
+  $('#attribute-manager').hidden=state.view!=='tags' || !isolated;
+  $('#view-note').hidden=state.view!=='tags' || isolated;
   $('#view-note').textContent='Search includes stored tag values and their normalized values. Tag provenance appears in the inspector. Sex, race, caption editing and tag normalization are unavailable until their sourced contracts are implemented.';
   $('.browse-controls').hidden=!browsing&&!people&&!draftOpen;
   $('#organize').hidden=!browsing;
@@ -226,7 +227,8 @@ async function load(restoreScroll=false) {
       $('#profile-badge').textContent=catalogBadge;
       viewChrome();
     }
-    if(state.view==='collections') { await StudioSavedSearches.collections(signal);
+    if(state.view==='tags' && isolated) { await StudioAttributeManager.refresh(); $('#grid').replaceChildren(); $('#result-count').textContent='Attributes';
+    } else if(state.view==='collections') { await StudioSavedSearches.collections(signal);
     } else if(state.view==='suggestions') {
       $('#grid').replaceChildren(); $('#result-count').textContent='Review workflow unavailable';
       empty('Review identity clues','Open a photo in the inspector and choose Find same filename to review candidates across folders. Ranked face clues need search wiring. Same-minute clues need a recorded download time. Confirming or dismissing a suggestion requires a review service.');
@@ -592,6 +594,7 @@ document.addEventListener('keydown',e=>{
 });
 window.addEventListener('pagehide',()=>{state.scroll=$('#gallery-scroll').scrollTop;persist();});
 if (isolated) StudioBackup.init();
+if (isolated) StudioAttributeManager.init();
 StudioPeopleAssign.init(profile);
 StudioPeopleEditor.init(profile,()=>load()).then(enabled=>{if(enabled){$('.header-right .badge').textContent=isolated?'ORGANIZATION · EDITABLE':'FIXTURE EDITING';$('.sidebar-bottom p').textContent=isolated?'Edits are saved separately. Your catalog and photos stay read-only.':'Fixture editing enabled. Original files stay in your library.';}if(state.view==='people')load();else updateSelection();});
 StudioSearch.init();

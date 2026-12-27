@@ -85,7 +85,13 @@ const StudioPeopleAttributes = (() => {
       let unit=null;if(def.units?.length){unit=node('select');unit.setAttribute('aria-label',def.label+' units');for(const value of def.units)addOption(unit,value,value);unit.value=stored?.unit||def.units[0];fields.append(labelFor('Units',unit));watch(key,unit);}
       entry.read=()=>{if(!a.value.trim()||(b&&!b.value.trim()))throw Error(`Enter a ${def.label} value.`);let value=numeric?Number(a.value):(a._attributeEdited?a.value:a._originalAttributeValue);if(numeric&&!Number.isFinite(value))throw Error(`Enter a valid ${def.label} number.`);if(b){const max=Number(b.value);if(!Number.isFinite(max)||value>max)throw Error(`Check the ${def.label} range.`);value={min:value,max};}return {value,unit:unit?unit.value:null};};
     }
-    sync();entries.set(key,entry);return box;
+    sync();
+    if (def.archived || def.enabled === false) {
+      state.disabled=true;
+      for (const control of fields.querySelectorAll('input,select,textarea,button')) control.disabled=true;
+      box.append(node('small',def.archived?'Archived attribute. Existing values are retained.':'Disabled attribute. Existing values are retained.'));
+    }
+    entries.set(key,entry);return box;
   }
   async function load(currentProfile,uuid,onChange) {
     const token=++generation;profile=currentProfile;markDirty=onChange;entries=new Map();touched=new Set();const container=el('people-attributes');container.replaceChildren(node('p','Loading attributes…'));

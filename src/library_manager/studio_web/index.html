@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>fifty_one_fifty · Library</title><link rel="stylesheet" href="/studio/assets/studio.css"><script src="/studio/assets/studio_drafts.js" defer></script><script src="/studio/assets/countries.js" defer></script><script src="/studio/assets/studio_search.js" defer></script><script src="/studio/assets/studio_scans.js" defer></script><script src="/studio/assets/studio_moves.js" defer></script><script src="/studio/assets/studio_people_attributes.js" defer></script><script src="/studio/assets/studio_people_editor.js" defer></script><script src="/studio/assets/studio_people_assign.js" defer></script><script src="/studio/assets/studio_attribute_filters.js" defer></script><script src="/studio/assets/studio_saved_searches.js" defer></script><script src="/studio/assets/studio_backup.js" defer></script><script src="/studio/assets/studio.js" defer></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>fifty_one_fifty · Library</title><link rel="stylesheet" href="/studio/assets/studio.css"><script src="/studio/assets/studio_drafts.js" defer></script><script src="/studio/assets/countries.js" defer></script><script src="/studio/assets/studio_search.js" defer></script><script src="/studio/assets/studio_scans.js" defer></script><script src="/studio/assets/studio_moves.js" defer></script><script src="/studio/assets/studio_people_attributes.js" defer></script><script src="/studio/assets/studio_people_editor.js" defer></script><script src="/studio/assets/studio_people_assign.js" defer></script><script src="/studio/assets/studio_attribute_filters.js" defer></script><script src="/studio/assets/studio_saved_searches.js" defer></script><script src="/studio/assets/studio_backup.js" defer></script><script src="/studio/assets/studio_attribute_manager.js" defer></script><script src="/studio/assets/studio.js" defer></script></head>
 <body>
 <section id="studio-start" aria-labelledby="start-title" style="max-width:34rem;margin:12vh auto;padding:2rem;background:#202628;color:#e8edeb;border-radius:12px;font:16px/1.55 'Segoe UI',sans-serif;color-scheme:dark">
   <h1 id="start-title">Open your local Studio</h1>
@@ -104,7 +104,7 @@
       </section>
     </form>
     <div id="gallery-scroll" role="region" aria-label="Gallery workspace" tabindex="0">
-    <div id="view-note" class="view-note" hidden></div>
+    <div id="view-note" class="view-note" hidden></div><section id="attribute-manager" hidden><div class="attribute-manager-heading"><h2>Attributes</h2><button type="button" id="attribute-create">Create attribute</button></div><label>Search attributes<input id="attribute-manager-search" type="search"></label><div id="attribute-manager-list" aria-live="polite"></div></section>
     <button type="button" id="people-create" hidden>Create person</button><div id="draft-navigation" hidden><button type="button" class="text-button" id="all-drafts">← Dataset drafts</button></div>
     <div class="collection-bar"><div><span class="status-dot"></span><span id="result-count" aria-live="polite">Connecting to your library…</span><button id="clear-person" hidden class="text-button">← All photos</button></div><div class="view-options"><label>Display<select id="display-mode"><option value="justified">Justified</option><option value="square">Square</option><option value="original">Original aspect</option></select></label><label class="thumbnail-label">Thumbnail size<input id="thumbnail-size" type="range" min="180" max="340" value="240" step="20"></label><label>Sort<select id="sort" form="filters" name="sort"><option value="file_id">File ID</option><option value="filename">Filename</option><option value="tags">Tags</option><option value="person">Person</option><option value="date_added">Date added (first seen)</option></select></label><button id="direction" aria-label="Reverse sort order">↑</button></div></div>
     <div class="browse-controls">
@@ -237,6 +237,29 @@
  <button type="button" id="assignment-preview">Review changes</button>
  <div id="assignment-review" aria-live="polite"></div><button type="button" id="assignment-confirm" class="primary" hidden>Confirm changes</button>
  <button type="button" id="assignment-undo" hidden>Undo last operation</button><button type="button" id="assignment-cancel">Close</button>
+</aside>
+<aside id="attribute-editor" role="dialog" aria-labelledby="attribute-editor-title" hidden>
+  <div class="inspector-heading"><h2 id="attribute-editor-title">Attribute</h2><button id="attribute-editor-close" type="button" aria-label="Close attribute editor">✕</button></div>
+  <form id="attribute-editor-form">
+    <label>Display name<input name="label" maxlength="120" required></label>
+    <label>Description<textarea name="description" maxlength="4000"></textarea></label>
+    <label>Category<input name="category" maxlength="120"></label>
+    <label>Subcategory<input name="subcategory" maxlength="120"></label>
+    <label>Type<select name="kind" id="attribute-kind"><option value="text">Text</option><option value="number">Number</option><option value="boolean">Yes or no</option><option value="single">Single selection</option><option value="multi">Multiple selection</option><option value="range">Numeric range</option><option value="measurement">Measurement</option></select></label>
+    <label>Display order<input type="number" name="display_order" value="0" step="1"></label>
+    <div id="attribute-choices-group"><label>Choices, one per line<textarea name="choices"></textarea></label></div>
+    <div id="attribute-numeric">
+      <label>Minimum<input name="minimum" type="number" step="any"></label>
+      <label>Maximum<input name="maximum" type="number" step="any"></label>
+      <label>Decimal places<input name="precision" type="number" min="0" max="9" step="1"></label>
+    </div>
+    <div id="attribute-units-group"><label>Units, one per line<textarea name="units"></textarea></label><label>Default unit<input name="default_unit"></label></div>
+    <label><input type="checkbox" name="enabled" checked> Enabled</label>
+    <label><input type="checkbox" name="archived"> Archived</label>
+    <details><summary>Details</summary><p id="attribute-key"></p></details>
+    <div id="attribute-impact" aria-live="polite"></div><p id="attribute-message" role="status"></p>
+    <button type="submit" id="attribute-save" class="primary">Save</button><button type="button" id="attribute-cancel">Cancel</button>
+  </form>
 </aside>
 <aside id="people-editor" aria-labelledby="people-editor-title" hidden>
   <div class="inspector-heading"><h2 id="people-editor-title">Person</h2><button id="people-editor-close" type="button" aria-label="Close person editor">✕</button></div>
