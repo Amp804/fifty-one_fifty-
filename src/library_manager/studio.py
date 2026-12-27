@@ -187,7 +187,7 @@ class StudioRepository:
         clause, values = self._person_filter(query, None, caps)
         return self.db.fetch_all(f'SELECT i.identity_id, i.canonical_label FROM identities i WHERE {PERSON} AND ({clause}) ORDER BY i.identity_id LIMIT 21', values)
 
-    def people(self, q: str = '', offset: int = 0, limit: int = 48, *, name: str = '', alias: str = '', favorite: bool = False, pinned: bool = False, min_photos: int | None = None, max_photos: int | None = None, image_class: str = 'all') -> dict:
+    def people(self, q: str = '', offset: int = 0, limit: int = 48, *, name: str = '', alias: str = '', favorite: bool = False, pinned: bool = False, min_photos: int | None = None, max_photos: int | None = None, image_class: str = 'all', structured=None) -> dict:
         if not 1 <= limit <= 60 or not 0 <= offset <= 9_007_199_254_740_000:
             raise StudioUnavailable('People windows are limited to 60 profiles and a safely representable offset.')
         caps = self.capabilities()
@@ -195,6 +195,15 @@ class StudioRepository:
             raise StudioUnavailable('Person profiles are unavailable in this catalog.')
         clause, args = self._person_filter(q, None, caps)
         conditions = [PERSON, f'({clause})']
+        if structured is not None:
+            from library_manager.structured_attribute_search import compile_person, image_classes
+            if structured.person is not None:
+                sql, parameters = compile_person(self.db, structured.person)
+                conditions.append(sql); args.extend(parameters)
+            if structured.classifications:
+                sql, parameters = image_classes('f', structured.classifications)
+                conditions.append(f'EXISTS (SELECT 1 FROM file_identity_links l JOIN files f ON f.file_id=l.file_id WHERE l.identity_id=i.identity_id AND {CONFIRMED} AND {sql})')
+                args.extend(parameters)
         if name:
             conditions.append("COALESCE(i.canonical_label, '') LIKE ? ESCAPE '!' COLLATE NOCASE")
             args.append('%' + literal_like(name) + '%')

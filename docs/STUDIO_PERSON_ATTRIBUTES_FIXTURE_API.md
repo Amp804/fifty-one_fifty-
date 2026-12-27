@@ -4,7 +4,7 @@ This backend adds manual person-level attributes to the existing People identity
 records. It does not run inference or enable production writes. The existing
 marked-fixture guard, separate People enable switch, loopback restriction and
 fixture run-area boundary apply. The People editor supports these attributes;
-attribute search controls in the frontend are not included.
+attribute search controls are available in the fixture People and Gallery Filters.
 
 The persistent People fixture launcher runs the attribute migration on startup
 without resetting fixture edits. For other disposable fixtures, after the People
@@ -41,12 +41,12 @@ Unknown and missing attributes have no indexed value terms.
 No existing metadata is automatically promoted to a reviewed person attribute.
 In particular, the existing `identities.country_of_origin_code` is a separate
 legacy observation: migration neither imports nor changes it. Reconciling that
-observation with manually reviewed country attributes and adding attribute
-search controls are future work. Numeric indexes for custom attributes retain their input
+observation with manually reviewed country attributes remains future work.
+Numeric indexes for custom attributes retain their input
 unit; future filters must compare matching units or define a conversion policy.
 Range terms use ordinal zero for the minimum and one for the maximum.
 
-## Structured search (backend only)
+## Structured search
 
 `POST /studio/search/attributes?profile=fixture` executes a read-only,
 versioned contract against the same guarded disposable catalog. Production
@@ -141,3 +141,42 @@ Focused verification: `python -m unittest tests.test_structured_attribute_search
 tests.test_studio_person_attributes tests.test_studio_search`. Synthetic scaling
 uses 2,000 extra profiles and 120 generated photos, checks query-count growth
 and records EXPLAIN plans under the existing People evidence directory.
+
+### Fixture filter interface
+
+Open Filters in People or All Photos. Collapsible categories use the current
+attribute definitions. Attribute pickers and constrained values have searchable
+suggestions; unrestricted text values are manually entered. ANY, ALL and EXCLUDE
+allow adding multiple value rows. Height accepts centimeters or feet/inches;
+switching units converts the entered bounds. Unknown and Missing are distinct.
+
+Advanced conditions provides nested AND/OR groups and unary exclusion. Empty
+groups are omitted; an exclusion group must contain exactly one condition or
+subgroup. Category conditions and the advanced group combine using AND, bound
+to the same confirmed person. Apply commits the current draft; closing Filters
+retains the draft. Applied conditions persist on page reload in the existing
+browser session state and have removable chips. Reset attribute filters clears
+only these conditions; the existing Clear all / Clear People filters controls
+also clear attribute conditions. Counts show the available page window, not an
+invented full-catalog total.
+
+Gallery predicates are passed as optional `attributes` on the existing Studio
+search request (including inherited result scopes), preserving tags, folders,
+sorting, filename queries and display preferences. Guarded fixture validation
+runs before constructing the repository, including inherited attribute scopes.
+The existing structured endpoint accepts `cards=true` for People card metadata
+plus the existing `name`, `alias`, `favorite`, `pinned`, `min_photos`,
+`max_photos` and `image_class` query options, applying them before pagination.
+The compact default API response and contract version remain unchanged.
+
+No new saved-search manager or interpretation dependency is introduced. Existing
+gallery refinement/back navigation carries the serialized attribute scopes.
+People card projection reuses the existing per-profile metadata enrichment;
+batching that older path remains a performance improvement opportunity.
+After updating code, restart any older fixture server before exploring the new
+controls. The launcher checks availability of the new script before reusing an
+instance; it never resets the persistent fixture to upgrade it.
+
+Browser verification: `python -m unittest tests.test_studio_attribute_filters_ui`
+with the browser/Node environment described in the development handoff. Requests
+use real fixture endpoints; browser tests block production and inference URLs.

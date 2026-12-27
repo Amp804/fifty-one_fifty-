@@ -147,6 +147,7 @@ const StudioSearch=(()=>{
   }
   async function run(params,signal) {
     const body=structuredClone(spec);
+    body.attributes=StudioAttributeFilters.current('gallery');
     params={...params};
     // Treat an alias and its canonical spelling as one predicate. A separate
     // layer preserves the meaning of an independent Any group in Filters.
@@ -267,9 +268,10 @@ const StudioSearch=(()=>{
       r.alternatives=[...new Set([canonical,...Object.entries(aliases).filter(([k,v])=>k.startsWith(r.field+'|')&&v===canonical).map(([k])=>k.split('|')[1])])].slice(0,20);
     }
   }
-  function capture(){return {spec:structuredClone(spec),filters:{...state.filters},personId:state.personId,sameNameAs:state.sameNameAs,personName:state.personName,
+  function capture(){return {attributeFilters:structuredClone(state.attributeFilters||{}),attributeUI:structuredClone(state.attributeUI||{}),spec:structuredClone(spec),filters:{...state.filters},personId:state.personId,sameNameAs:state.sameNameAs,personName:state.personName,
     direction:state.direction,ref:referenceLabel,packet:pasted||((external||facePick!==null)?computed?.packet:null),description:$('#q').value};}
   function restore(s){
+    state.attributeFilters=s.attributeFilters||{};state.attributeUI=s.attributeUI||{};StudioAttributeFilters.restore();
     clearRef();spec=structuredClone(s.spec);state.filters={...s.filters};state.personId=s.personId;state.sameNameAs=s.sameNameAs;state.personName=s.personName;
     state.direction=s.direction||'asc';referenceLabel=s.ref||'';pasted=s.packet||null;
     $('#filters').reset();restoreForm();sync();
@@ -288,13 +290,13 @@ const StudioSearch=(()=>{
     const prior=capture(),{body,params}=lastRequest;history.push(prior);
     const parents=[...body.parents];
     if(body.mode==='catalog'){
-      const layer={rules:body.rules,branches:body.branches,within:body.within||null};
+      const layer={rules:body.rules,branches:body.branches,within:body.within||null,attributes:body.attributes};
       for(const key of ['q','root','folder','person','person_id','assignment','classification','extension','tag_mode','same_name_as'])if(params[key])layer[key]=params[key];
       for(const key of ['include','exclude'])layer[key]=(params[key]||'').split(',').map(v=>v.trim().toLowerCase()).filter(Boolean);
       parents.push(layer);
     }
     const within=lastResult.ranked_ids;
-    clearRef();spec=fresh();spec.parents=parents;if(within)spec.within=within;
+    StudioAttributeFilters.reset('gallery');clearRef();spec=fresh();spec.parents=parents;if(within)spec.within=within;
     state.personId=null;state.sameNameAs=null;state.filters={};$('#filters').reset();restoreForm();sync();changed();newSearch();
   }
   function savedList(){const s=$('#saved-searches');s.replaceChildren();for(const name of Object.keys(read('live',{})))s.append(element('option',name));}

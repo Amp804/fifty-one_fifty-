@@ -21,7 +21,7 @@ try {
         if ($probe.fixture -ne $true -or $probe.launch_id -ne $existingId) { throw 'Fixture identity mismatch.' }
     } catch { throw 'Another fixture launcher is running or starting, but its readiness could not be verified. Wait a moment and retry.' }
     try {
-        $asset = Invoke-WebRequest -Uri "http://127.0.0.1:$existingPort/studio/assets/studio_people_attributes.js" -UseBasicParsing -TimeoutSec 3
+        $asset = Invoke-WebRequest -Uri "http://127.0.0.1:$existingPort/studio/assets/studio_attribute_filters.js" -UseBasicParsing -TimeoutSec 3
         if ($asset.StatusCode -ne 200) { throw 'Attribute editor unavailable.' }
         $migration = Invoke-RestMethod -Uri "http://127.0.0.1:$existingPort/studio/person-attributes/migrate?profile=fixture" -Method Post -TimeoutSec 10
         if (-not $migration.ok -or -not $migration.data.ready) { throw 'Attribute migration unavailable.' }

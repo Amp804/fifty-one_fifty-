@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from library_manager.asset_identity import inspect_asset_identity_schema
 from library_manager.face_search.similarity import cosine_similarity, decode_float32_vector, normalize
 from library_manager.studio import CONFIRMED, PEOPLE_FROM, PERSON, StudioUnavailable, literal_like
+from library_manager.structured_attribute_search import Search as AttributeSearch
 from library_manager.search_execution import BODY_CROP_REGION_TYPES
 
 
@@ -45,6 +46,7 @@ class Packet(Contract):
 
 
 class Layer(Contract):
+    attributes: AttributeSearch | None = None
     branches: list[Branch] = Field(default_factory=list,max_length=64)
     rules: list[Rule] = Field(default_factory=list,max_length=64)
     within: list[int] | None = Field(None,max_length=500)
@@ -260,7 +262,8 @@ def predicate(repo,fields,rule):
 
 def extend_filters(repo,where,args,query):
     for parent in getattr(query,'parents',[]):
-        values=parent.model_dump(exclude={'rules','within','branches'})
+        values=parent.model_dump(exclude={'rules','within','branches','attributes'})
+        values['structured']=parent.attributes
         sub,params=repo.browse(**values,advanced=parent,where_only=True)
         where.extend(sub);args.extend(params)
     for exc in (False,True):

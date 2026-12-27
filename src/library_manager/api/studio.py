@@ -85,7 +85,7 @@ def index():
 
 
 @router.get('/assets/{name}', include_in_schema=False)
-def asset(name: Literal['studio.css', 'studio.js', 'studio_drafts.js','studio_search.js','countries.js','studio_scans.js','studio_moves.js','studio_people_editor.js','studio_people_assign.js','studio_people_attributes.js']):
+def asset(name: Literal['studio.css', 'studio.js', 'studio_drafts.js','studio_search.js','countries.js','studio_scans.js','studio_moves.js','studio_people_editor.js','studio_people_assign.js','studio_people_attributes.js','studio_attribute_filters.js']):
     return FileResponse(STATIC / name, headers=HEADERS)
 
 
@@ -253,10 +253,20 @@ def query(body: search.Search, profile: Profile='production', q: str='',root: st
           direction: Literal['asc','desc']='asc',offset: int=Query(0,ge=0,le=9_007_199_254_740_000),limit: int=Query(48,ge=1,le=60),
           same_name_as: FileID | None=None):
     def run():
+        if body.attributes is not None or any(parent.attributes is not None for parent in body.parents):
+            from library_manager.studio_people import checked_context
+            from library_manager.studio_file_operations import FixtureOperationsUnavailable
+            try:
+                checked_context(profile)
+            except FixtureOperationsUnavailable as exc:
+                raise HTTPException(403, str(exc)) from exc
+            for spec in [body.attributes, *(parent.attributes for parent in body.parents)]:
+                if spec is not None and spec.target != 'gallery':
+                    raise StudioUnavailable('Photo filters require a gallery attribute search.')
         repo=repository(profile)
         data=repo.browse(q=q,root=root,folder=folder,person=person,person_id=person_id,assignment=assignment,classification=classification,
                          extension=extension,include=terms(include),exclude=terms(exclude),tag_mode=tag_mode,
-                         sort=sort,direction=direction,offset=offset,limit=limit,same_name_as=same_name_as,advanced=body)
+                         sort=sort,direction=direction,offset=offset,limit=limit,same_name_as=same_name_as,advanced=body,structured=body.attributes)
         if body.duplicates: search.duplicate_evidence(repo,data['items'])
         return envelope(data)
     return execute(run)

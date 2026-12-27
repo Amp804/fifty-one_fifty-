@@ -1,6 +1,6 @@
 """Read-only structured search over explicitly designated disposable catalogs."""
 from typing import Literal
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
 from library_manager.structured_attribute_search import Search, compile_person, image_classes
 from library_manager.studio import PERSON, CONFIRMED
 from library_manager.studio_people import checked_context
@@ -10,7 +10,11 @@ router = APIRouter(prefix='/search/attributes', tags=['fixture structured search
 
 
 @router.post('')
-def search(body: Search, profile: Literal['production', 'fixture'] = 'production'):
+def search(body: Search, profile: Literal['production', 'fixture'] = 'production',
+           cards: bool = False, name: str = Query('', max_length=200), alias: str = Query('', max_length=200),
+           favorite: bool = False, pinned: bool = False,
+           min_photos: int | None = Query(None, ge=0, le=1000000), max_photos: int | None = Query(None, ge=0, le=1000000),
+           image_class: Literal['all','sfw','nsfw','unclassified'] = 'all'):
     def action():
         # Resolve the guarded target before constructing any repository.
         context = checked_context(profile)
@@ -28,10 +32,14 @@ def search(body: Search, profile: Literal['production', 'fixture'] = 'production
             if body.target == 'gallery':
                 result = repo.browse(q=body.q, root=body.root, offset=body.offset,
                                      limit=body.limit, structured=body)
+            elif cards:
+                result = repo.people(body.q, body.offset, body.limit, name=name, alias=alias,
+                    favorite=favorite, pinned=pinned, min_photos=min_photos, max_photos=max_photos,
+                    image_class=image_class, structured=body)
             else:
                 caps = repo.capabilities()
-                name, args = repo._person_filter(body.q, None, caps)
-                conditions = [PERSON, '(' + name + ')']
+                name_clause, args = repo._person_filter(body.q, None, caps)
+                conditions = [PERSON, '(' + name_clause + ')']
                 if body.person is not None:
                     sql, params = compile_person(db, body.person)
                     conditions.append(sql); args.extend(params)

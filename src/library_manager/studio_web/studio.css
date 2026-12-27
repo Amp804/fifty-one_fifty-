@@ -192,3 +192,18 @@ body.selection-active #grid .select-photo{opacity:1}
 .attribute-value-row input {flex:1;min-width:0}
 .attribute-value-row button {flex:none;font-size:11px}
 .attribute-entry button {font-size:11px}
+
+/* Attribute filters share the existing sliding dropdown. */
+#attribute-filter-groups { border-top:1px solid #41524c; margin-top:12px; }
+.attribute-condition,.attribute-group { min-width:0; margin:12px 0; padding:12px; border:1px solid #41524c; border-radius:8px; }
+.attribute-condition legend,.attribute-group legend { font-size:.8rem; color:#b6c7bd; }
+.attribute-condition label,.attribute-group>label { display:block; margin:8px 0; }
+.attribute-condition input,.attribute-condition select,.attribute-group select { width:100%; min-width:0; }
+.attribute-value-line { display:flex; align-items:end; flex-wrap:wrap; gap:8px; }
+.attribute-value-line label { flex:1 1 120px; }
+.attribute-condition button,.attribute-group button { margin:4px; }
+.attribute-group .attribute-group { border-left:3px solid #8cbcac; margin-left:8px; }
+.attribute-filter-actions { display:flex; flex-wrap:wrap; gap:8px; padding:12px 0; position:sticky; bottom:0; background:#1c2622; }
+.attribute-summary { overflow-wrap:anywhere; font-size:.85rem; }
+.attribute-help { color:#b6c7bd; font-size:.82rem; }
+@media(max-width:600px) { .attribute-group { padding:8px; } .attribute-value-line { display:block; } }

@@ -156,6 +156,24 @@ class StructuredSearchTests(unittest.TestCase):
         response=self.client.post('/studio/search/attributes?profile=production',json={'target':'people'})
         self.assertEqual(response.status_code,403)
 
+    def test_existing_gallery_and_people_adapters(self):
+        attributes=dict(target='gallery',person=predicate('race','exact','example a'))
+        response=self.client.post('/studio/search/query?profile=fixture&q=002',json={'attributes':attributes})
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual([r['file_id'] for r in response.json()['data']['items']],[2])
+        response=self.client.post('/studio/search/query?profile=fixture',json={'parents':[{'attributes':attributes}],'attributes':dict(target='gallery',classifications=['sfw'])})
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual([r['file_id'] for r in response.json()['data']['items']],[2])
+        response=self.client.post('/studio/search/attributes?profile=fixture&cards=true&alias=alex_demo',json=dict(target='people',person=predicate('race','exact','example a')))
+        self.assertEqual(response.status_code,200,response.text)
+        row=response.json()['data']['items'][0]
+        self.assertEqual(row['identity_id'],1)
+        self.assertIn('photo_count',row)
+        for body in [{'attributes':attributes},{'parents':[{'attributes':attributes}]}]:
+            with patch('library_manager.api.studio.repository',side_effect=AssertionError('Must guard before accessing production')):
+                response=self.client.post('/studio/search/query?profile=production',json=body)
+                self.assertEqual(response.status_code,403,response.text)
+
     def test_scalable_indexed_predicates(self):
         with closing(sqlite3.connect(self.path)) as conn:
             conn.executemany("INSERT INTO file_identity_links(file_id,identity_id,source,link_type) VALUES (?,1,'manual','manual_confirmed')",[(fid,) for fid in range(7,121)])
