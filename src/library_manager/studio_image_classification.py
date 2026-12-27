@@ -27,8 +27,8 @@ def migrate(profile):
 def read(profile, image_uuid):
     try: key=str(UUID(image_uuid))
     except (ValueError,TypeError,AttributeError) as exc: raise ValueError('Invalid image UUID.') from exc
-    context=checked_context(profile)
-    with closing(sqlite3.connect(context.database.as_uri()+'?mode=ro',uri=True)) as conn:
+    from library_manager.studio_people import read_database
+    with closing(read_database(profile)) as conn:
         row=conn.execute('''SELECT c.classification,c.provenance,c.created_at,c.updated_at FROM asset_identities a
             LEFT JOIN studio_image_classifications c ON c.file_id=a.file_id WHERE a.asset_id=?''',(key,)).fetchone()
         if row is None: raise KeyError('Image not found.')
@@ -41,12 +41,15 @@ def set_classification(profile, image_uuids, classification):
     try: keys=[str(UUID(x)) for x in image_uuids]
     except (ValueError,TypeError,AttributeError) as exc: raise ValueError('Invalid image UUID.') from exc
     if len(set(keys))!=len(keys): raise ValueError('Duplicate image UUIDs.')
-    with transaction(profile) as conn:
+    with transaction(profile, image_uuids=keys) as conn:
         placeholders=','.join('?' for _ in keys)
         rows=conn.execute(f'''SELECT a.asset_id, f.file_id,c.classification FROM asset_identities a
             JOIN files f ON f.file_id=a.file_id LEFT JOIN studio_image_classifications c ON c.file_id=f.file_id
             WHERE a.asset_id IN ({placeholders})''',keys).fetchall()
         if len(rows)!=len(keys): raise ValueError('One or more registered images were not found; no changes made.')
+        if profile == 'organization':
+            from library_manager.studio_organization import bind_images
+            bind_images(conn, {r['asset_id']: r['file_id'] for r in rows})
         stamp=now();operation=str(uuid4())
         for row in rows:
             previous=row['classification']

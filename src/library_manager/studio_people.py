@@ -1,6 +1,6 @@
-"""Fixture-only editable person identities, using the existing catalog tables.
+"""Editable identities in a guarded fixture or isolated organizational store.
 
-Migration and edits are deliberately exposed only through a marked fixture guard.
+The pilot initializes a new organizational schema without migrating the catalog.
 This is not a production migration or a production write authorization.
 """
 from __future__ import annotations
@@ -23,6 +23,9 @@ FIXTURE_AREA = Path(r'G:\Programs\fifty_one_fifty\logs\runs\studio_people_phase1
 
 
 def checked_context(profile, **kwargs):
+    if profile == 'organization':
+        from library_manager.studio_organization import current
+        return current()
     if profile != 'fixture' or os.environ.get(ENABLE) != '1':
         raise FixtureOperationsUnavailable('People edits require an enabled disposable fixture.')
     try:
@@ -42,7 +45,12 @@ def now():
 
 
 @contextmanager
-def transaction(profile):
+def transaction(profile, *, image_uuids=(), reverse_id=None):
+    if profile == 'organization':
+        from library_manager.studio_organization import transaction as isolated
+        with isolated(image_uuids, reverse_id) as conn:
+            yield conn
+        return
     context = checked_context(profile)
     # mode=rw refuses to create a database. Recheck the marker and file identity
     # after taking the writer lock and before changing any database content.
@@ -57,6 +65,14 @@ def transaction(profile):
         except BaseException:
             conn.rollback()
             raise
+
+
+def read_database(profile):
+    if profile == 'organization':
+        from library_manager.studio_organization import reader
+        return reader()
+    context = checked_context(profile)
+    return sqlite3.connect(context.database.as_uri() + '?mode=ro', uri=True)
 
 
 def columns(conn, table):
@@ -123,8 +139,9 @@ def snapshot(conn, row):
     return {'fields': {key: row[key] for key in FIELDS}, 'aliases': aliases}
 
 
-def public(conn, row):
-    aliases = conn.execute('SELECT rowid AS alias_id, alias_text FROM identity_aliases WHERE identity_id=? ORDER BY rowid', (row['identity_id'],)).fetchall()
+def public(conn, row, aliases=None):
+    if aliases is None:
+        aliases = conn.execute('SELECT rowid AS alias_id, alias_text FROM identity_aliases WHERE identity_id=? ORDER BY rowid', (row['identity_id'],)).fetchall()
     return {'identity_id': row['identity_id'], 'person_uuid': row['person_uuid'],
             'display_name': row['canonical_label'], 'notes': row['notes'],
             'favorite': bool(row['person_favorite']), 'pinned': bool(row['person_pinned']),
@@ -219,8 +236,7 @@ def reverse(profile, person_uuid, event_id):
 
 
 def read(profile, kind, person_uuid=None, query='', offset=0, limit=50):
-    context = checked_context(profile)
-    with closing(sqlite3.connect(context.database.as_uri() + '?mode=ro', uri=True)) as conn:
+    with closing(read_database(profile)) as conn:
         conn.row_factory = sqlite3.Row
         require_schema(conn)
         if kind == 'person': return public(conn, get_row(conn, person_uuid))
@@ -235,4 +251,11 @@ def read(profile, kind, person_uuid=None, query='', offset=0, limit=50):
             AND (coalesce(i.canonical_label,'') LIKE ? ESCAPE '!' COLLATE NOCASE OR i.person_uuid=? OR EXISTS
               (SELECT 1 FROM identity_aliases a WHERE a.identity_id=i.identity_id AND a.alias_text LIKE ? ESCAPE '!' COLLATE NOCASE))
             ORDER BY i.canonical_label COLLATE NOCASE, i.identity_id LIMIT ? OFFSET ?''', (pattern, query, pattern, limit + 1, offset)).fetchall()
-        return {'items': [public(conn, row) for row in rows[:limit]], 'has_more': len(rows) > limit, 'offset': offset, 'limit': limit}
+        ids = [r['identity_id'] for r in rows[:limit]]
+        aliases = {key: [] for key in ids}
+        if ids:
+            marks = ','.join('?' for _ in ids)
+            for alias in conn.execute(f'SELECT identity_id,rowid AS alias_id,alias_text FROM identity_aliases WHERE identity_id IN ({marks}) ORDER BY rowid', ids):
+                aliases[alias['identity_id']].append(dict(alias_id=alias['alias_id'], alias_text=alias['alias_text']))
+        return {'items': [public(conn, row, aliases[row['identity_id']]) for row in rows[:limit]],
+                'has_more': len(rows) > limit, 'offset': offset, 'limit': limit}

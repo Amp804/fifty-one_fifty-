@@ -162,7 +162,7 @@ def image_classes(alias, classes):
         if value == 'unclassified':
             parts.append(f"NOT EXISTS (SELECT 1 FROM studio_image_classifications c WHERE c.file_id={alias}.file_id AND c.classification IN ('sfw','nsfw'))")
         else:
-            parts.append(f'EXISTS (SELECT 1 FROM studio_image_classifications c WHERE c.file_id={alias}.file_id AND c.classification=?)')
+            parts.append(f'{alias}.file_id IN (SELECT c.file_id FROM studio_image_classifications c WHERE c.classification=?)')
             args.append(value)
     return '(' + ' OR '.join(parts) + ')', args
 

@@ -124,7 +124,7 @@ const StudioAttributeFilters=(()=>{
     const response=await fetch('/studio/search/attributes?'+new URLSearchParams({...params,profile,cards:true}),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...body,q:params.q,offset:params.offset,limit:params.limit}),signal});
     const data=await response.json();if(!response.ok)throw Error(typeof data.detail==='string'?data.detail:'Check attribute types, values, units and condition groups.');return data.data;
   }
-  async function init(){if(profile!=='fixture')return;
+  async function init(){if(profile!=='fixture'&&profile!=='organization')return;
     const identity=section('People and identity');for(const name of ['person','assignment'])identity.append(document.querySelector('#filters').elements.namedItem(name).closest('label'));
     document.querySelector('#photo-filter-groups').prepend(identity);
     const root=document.createElement('div');root.id='attribute-filter-groups';root.hidden=true;document.querySelector('#search-dropdown').append(root);

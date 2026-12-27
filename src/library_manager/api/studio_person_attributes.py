@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field
 from library_manager import studio_person_attributes as service
 from .studio_people import run
 router=APIRouter(prefix='/person-attributes',tags=['fixture person attributes'])
-Profile=Literal['production','fixture']
+Profile=Literal['production', 'fixture', 'organization']
 class Definition(BaseModel):
     key:str=Field(min_length=1,max_length=64)
     label:str=Field(min_length=1,max_length=120)

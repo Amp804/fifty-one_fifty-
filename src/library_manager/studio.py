@@ -102,7 +102,7 @@ class StudioRepository:
             if classification == 'unclassified':
                 where.append("NOT EXISTS (SELECT 1 FROM studio_image_classifications c WHERE c.file_id=f.file_id AND c.classification IN ('sfw','nsfw'))")
             else:
-                where.append('EXISTS (SELECT 1 FROM studio_image_classifications c WHERE c.file_id=f.file_id AND c.classification=?)')
+                where.append('f.file_id IN (SELECT c.file_id FROM studio_image_classifications c WHERE c.classification=?)')
                 args.append(classification)
         if member_ids:
             if len(member_ids) > 48:
@@ -138,14 +138,17 @@ class StudioRepository:
             include_all_tags=include if tag_mode == 'all' else (),
             include_any_tags=include if tag_mode == 'any' else (), exclude_tags=exclude)
         _append_tag_filters(where, args, opts, 'f')
-        base = f'SELECT 1 FROM {PEOPLE_FROM} WHERE l.file_id=f.file_id AND {PERSON} AND {CONFIRMED}'
+        base = f'SELECT l.file_id FROM {PEOPLE_FROM} WHERE {PERSON} AND {CONFIRMED}'
         if assignment != 'all':
-            where.append(('NOT ' if assignment == 'unassigned' else '') + f'EXISTS ({base})')
+            if assignment == 'unassigned':
+                where.append(f'NOT EXISTS ({base} AND l.file_id=f.file_id)')
+            else:
+                where.append(f'f.file_id IN ({base})')
         # Multiple IDs with the same alias remain independent records; no merge,
         # arbitrary winner, or single-person assumption is made.
         if person or person_id is not None:
             clause, values = self._person_filter(person, person_id, caps)
-            where.append(f'EXISTS ({base} AND ({clause}))')
+            where.append(f'f.file_id IN ({base} AND ({clause}))')
             args.extend(values)
         if advanced is not None:
             from library_manager.studio_search import extend_filters, rank
@@ -343,9 +346,13 @@ class StudioRepository:
             row.update(self.db.fetch_one(f'SELECT {",".join(optional)} FROM files WHERE file_id=?', [file_id]) or {})
         self.enrich([row], caps)
         if caps['people'] and 'country_of_origin_code' in self.columns('identities'):
-            for person in row['people']:
-                person.update(self.db.fetch_one('SELECT country_of_origin_code FROM identities WHERE identity_id=?',
-                                                [person['identity_id']]) or {})
+            ids = [p['identity_id'] for p in row['people']]
+            if ids:
+                marks = ','.join('?' for _ in ids)
+                origins = self.db.fetch_all(f'SELECT identity_id,country_of_origin_code FROM identities WHERE identity_id IN ({marks})', ids)
+                by_person = {p['identity_id']: p['country_of_origin_code'] for p in origins}
+                for person in row['people']:
+                    person['country_of_origin_code'] = by_person.get(person['identity_id'])
         if {'file_id','caption_text','source'} <= self.columns('file_captions'):
             row['captions']=self.db.fetch_all('SELECT caption_text,source FROM file_captions WHERE file_id=? LIMIT 10',[file_id])
         # Raw evidence stays separate from the confirmed assignment list.

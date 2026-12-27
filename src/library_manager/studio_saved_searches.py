@@ -79,6 +79,11 @@ def migrate(profile):
 
 
 def repository(profile):
+    if profile == 'organization':
+        from library_manager.studio_organization import catalog_view
+        db = catalog_view()
+        db.operation_deadline = time.monotonic() + 5
+        return StudioRepository(db, load_config())
     context=checked_context(profile)
     return StudioRepository(ReadOnlySQLite(context.database,query_timeout_ms=5000,operation_deadline=time.monotonic()+5),load_config())
 
@@ -98,8 +103,8 @@ def decode(row):
 
 
 def read(profile, key=None, kind=None, offset=0, limit=48):
-    context=checked_context(profile)
-    with closing(sqlite3.connect(context.database.as_uri()+'?mode=ro',uri=True)) as conn:
+    from library_manager.studio_people import read_database
+    with closing(read_database(profile)) as conn:
         conn.row_factory=sqlite3.Row;conn.execute('PRAGMA query_only=ON')
         if key:
             row=conn.execute('SELECT * FROM studio_saved_searches WHERE search_uuid=?',(str(UUID(key)),)).fetchone()
@@ -112,12 +117,20 @@ def read(profile, key=None, kind=None, offset=0, limit=48):
 
 def save(profile, body, key=None):
     repo=repository(profile); validate(repo,body.definition)
+    if profile == 'organization':
+        gallery = body.definition.gallery
+        if (gallery.anchor or gallery.packet or gallery.within or body.definition.filters.same_name_as
+                or any(p.within or p.same_name_as for p in gallery.parents)):
+            raise ValueError('Save catalog filters without temporary image IDs or reference vectors.')
     if len(body.definition.model_dump_json().encode('utf-8'))>256000:raise ValueError('Saved definitions are limited to 256 KB.')
     if not body.name.strip():raise ValueError('Enter a search or collection name.')
     if body.cover_uuid and not repo.db.fetch_one('SELECT 1 FROM asset_identities WHERE asset_id=?',[str(body.cover_uuid)]):
-        raise ValueError('Cover photograph is not registered in this fixture.')
+        raise ValueError('Cover photograph is not registered.')
     key=str(UUID(key)) if key else str(uuid4());stamp=now()
-    with transaction(profile) as conn:
+    with transaction(profile, image_uuids=[str(body.cover_uuid)] if body.cover_uuid else []) as conn:
+        if profile == 'organization' and body.cover_uuid and not conn.execute(
+                'SELECT 1 FROM asset_identities WHERE asset_id=?', (str(body.cover_uuid),)).fetchone():
+            raise ValueError('Cover photograph is unavailable.')
         row=conn.execute('SELECT * FROM studio_saved_searches WHERE search_uuid=?',(key,)).fetchone()
         if body.revision is not None and (row is None or row['revision']!=body.revision):
             raise RuntimeError('This item changed. Reopen it before saving.')

@@ -6,7 +6,7 @@ from library_manager import studio_people_associations as service
 from .studio_people import run
 
 router = APIRouter(prefix='/people-associations', tags=['fixture People associations'])
-Profile = Literal['production', 'fixture']
+Profile = Literal['production', 'fixture', 'organization']
 
 class Face(BaseModel):
     image_uuid: str

@@ -195,8 +195,8 @@ def update(profile, person_uuid, changes):
 
 
 def read(profile, kind, person_uuid=None, offset=0, limit=50):
-    context=checked_context(profile)
-    with closing(sqlite3.connect(context.database.as_uri()+'?mode=ro',uri=True)) as conn:
+    from library_manager.studio_people import read_database
+    with closing(read_database(profile)) as conn:
         conn.row_factory=sqlite3.Row;ready(conn)
         if kind=='definitions':
             rows=conn.execute('SELECT * FROM studio_person_attribute_definitions ORDER BY builtin DESC,label COLLATE NOCASE,attribute_key LIMIT ? OFFSET ?',(limit+1,offset)).fetchall()

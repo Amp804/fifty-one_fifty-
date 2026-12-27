@@ -3,30 +3,23 @@ from typing import Literal
 from fastapi import APIRouter, Query
 from library_manager.structured_attribute_search import Search, compile_person, image_classes
 from library_manager.studio import PERSON, CONFIRMED
-from library_manager.studio_people import checked_context
 from .studio_people import run
 
 router = APIRouter(prefix='/search/attributes', tags=['fixture structured search'])
 
 
 @router.post('')
-def search(body: Search, profile: Literal['production', 'fixture'] = 'production',
+def search(body: Search, profile: Literal['production', 'fixture', 'organization'] = 'production',
            cards: bool = False, name: str = Query('', max_length=200), alias: str = Query('', max_length=200),
            favorite: bool = False, pinned: bool = False,
            min_photos: int | None = Query(None, ge=0, le=1000000), max_photos: int | None = Query(None, ge=0, le=1000000),
            image_class: Literal['all','sfw','nsfw','unclassified'] = 'all'):
     def action():
         # Resolve the guarded target before constructing any repository.
-        context = checked_context(profile)
         from library_manager.api.studio import execute
-        from library_manager.config import load_config
-        from library_manager.db.readonly import ReadOnlySQLite
-        from library_manager.studio import StudioRepository
-        import time
-        db = ReadOnlySQLite(context.database)
-        db.query_timeout_ms = 5000
-        db.operation_deadline = time.monotonic() + 5
-        repo = StudioRepository(db, load_config())
+        from library_manager.studio_saved_searches import repository
+        repo = repository(profile)
+        db = repo.db
 
         def query():
             if body.target == 'gallery':

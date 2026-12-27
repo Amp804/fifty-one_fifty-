@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field
 from library_manager import studio_image_classification as service
 from .studio_people import run
 router=APIRouter(prefix='/image-classification',tags=['fixture image classification'])
-Profile=Literal['production','fixture']
+Profile=Literal['production', 'fixture', 'organization']
 class Classification(BaseModel):
     image_uuids:list[str]=Field(min_length=1,max_length=200)
     classification:Literal['sfw','nsfw','unclassified']

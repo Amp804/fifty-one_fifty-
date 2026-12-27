@@ -54,13 +54,21 @@ router.include_router(people_association_router)
 router.include_router(library_scan_router)
 router.include_router(file_operations_router)
 STATIC = Path(__file__).resolve().parents[1] / 'studio_web'
-Profile = Literal['production', 'fixture']
+Profile = Literal['production', 'fixture', 'organization']
 FileID = Annotated[int, Query(ge=1, le=9_223_372_036_854_775_807)]
 HEADERS = {'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer'}
 
 
 def repository(profile: str) -> StudioRepository:
-    db = get_db(profile)
+    if profile == 'organization':
+        from library_manager.studio_organization import catalog_view
+        from library_manager.studio_file_operations import FixtureOperationsUnavailable
+        try:
+            db = catalog_view()
+        except FixtureOperationsUnavailable as exc:
+            raise HTTPException(403, str(exc)) from exc
+    else:
+        db = get_db(profile)
     db.query_timeout_ms = 5000
     db.operation_deadline = time.monotonic() + 5
     return StudioRepository(db, load_config())

@@ -4,7 +4,7 @@ from library_manager import studio_saved_searches as service
 from .studio_people import run
 
 router=APIRouter(prefix='/saved-searches',tags=['fixture saved searches'])
-Profile=Literal['production','fixture']
+Profile=Literal['production', 'fixture', 'organization']
 
 @router.post('/migrate')
 def migrate(profile:Profile='production'):return run(lambda:service.migrate(profile))

@@ -163,8 +163,8 @@ def inspect(conn, request):
 
 @contextmanager
 def read_connection(profile):
-    context = checked_context(profile)
-    with closing(sqlite3.connect(context.database.as_uri() + '?mode=ro', uri=True)) as conn:
+    from library_manager.studio_people import read_database
+    with closing(read_database(profile)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute('BEGIN')
         yield conn
@@ -175,12 +175,15 @@ def preview(profile, request):
 
 
 def apply(profile, request, digest):
-    with transaction(profile) as conn:
+    with transaction(profile, image_uuids=request['image_uuids']) as conn:
         state, report = inspect(conn, request)
         if digest != report['preview_digest']:
             raise RuntimeError('Preview is stale; preview again.')
         if report['conflicts'] or report['missing_images'] or report['missing_people'] or report['invalid_images'] or report['invalid_people']:
             raise RuntimeError('Resolve preview conflicts and missing records before applying.')
+        if profile == 'organization':
+            from library_manager.studio_organization import bind_images
+            bind_images(conn, state['images'])
         before, after = [], []
         for pair in state['pairs']:
             rows = pair['rows']
@@ -212,7 +215,7 @@ def apply(profile, request, digest):
 
 def reverse(profile, operation_id):
     canonical(operation_id)
-    with transaction(profile) as conn:
+    with transaction(profile, reverse_id=operation_id) as conn:
         ready(conn)
         operation = conn.execute('SELECT * FROM studio_people_association_operations WHERE operation_id=?', (operation_id,)).fetchone()
         if operation is None: raise KeyError('Operation not found.')

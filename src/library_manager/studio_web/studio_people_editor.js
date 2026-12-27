@@ -8,7 +8,7 @@ const StudioPeopleEditor = (() => {
       body:body === undefined ? undefined : JSON.stringify(body)
     });
     const data = await response.json();
-    if (!response.ok || !data.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'The fixture could not save this change.');
+    if (!response.ok || !data.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Studio could not save this change.');
     return data.data;
   }
   function aliasList() {
@@ -80,7 +80,7 @@ const StudioPeopleEditor = (() => {
     el('people-alias-add').onclick=()=>{const input=el('people-alias-input'), value=input.value.trim();if(value){aliases.push({alias_text:value});dirty=true;input.value='';aliasList();input.focus();}};
     el('people-copy-uuid').onclick=async()=>{try{await navigator.clipboard.writeText(el('people-uuid').textContent);el('people-editor-message').textContent='UUID copied.';}catch{el('people-editor-message').textContent='Could not copy; select the UUID to copy it.';}};
     document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!el('people-editor').hidden){e.preventDefault();e.stopImmediatePropagation();close();}},true);
-    if(profile==='fixture') {try {await request('');active=true;} catch {active=false;}}
+    if(profile==='fixture'||profile==='organization') {try {await request('');active=true;} catch {active=false;}}
     return active;
   }
   return {init,open,available:()=>active,close};

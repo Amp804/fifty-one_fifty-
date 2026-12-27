@@ -51,7 +51,7 @@ const StudioSavedSearches=(()=>{
      card.append(el('h3',(item.pinned?'📌 ':'')+(item.favorite?'★ ':'')+item.name),el('p',item.description),button('Open collection',()=>openItem(item)),button('Edit collection',()=>panel(item)));grid.append(card);}
    $('#result-count').textContent=result.items.length+' collections on this page';showPage(result.has_more);
  }
- async function init(){if(profile!=='fixture')return;try{await request('/migrate','POST');enabled=true;}catch(e){notice('Saved searches unavailable: '+e.message,true);return;}
+ async function init(){if(profile!=='fixture'&&profile!=='organization')return;try{if(profile==='fixture')await request('/migrate','POST');enabled=true;}catch(e){notice('Saved searches unavailable: '+e.message,true);return;}
    const nav=button('Collections',()=>{delete state.activeSaved;});nav.dataset.view='collections';document.querySelector('nav').append(nav);
    $('#search-controls').append(button('Saved searches',()=>panel()));
    const controls=el('div');controls.className='saved-filter-actions';controls.append(button('Save Search',saveCurrent),button('Save Changes',async()=>{

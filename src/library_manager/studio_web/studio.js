@@ -1,6 +1,11 @@
 'use strict';
 const $ = (selector, parent = document) => parent.querySelector(selector);
-const profile = new URLSearchParams(location.search).get('profile') === 'fixture' ? 'fixture' : 'production';
+const launchParams = new URLSearchParams(location.search);
+const requestedProfile = launchParams.get('profile');
+const profile = ['fixture','organization'].includes(requestedProfile) ? requestedProfile : 'production';
+const isolated = profile === 'organization';
+const pilot = isolated || launchParams.get('pilot') === '1';
+const catalogBadge = isolated ? 'CATALOG · READ ONLY' : profile === 'fixture' ? 'DEMO · SYNTHETIC CATALOG' : 'LOCAL CATALOG';
 const storageKey = `fifty-one-fifty:studio:v1:${profile}`;
 $('.brand').href=`/studio?profile=${profile}`;
 const defaults = {view:'photos', filters:{}, peopleQuery:'', peopleFilters:{}, offset:0, direction:'asc', selected:null, inspectorOpen:false, personId:null, personName:'', size:180, scroll:0};
@@ -218,7 +223,7 @@ async function load(restoreScroll=false) {
       for(const key of ['include','exclude','tag_mode']) $('#filters').elements.namedItem(key).disabled=!caps.tags;
       $('#root').value = state.filters.root || '';
       $('#classification-filter-label').hidden=!caps.image_classification;
-      $('#profile-badge').textContent=profile==='fixture'?'DEMO · SYNTHETIC CATALOG':'LOCAL CATALOG';
+      $('#profile-badge').textContent=catalogBadge;
       viewChrome();
     }
     if(state.view==='collections') { await StudioSavedSearches.collections(signal);
@@ -265,7 +270,7 @@ async function load(restoreScroll=false) {
     if(error.name==='AbortError' || requestId!==serial) return;
     $('#grid').replaceChildren(); $('#result-count').textContent='Unable to load';
     notice(error.message,true); empty('Search could not finish',`${error.message} You can retry or explicitly clear the search and filters.`,true);
-    $('#profile-badge').textContent=profile==='fixture'?'DEMO · SYNTHETIC CATALOG':'LOCAL CATALOG';
+    $('#profile-badge').textContent=catalogBadge;
   } finally { if(requestId===serial) {$('#grid').setAttribute('aria-busy','false');$('#select-page').disabled=!items.length;updateSelection();} }
 }
 function showPage(hasMore) {
@@ -587,11 +592,17 @@ document.addEventListener('keydown',e=>{
 });
 window.addEventListener('pagehide',()=>{state.scroll=$('#gallery-scroll').scrollTop;persist();});
 StudioPeopleAssign.init(profile);
-StudioPeopleEditor.init(profile,()=>load()).then(enabled=>{if(enabled){$('.header-right .badge').textContent='FIXTURE EDITING';$('.sidebar-bottom p').textContent='Fixture editing enabled. Original files stay in your library.';}if(state.view==='people')load();else updateSelection();});
+StudioPeopleEditor.init(profile,()=>load()).then(enabled=>{if(enabled){$('.header-right .badge').textContent=isolated?'ORGANIZATION · EDITABLE':'FIXTURE EDITING';$('.sidebar-bottom p').textContent=isolated?'Edits are saved separately. Your catalog and photos stay read-only.':'Fixture editing enabled. Original files stay in your library.';}if(state.view==='people')load();else updateSelection();});
 StudioSearch.init();
 StudioAttributeFilters.init();
 StudioSavedSearches.init();
-StudioScans.init();
+if (pilot) {
+  $('#library-management-toggle').hidden=true;
+  $('#gpu-settings').hidden=true;
+  $('#ai-tools').hidden=true;
+  $('#search-by').closest('details').hidden=true;
+  $('.brand').href=location.href;
+} else StudioScans.init();
 StudioMoves.init();
 $('#studio-start').hidden=true;
 $('.workspace').hidden=false;

@@ -10,7 +10,7 @@ from library_manager.studio_file_operations import FixtureOperationsUnavailable
 from .envelope import envelope
 
 router = APIRouter(prefix='/people-edit', tags=['fixture people'])
-Profile = Literal['production', 'fixture']
+Profile = Literal['production', 'fixture', 'organization']
 
 class PersonCreate(BaseModel):
     display_name: str | None = Field(default=None, max_length=500)
@@ -40,7 +40,7 @@ def run(fn):
     except RuntimeError as exc:
         raise HTTPException(409, str(exc)) from exc
     except (OSError, sqlite3.Error) as exc:
-        raise HTTPException(503, 'Fixture catalog unavailable.') from exc
+        raise HTTPException(503, 'Studio storage unavailable. Check the catalog and workspace, then restart.') from exc
 
 @router.post('/migrate')
 def migrate(profile: Profile = 'production'):
