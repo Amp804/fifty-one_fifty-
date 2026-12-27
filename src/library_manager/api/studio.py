@@ -25,6 +25,7 @@ from .envelope import envelope
 from .studio_image_classification import router as image_classification_router
 from .studio_person_attributes import router as person_attributes_router
 from .studio_attribute_search import router as attribute_search_router
+from .studio_saved_searches import router as saved_search_router
 from .studio_people import router as people_edit_router
 from .studio_people_associations import router as people_association_router
 from .studio_scans import router as library_scan_router
@@ -47,6 +48,7 @@ router = APIRouter(prefix='/studio', tags=['studio'], dependencies=[Depends(loca
 router.include_router(image_classification_router)
 router.include_router(person_attributes_router)
 router.include_router(attribute_search_router)
+router.include_router(saved_search_router)
 router.include_router(people_edit_router)
 router.include_router(people_association_router)
 router.include_router(library_scan_router)
@@ -85,7 +87,7 @@ def index():
 
 
 @router.get('/assets/{name}', include_in_schema=False)
-def asset(name: Literal['studio.css', 'studio.js', 'studio_drafts.js','studio_search.js','countries.js','studio_scans.js','studio_moves.js','studio_people_editor.js','studio_people_assign.js','studio_people_attributes.js','studio_attribute_filters.js']):
+def asset(name: Literal['studio.css', 'studio.js', 'studio_drafts.js','studio_search.js','countries.js','studio_scans.js','studio_moves.js','studio_people_editor.js','studio_people_assign.js','studio_people_attributes.js','studio_attribute_filters.js','studio_saved_searches.js']):
     return FileResponse(STATIC / name, headers=HEADERS)
 
 

@@ -233,30 +233,29 @@ class StudioRepository:
         rows = self.db.fetch_all(f'''SELECT i.identity_id, i.canonical_label{uuid_field}{preference_fields} FROM identities i
             WHERE {' AND '.join(conditions)} ORDER BY i.canonical_label COLLATE NOCASE, i.identity_id LIMIT ? OFFSET ?''', [*args, limit+1, offset])
         more, rows = len(rows) > limit, rows[:limit]
+        ids = [r['identity_id'] for r in rows]
+        aliases = self._page_metadata(ids, 'SELECT alias_text FROM identity_aliases WHERE identity_id=? ORDER BY alias_text LIMIT 51') if caps['aliases'] else {}
+        summaries = self._page_metadata(ids, f"""SELECT COUNT(DISTINCT l.file_id) AS photo_count,
+            MIN(l.file_id) AS representative_file_id FROM {PEOPLE_FROM}
+            JOIN files f ON f.file_id=l.file_id WHERE i.identity_id=? AND {PERSON} AND {CONFIRMED}""")
+        portraits = {}
+        if ('face_count' in self.columns('files') and {'file_id','status','bbox_json'} <= self.columns('face_embeddings')):
+            portraits = self._page_metadata(ids, f"""SELECT MIN(f.file_id) AS file_id
+                FROM {PEOPLE_FROM} JOIN identities person ON person.identity_id=i.identity_id
+                JOIN files f ON f.file_id=l.file_id WHERE person.identity_id=? AND {PERSON} AND {CONFIRMED}
+                AND f.face_count=1 AND EXISTS (SELECT 1 FROM face_embeddings e WHERE e.file_id=f.file_id
+                    AND e.status='face_found' AND e.bbox_json IS NOT NULL)
+                AND NOT EXISTS (SELECT 1 FROM {PEOPLE_FROM} WHERE l.file_id=f.file_id
+                    AND {PERSON} AND {CONFIRMED} AND i.identity_id<>person.identity_id)""")
         for row in rows:
             pid = row['identity_id']
-            row['aliases'] = self.db.fetch_all('SELECT alias_text FROM identity_aliases WHERE identity_id=? ORDER BY alias_text LIMIT 51', [pid]) if caps['aliases'] else []
-            row['aliases_truncated'] = len(row['aliases']) > 50
-            row['aliases'] = row['aliases'][:50]
-            summary = self.db.fetch_one(f'''SELECT COUNT(DISTINCT l.file_id) AS photo_count,
-                MIN(l.file_id) AS representative_file_id FROM {PEOPLE_FROM}
-                JOIN files f ON f.file_id=l.file_id WHERE i.identity_id=? AND {PERSON} AND {CONFIRMED}''', [pid])
-            row.update(summary or {})
-            row['use_face_crop'] = False
-            if ('face_count' in self.columns('files') and
-                    {'file_id', 'status', 'bbox_json'} <= self.columns('face_embeddings')):
-                portrait = self.db.fetch_one(f'''SELECT MIN(f.file_id) AS file_id
-                    FROM {PEOPLE_FROM} JOIN files f ON f.file_id=l.file_id
-                    WHERE i.identity_id=? AND {PERSON} AND {CONFIRMED} AND f.face_count=1
-                      AND EXISTS (SELECT 1 FROM face_embeddings e WHERE e.file_id=f.file_id
-                                  AND e.status='face_found' AND e.bbox_json IS NOT NULL)
-                      AND NOT EXISTS (SELECT 1 FROM {PEOPLE_FROM} WHERE l.file_id=f.file_id
-                                      AND {PERSON} AND {CONFIRMED} AND i.identity_id<>?)''', [pid, pid])
-                if portrait and portrait['file_id'] is not None:
-                    row['representative_file_id'] = portrait['file_id']
-                    row['use_face_crop'] = True
-            row['representative_kind'] = ('single-person image with stored face box' if row['use_face_crop']
-                                          else 'representative confirmed image')
+            row['aliases_truncated'] = len(aliases.get(pid, [])) > 50
+            row['aliases'] = aliases.get(pid, [])[:50]
+            row.update(summaries.get(pid, [{}])[0])
+            portrait = portraits.get(pid, [{}])[0].get('file_id')
+            row['use_face_crop'] = portrait is not None
+            if portrait is not None: row['representative_file_id'] = portrait
+            row['representative_kind'] = ('single-person image with stored face box' if portrait is not None else 'representative confirmed image')
         return dict(items=rows, has_more=more, offset=offset, limit=limit)
 
     def _page_metadata(self, ids: list[int], sql: str) -> dict[int, list[dict]]:

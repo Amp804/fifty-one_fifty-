@@ -21,10 +21,12 @@ try {
         if ($probe.fixture -ne $true -or $probe.launch_id -ne $existingId) { throw 'Fixture identity mismatch.' }
     } catch { throw 'Another fixture launcher is running or starting, but its readiness could not be verified. Wait a moment and retry.' }
     try {
-        $asset = Invoke-WebRequest -Uri "http://127.0.0.1:$existingPort/studio/assets/studio_attribute_filters.js" -UseBasicParsing -TimeoutSec 3
+        $asset = Invoke-WebRequest -Uri "http://127.0.0.1:$existingPort/studio/assets/studio_saved_searches.js" -UseBasicParsing -TimeoutSec 3
         if ($asset.StatusCode -ne 200) { throw 'Attribute editor unavailable.' }
         $migration = Invoke-RestMethod -Uri "http://127.0.0.1:$existingPort/studio/person-attributes/migrate?profile=fixture" -Method Post -TimeoutSec 10
         if (-not $migration.ok -or -not $migration.data.ready) { throw 'Attribute migration unavailable.' }
+        $savedMigration = Invoke-RestMethod -Uri "http://127.0.0.1:$existingPort/studio/saved-searches/migrate?profile=fixture" -Method Post -TimeoutSec 10
+        if (-not $savedMigration.ok -or -not $savedMigration.data.ready) { throw 'Saved search migration unavailable.' }
     } catch { throw 'The running fixture could not prepare the attribute editor. Close its launcher window and relaunch; fixture edits will be preserved.' }
     $existingUrl = "http://127.0.0.1:$existingPort/studio?profile=fixture"
     Write-Host "The fixture is already running: $existingUrl"
@@ -55,7 +57,7 @@ $env:LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE = '1'
 $env:STUDIO_FIXTURE_OPERATIONS_ROOT = $fixture
 $env:STUDIO_ENABLE_FIXTURE_PEOPLE = '1'
 $env:STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS = '0'
-& $Python -c "from library_manager.studio_people import migrate; from library_manager.studio_people_associations import migrate as migrate_links; from library_manager.studio_image_classification import migrate as migrate_class; from library_manager.studio_person_attributes import migrate as migrate_attributes; migrate('fixture'); migrate_links('fixture'); migrate_class('fixture'); migrate_attributes('fixture')"
+& $Python -c "from library_manager.studio_people import migrate; from library_manager.studio_people_associations import migrate as migrate_links; from library_manager.studio_image_classification import migrate as migrate_class; from library_manager.studio_person_attributes import migrate as migrate_attributes; migrate('fixture'); migrate_links('fixture'); migrate_class('fixture'); migrate_attributes('fixture'); from library_manager.studio_saved_searches import migrate as migrate_saved; migrate_saved('fixture')"
 if ($LASTEXITCODE -ne 0) { throw 'The existing fixture could not be safely prepared; no reset was attempted.' }
 $env:STUDIO_FIXTURE_LAUNCH_ID = [guid]::NewGuid().ToString()
 $env:STUDIO_FIXTURE_PARENT_PID = [string]$PID

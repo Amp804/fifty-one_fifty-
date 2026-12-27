@@ -23,7 +23,7 @@ function applyDisplay(){$('#grid').dataset.layout=['photos','tags'].includes(sta
 function sizeOriginalCard(card){if($('#grid').dataset.layout==='original'){const span=Math.max(1,Math.ceil(card.getBoundingClientRect().height+8));if(card.style.getPropertyValue('--masonry-span')!==String(span))card.style.setProperty('--masonry-span',String(span));}}
 const originalCardObserver=new ResizeObserver(entries=>{for(const entry of entries)sizeOriginalCard(entry.target);});
 new MutationObserver(records=>{for(const record of records){for(const node of record.removedNodes)if(node.nodeType===1)originalCardObserver.unobserve(node);for(const node of record.addedNodes)if(node.nodeType===1&&node.classList.contains('photo-card'))originalCardObserver.observe(node);}}).observe($('#grid'),{childList:true});
-if (!['photos','people','folders','tags','datasets','suggestions'].includes(state.view)) state.view = 'photos';
+if (!['photos','people','folders','tags','datasets','suggestions','collections'].includes(state.view)) state.view = 'photos';
 let pageState = {};
 function persist() { try { sessionStorage.setItem(storageKey, JSON.stringify(state)); } catch {} }
 function element(tag, text, className) { const node = document.createElement(tag); if(text !== undefined) node.textContent = text; if(className) node.className=className; return node; }
@@ -166,7 +166,7 @@ function renderPerson(row) {
 }
 function viewChrome() {
   StudioAttributeFilters.render();
-  const titles={photos:'All Photos',people:'People',folders:'Folders',datasets:'Datasets',tags:'Tags & Attributes',suggestions:'Suggestions'};
+  const titles={collections:'Collections',photos:'All Photos',people:'People',folders:'Folders',datasets:'Datasets',tags:'Tags & Attributes',suggestions:'Suggestions'};
   $('#title').textContent=state.personId && state.view==='photos' ? state.personName : titles[state.view];
   $('#breadcrumb').textContent=titles[state.view].toUpperCase();
   $('#subtitle').textContent={photos:state.personId?'Manually assigned photos.':'Browse photos across your library.',people:'Open a portrait to browse confirmed photos.',folders:'Browse your library through its current logical roots.',datasets:'Working selections saved in this browser and catalog profile. Registering a dataset version requires a catalog writer.',tags:'Explore stored tags and their sources.',suggestions:'Review the evidence for possible assignments.'}[state.view];
@@ -193,7 +193,8 @@ function viewChrome() {
   $('.selection-tools').hidden=!browsing;
   $('#settings').hidden=!browsing;
   $('footer').hidden=!browsing&&!people&&!draftOpen;
-  renderActiveFilters();updateSelection();
+  renderActiveFilters();updateSelection();StudioSavedSearches.title();
+  if(state.view==='collections')$('footer').hidden=false;
 }
 async function load(restoreScroll=false) {
   const requestId=++serial;
@@ -220,7 +221,8 @@ async function load(restoreScroll=false) {
       $('#profile-badge').textContent=profile==='fixture'?'DEMO · SYNTHETIC CATALOG':'LOCAL CATALOG';
       viewChrome();
     }
-    if(state.view==='suggestions') {
+    if(state.view==='collections') { await StudioSavedSearches.collections(signal);
+    } else if(state.view==='suggestions') {
       $('#grid').replaceChildren(); $('#result-count').textContent='Review workflow unavailable';
       empty('Review identity clues','Open a photo in the inspector and choose Find same filename to review candidates across folders. Ranked face clues need search wiring. Same-minute clues need a recorded download time. Confirming or dismissing a suggestion requires a review service.');
       $('#page-number').textContent='—';
@@ -241,7 +243,7 @@ async function load(restoreScroll=false) {
       const params=people?{q:state.peopleQuery||'',offset:state.offset,limit:48,...(pf.name?{name:pf.name}:{}),...(pf.alias?{alias:pf.alias}:{}),...(pf.favorite?{favorite:true}:{}),...(pf.pinned?{pinned:true}:{}),...(pf.min!==undefined?{min_photos:pf.min}:{}),...(pf.max!==undefined?{max_photos:pf.max}:{}),...(pf.image_class?{image_class:pf.image_class}:{})}:{...state.filters,offset:state.offset,limit:48,direction:state.direction};
       if(!people && state.personId) params.person_id=state.personId;
       if(!people && state.sameNameAs) params.same_name_as=state.sameNameAs;
-      const result=people?await StudioAttributeFilters.people(params,signal):await StudioSearch.run(params,signal);
+      const result=StudioSavedSearches.active()?await StudioSavedSearches.evaluate(signal):people?await StudioAttributeFilters.people(params,signal):await StudioSearch.run(params,signal);
       if(requestId!==serial) return;
       items=result.items;
       $('#grid').replaceChildren(...(people?items.map(renderPerson):StudioSearch.cards(items)));
@@ -588,6 +590,7 @@ StudioPeopleAssign.init(profile);
 StudioPeopleEditor.init(profile,()=>load()).then(enabled=>{if(enabled){$('.header-right .badge').textContent='FIXTURE EDITING';$('.sidebar-bottom p').textContent='Fixture editing enabled. Original files stay in your library.';}if(state.view==='people')load();else updateSelection();});
 StudioSearch.init();
 StudioAttributeFilters.init();
+StudioSavedSearches.init();
 StudioScans.init();
 StudioMoves.init();
 $('#studio-start').hidden=true;

@@ -48,7 +48,7 @@ const StudioAttributeFilters=(()=>{
     return {type:'attribute',field:n.field,op:n.op,values,unit:['missing','unknown'].includes(n.op)?null:n.unit};
   }
   function contract(){const d=draft(), children=[...d.simple,d.advanced].map(clean).filter(Boolean);
-    return {version:'studio.attributes.v1',target:key(),person_match:'same_person',person:children.length?{type:'group',op:'and',children}:null,classifications:[...d.classifications]};}
+    return {version:'studio.attributes.v1',target:key(),person_match:'same_person',person:children.length===1?children[0]:children.length?{type:'group',op:'and',children}:null,classifications:[...d.classifications]};}
   function commit(){if(!ready)return;if(!document.querySelector('#filters').reportValidity())throw Error('Check the highlighted attribute controls.');const c=contract();state.attributeFilters??={};state.attributeUI??={};
     state.attributeFilters[key()]=c;state.attributeUI[key()]=structuredClone(draft());}
   function current(target=key()){const c=state.attributeFilters?.[target];return c&&(c.person||c.classifications?.length)?structuredClone(c):null;}
@@ -63,7 +63,7 @@ const StudioAttributeFilters=(()=>{
     picker.oninput=()=>picker.setCustomValidity('');
     picker.onchange=()=>{const field=fields.find(d=>d.label.toLowerCase()===picker.value.toLowerCase()||d.key===picker.value);if(!field){picker.setCustomValidity('Choose a listed attribute.');return;}Object.assign(n,node(field.key));refresh();};
     box.append(fieldOptions);
-    box.append(label('Attribute',picker));const d=def(n.field);if(!d){box.append(el('p','This definition is unavailable.'));return box;}
+    box.append(label('Attribute',picker));const d=def(n.field);if(!d){box.append(el('p','This definition is unavailable.'),button('Clear condition',()=>{remove();refresh();}));return box;}
     box.append(label('Match',select(operators(d),n.op,v=>{n.op=v;const count=v==='range'?2:1;n.values=['missing','unknown'].includes(v)?[]:(['any','all','exclude'].includes(v)?(n.values.length?n.values:['']):Array.from({length:count},(_,i)=>n.values[i]??''));refresh();})));
     if(!['missing','unknown'].includes(n.op)){
       const height=d.key==='height';

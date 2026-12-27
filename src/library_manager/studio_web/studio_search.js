@@ -271,10 +271,10 @@ const StudioSearch=(()=>{
   function capture(){return {attributeFilters:structuredClone(state.attributeFilters||{}),attributeUI:structuredClone(state.attributeUI||{}),spec:structuredClone(spec),filters:{...state.filters},personId:state.personId,sameNameAs:state.sameNameAs,personName:state.personName,
     direction:state.direction,ref:referenceLabel,packet:pasted||((external||facePick!==null)?computed?.packet:null),description:$('#q').value};}
   function restore(s){
-    state.attributeFilters=s.attributeFilters||{};state.attributeUI=s.attributeUI||{};StudioAttributeFilters.restore();
-    clearRef();spec=structuredClone(s.spec);state.filters={...s.filters};state.personId=s.personId;state.sameNameAs=s.sameNameAs;state.personName=s.personName;
+    state.attributeFilters=s.attributeFilters||{};state.attributeUI=s.attributeUI||{};
+    clearRef();spec={...fresh(),...structuredClone(s.spec)};state.filters={...s.filters};state.personId=s.personId;state.sameNameAs=s.sameNameAs;state.personName=s.personName;
     state.direction=s.direction||'asc';referenceLabel=s.ref||'';pasted=s.packet||null;
-    $('#filters').reset();restoreForm();sync();
+    $('#filters').reset();restoreForm();sync();StudioAttributeFilters.restore();
     if(spec.anchor)preview(media(spec.anchor,256),referenceLabel);else $('#ref-label').textContent=referenceLabel;
     changed();
   }
@@ -430,7 +430,7 @@ const StudioSearch=(()=>{
       label.append(check,element('span',title));$('#inspector-fields').append(label);
     }
   }
-  return {init,run,cards,chips,expandAliases,interpret,catalog,chooseIndexed,dismissDropdown,inspectorVisible:title=>!read('hidden-inspector',[]).includes(title),
+  return {init,run,cards,chips,expandAliases,interpret,catalog,chooseIndexed,dismissDropdown,capture,restore,legacy:()=>read('live',{}),inspectorVisible:title=>!read('hidden-inspector',[]).includes(title),
     submit:async()=>{await catalog();if(spec.mode==='catalog')interpret();dismissDropdown();},
     reset:()=>{clearRef();spec=fresh();history=[];editing=null;$('#add-rule').textContent='Add filter';sync();lastResult=null;},
     drag:(event,id)=>event.dataTransfer.setData('application/x-studio-'+profile,String(id)),

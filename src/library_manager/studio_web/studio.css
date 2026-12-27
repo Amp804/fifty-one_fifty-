@@ -207,3 +207,8 @@ body.selection-active #grid .select-photo{opacity:1}
 .attribute-summary { overflow-wrap:anywhere; font-size:.85rem; }
 .attribute-help { color:#b6c7bd; font-size:.82rem; }
 @media(max-width:600px) { .attribute-group { padding:8px; } .attribute-value-line { display:block; } }
+
+#saved-panel{position:fixed;z-index:95;top:0;right:0;bottom:0;width:min(480px,100vw);padding:24px;background:#1c2622;border-left:1px solid #47554d;box-shadow:-18px 0 70px #0008;overflow:auto;animation:people-slide .18s ease-out}
+#saved-panel label{display:block;margin:12px 0}#saved-panel input:not([type=checkbox]),#saved-panel textarea,#saved-panel select{width:100%;padding:9px;background:#121817;color:var(--text);border:1px solid #47554d;border-radius:7px}
+.saved-item{border-bottom:1px solid #47554d;padding:12px 0}.saved-item button,.saved-filter-actions button{margin:4px}.saved-item p{overflow-wrap:anywhere}.folder-card>img{width:100%;max-height:180px;object-fit:cover}
+@media(prefers-reduced-motion:reduce){#saved-panel{animation:none}}
