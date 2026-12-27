@@ -124,11 +124,17 @@ const StudioAttributeFilters=(()=>{
     const response=await fetch('/studio/search/attributes?'+new URLSearchParams({...params,profile,cards:true}),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...body,q:params.q,offset:params.offset,limit:params.limit}),signal});
     const data=await response.json();if(!response.ok)throw Error(typeof data.detail==='string'?data.detail:'Check attribute types, values, units and condition groups.');return data.data;
   }
+  async function reloadDefinitions(){
+    const updated=[];let offset=0,more=true;
+    while(more){const result=await api('person-attributes/definitions',{offset,limit:100});updated.push(...result.items);offset+=result.items.length;more=result.has_more;if(more&&!result.items.length)throw Error('Unable to load attribute definitions.');if(offset>1000)throw Error('Too many attribute definitions.');}
+    definitions=updated;ready=Boolean(definitions.length);shown='';render();
+    return definitions;
+  }
   async function init(){if(profile!=='fixture'&&profile!=='organization')return;
     const identity=section('People and identity');for(const name of ['person','assignment'])identity.append(document.querySelector('#filters').elements.namedItem(name).closest('label'));
     document.querySelector('#photo-filter-groups').prepend(identity);
     const root=document.createElement('div');root.id='attribute-filter-groups';root.hidden=true;document.querySelector('#search-dropdown').append(root);
-    try{let offset=0,more=true;while(more){const result=await api('person-attributes/definitions',{offset,limit:100});definitions.push(...result.items);offset+=result.items.length;more=result.has_more;if(offset>1000)throw Error('Too many attribute definitions.');}ready=Boolean(definitions.length);render();}catch(e){root.hidden=false;root.textContent='Person attribute filters unavailable: '+e.message;}}
+    try{await reloadDefinitions();}catch(e){root.hidden=false;root.textContent='Person attribute filters unavailable: '+e.message;}}
   function restore(){drafts={};shown='';render();}
-  return {init,render,commit,current,reset,chips,people,restore};
+  return {init,render,commit,current,reset,chips,people,restore,reloadDefinitions};
 })();
