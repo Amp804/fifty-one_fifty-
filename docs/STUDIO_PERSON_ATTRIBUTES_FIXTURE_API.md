@@ -180,3 +180,16 @@ instance; it never resets the persistent fixture to upgrade it.
 Browser verification: `python -m unittest tests.test_studio_attribute_filters_ui`
 with the browser/Node environment described in the development handoff. Requests
 use real fixture endpoints; browser tests block production and inference URLs.
+
+## Organizational custom definitions
+
+With Studio closed, run `tools\launch_studio_workspace.bat --migrate-attributes` from the checkout when ready to upgrade an initialized organizational workspace. This command uses the offline workspace lock and verifies the catalog and workspace binding. Schema v1 is additive and repeatable. Older backups still restore as their original schema version. Run the explicit migration after restoring a pre-v1 backup to use definition management again.
+
+For `profile=organization`, use the following additional routes under `/studio/person-attributes`.
+
+- `POST /definitions` creates a custom definition using `key`, `label`, `kind` and the optional fields below.
+- `GET /definitions/{key}` retrieves a definition including its current lifecycle flags.
+- `PATCH /definitions/{key}` edits the fields sent in the request. Use `enabled` and `archived` to disable or archive a definition. Set `archived` to false to restore it. Archived or disabled fields retain existing values, history and search behavior. Profile value edits require an enabled, unarchived field.
+- `POST /definitions/{key}/preview` accepts the proposed patch and returns blockers, counts of existing known and incompatible values, counts of saved searches and smart collections that reference the field, and a `preview_token`. Include the token with the same patch when changing validation rules, units, or lifecycle. Save checks the impact again inside the write transaction.
+
+Optional metadata fields are `description`, `category`, `subcategory`, `display_order`, `enabled`, `archived`, `minimum`, `maximum`, `precision`, and `default_unit`, alongside the existing `choices` and `units`. Numeric bounds are inclusive and precision is the maximum number of decimal places. For unit fields, bounds apply in the entered unit. The default fills an omitted unit on new value entry. Search predicates keep their explicit units. Type and the existing unit contract are protected because saved filters may depend on them. Existing keys remain permanent, and built-in definitions remain protected.

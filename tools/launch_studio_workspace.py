@@ -145,6 +145,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--read-only', action='store_true')
     mode.add_argument('--backup', action='store_true')
+    mode.add_argument('--migrate-attributes', action='store_true')
     mode.add_argument('--verify', metavar='BACKUP_ID')
     mode.add_argument('--restore', metavar='BACKUP_ID')
     mode.add_argument('--reconcile', type=int, metavar='OFFSET')
@@ -180,6 +181,10 @@ def main():
             print('Verified backup ID:', result['outcome']['primary'])
             return
         config = load_config()
+        if args.migrate_attributes:
+            org.migrate_attributes(config)
+            print('Organizational attribute schema v1 is ready.')
+            return
         if args.read_only:
             org.validated_catalog(config)
             profile = 'production'

@@ -324,6 +324,20 @@ def activate(config):
     return ws
 
 
+def migrate_attributes(config):
+    """Explicit offline migration. The launcher holds the workspace lock."""
+    from library_manager.studio_person_attributes import migrate_organization
+    catalog, instance = validated_catalog(config)
+    ws = selected_workspace(catalog)
+    require(ws.instance == instance, 'Catalog identity mismatch.')
+    verify(ws)
+    with closing(open_local(ws, 'rw')) as conn, conn:
+        conn.execute('PRAGMA foreign_keys=ON')
+        conn.execute('BEGIN IMMEDIATE')
+        check_binding(conn, ws)
+        migrate_organization(conn)
+
+
 def reconcile(limit=100, offset=0):
     """Bounded, read-only reconciliation. Never delete or rebind a missing key."""
     with closing(reader()) as conn:
