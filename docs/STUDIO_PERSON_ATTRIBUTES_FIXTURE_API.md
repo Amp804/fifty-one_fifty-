@@ -4,7 +4,7 @@ This backend adds manual person-level attributes to the existing People identity
 records. It does not run inference or enable production writes. The existing
 marked-fixture guard, separate People enable switch, loopback restriction and
 fixture run-area boundary apply. The People editor supports these attributes;
-advanced search is not included.
+attribute search controls in the frontend are not included.
 
 The persistent People fixture launcher runs the attribute migration on startup
 without resetting fixture edits. For other disposable fixtures, after the People
@@ -41,7 +41,103 @@ Unknown and missing attributes have no indexed value terms.
 No existing metadata is automatically promoted to a reviewed person attribute.
 In particular, the existing `identities.country_of_origin_code` is a separate
 legacy observation: migration neither imports nor changes it. Reconciling that
-observation with manually reviewed country attributes and integrating attribute
-search are future work. Numeric indexes for custom attributes retain their input
+observation with manually reviewed country attributes and adding attribute
+search controls are future work. Numeric indexes for custom attributes retain their input
 unit; future filters must compare matching units or define a conversion policy.
 Range terms use ordinal zero for the minimum and one for the maximum.
+
+## Structured search (backend only)
+
+`POST /studio/search/attributes?profile=fixture` executes a read-only,
+versioned contract against the same guarded disposable catalog. Production
+targets are rejected before constructing the search repository. No additional
+migration is needed beyond the existing People, associations, attributes and classification
+migrations. Gallery results use the existing Studio browse/enrichment path.
+
+```json
+{
+  "version": "studio.attributes.v1",
+  "target": "gallery",
+  "person_match": "same_person",
+  "person": {
+    "type": "group", "op": "and", "children": [
+      {"type": "attribute", "field": "race", "op": "any",
+       "values": ["Synthetic example A", "Synthetic example B"]},
+      {"type": "attribute", "field": "height", "op": "range",
+       "values": [65, 75], "unit": "in"}
+    ]
+  },
+  "classifications": ["sfw", "unclassified"],
+  "offset": 0, "limit": 48
+}
+```
+
+Use `target: "people"` for profiles; returned items contain integer
+`identity_id`, stable `person_uuid` and `canonical_label`. Gallery items retain
+the existing Studio file contract, including file-record UUIDs. Filters apply
+before stable pagination. Responses include `items`, `has_more`, `offset`,
+`limit`, read-only flags and `search`, the fully serialized request. Reposting
+`search` restores criteria, not a frozen snapshot of membership. There is no
+saved-search persistence API yet.
+
+`person` may be null (no person requirement). Otherwise the entire expression
+must match one confirmed associated person. Group photos cannot combine one
+person's race with another person's height. Group operators are `and`, `or` and
+unary `not`; at most 64 nodes and six levels are allowed. A future contract can
+add multiple named person scopes and distinct-person quantifiers; v1 rejects
+unsupported matching modes instead of silently ignoring them. No duplicate
+images are emitted when several people match.
+
+Attribute fields are allowlisted by existing database definitions. Operators:
+
+| Operator | Meaning |
+| --- | --- |
+| `exact` | One normalized value equals the supplied scalar |
+| `contains` | Literal, normalized substring of a text term; `%` and `_` are literal |
+| `any` | At least one selected value matches |
+| `all` | Every selected value occurs on this person (additional values permitted) |
+| `exclude` | None of the selected values occurs; includes missing/unknown |
+| `min`, `max` | Inclusive numeric lower/upper bound |
+| `range` | Inclusive numeric bounds, two values ordered minimum then maximum |
+| `missing` | No current assertion, not an explicitly unknown assertion |
+| `unknown` | Explicit current unknown assertion |
+
+Text uses the existing trimmed, case-folded terms. Booleans require JSON
+booleans; numeric fields require finite JSON numbers, not numeric strings.
+Selection operators take 1–32 values; exact/contains/min/max take one; state
+operators accept no values or units. Height accepts `cm`, `m`, `in`, `ft` and
+converts query bounds to the same centimeter index as saved values. Custom
+numeric fields require matching stored units; no implicit unit conversion is
+claimed. Stored range fields support numeric bounds and state operators; the
+whole stored interval must satisfy the requested bound (containment, not overlap).
+
+For example, explicitly unknown hair:
+`{"target":"people","person":{"type":"attribute","field":"natural_hair_color","op":"unknown"}}`.
+To exclude a value while also requiring recorded information, combine `exclude`
+with `not missing` and `not unknown` in an `and` group.
+
+Image classifications remain independent. Multiple classifications use OR;
+omitting the array imposes no classification restriction. Unclassified includes
+images without a classification record. On People searches this means a profile
+has at least one confirmed associated photo in a selected classification. `q`
+reuses alias/name matching for People and filename matching for gallery. `root`
+is a configured logical root identifier for gallery only.
+
+Results are capped at 60, offsets at 100,000, and execution uses the existing
+five-second read-only query deadline. Unknown versions/fields/operators/types,
+incompatible units and extra properties fail with HTTP 422 and diagnostic
+`detail`; fixture violations return 403, catalog/time-budget failures 503.
+Contains and broad negation may scan eligible terms; they are not advertised as
+full-text indexes. Equality/numeric predicates use existing term indexes.
+
+Future manual controls, saved searches, dictionary normalizers and DSPy
+interpreters can emit this same validated JSON. They must preserve original
+input/provenance externally and resolve to existing definition keys/normalized
+terms. Representative embedding constraints will require an explicit versioned
+extension into the existing vector-search contracts. No DSPy, dictionary,
+embedding, inference or saved-search dependency is introduced here.
+
+Focused verification: `python -m unittest tests.test_structured_attribute_search
+tests.test_studio_person_attributes tests.test_studio_search`. Synthetic scaling
+uses 2,000 extra profiles and 120 generated photos, checks query-count growth
+and records EXPLAIN plans under the existing People evidence directory.

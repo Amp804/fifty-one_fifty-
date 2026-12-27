@@ -74,7 +74,7 @@ class StudioRepository:
                person: str = '', person_id: int | None = None, assignment: str = 'all', classification: str = 'all',
                include: tuple[str, ...] = (), exclude: tuple[str, ...] = (), tag_mode: str = 'all',
                sort: str = 'file_id', direction: str = 'asc', offset: int = 0, limit: int = 48,
-               member_ids: tuple[int, ...] = (), same_name_as: int | None = None, advanced=None, where_only=False):
+               member_ids: tuple[int, ...] = (), same_name_as: int | None = None, advanced=None, where_only=False, structured=None):
         if not 1 <= limit <= 60 or not 0 <= offset <= 9_007_199_254_740_000:
             raise StudioUnavailable('Browse windows are limited to 60 files and a safely representable offset.')
         if tag_mode not in {'all', 'any'} or assignment not in {'all', 'assigned', 'unassigned'} or direction not in {'asc', 'desc'}:
@@ -92,6 +92,11 @@ class StudioRepository:
         if (person or person_id is not None or assignment != 'all') and not caps['people']:
             raise StudioUnavailable('Person assignment filtering is unavailable in this catalog.')
         where, args = ['1=1'], []
+        if structured is not None:
+            from library_manager.structured_attribute_search import gallery_predicate
+            clause, parameters = gallery_predicate(self.db, structured)
+            where.append(clause)
+            args.extend(parameters)
         if classification != 'all':
             if not caps['image_classification']: raise StudioUnavailable('Image classification is unavailable in this catalog.')
             if classification == 'unclassified':
