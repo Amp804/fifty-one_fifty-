@@ -22,17 +22,25 @@ A writer uses only the local generation with foreign keys and an immediate trans
 
 Run `tools\launch_studio_workspace.bat --reconcile 0` for the first 100 stored image keys. Increase the offset by 100 per page. The report flags missing UUIDs, conflicts, retirement and unavailable catalog rows. It never deletes or rebinds records. For catalog replacement, stop Studio and retain both databases. A changed installation or remapped IDs require separate reviewed reconciliation. Restart after an upstream replacement. No automatic reconciliation, legacy merge, crop editor or dictionary service is included. Saved definitions with transient image-ID scopes or reference vectors are rejected. Concurrent ordinary profile edits serialize and retain history, but the last submitted value can win. Preview digests and saved-item revisions reject stale changes.
 
-## Independent recovery
+## Backup and Recovery
 
-From a terminal in the checkout with Studio closed, run the commands below, substituting the printed backup UUID for BACKUP_ID.
+Open **Settings → Backup and Recovery** in the organizational workspace. Studio checks at startup and then every 60 minutes by default while the launcher is running. **Backup Now** checks immediately. The panel shows the latest successful snapshot, errors, and how many snapshots are outside the configured retention policy.
+
+Backups live under `G:\Programsifty_one_fiftyrchives\organization`. Each finalized snapshot directory contains a SQLite database and its manifest with the workspace binding, timestamp and checksum. Studio reads the organization using one SQLite snapshot, skips states with an existing verified copy, and checks integrity and foreign keys before publishing a completed directory. An interrupted run may leave a hidden staging directory. The archive lists only published snapshots. Existing legacy backups are preserved.
+
+The default policy keeps the newest 10 states plus the newest snapshot in each of up to 7 UTC days, 4 ISO weeks and 3 months with backups. Automatic deletion is disabled. Studio calculates retention candidates for review. A secondary folder is optional. Windows must identify a different disk number and hardware identifier from both the workspace and primary archive. Unverifiable storage layouts are rejected and a secondary failure is shown independently of primary backup success.
+
+### Offline recovery
+
+Use **Review restore** to verify a snapshot and get its review command. Close Studio and run the following from the checkout, substituting the reviewed UUID. The second restore command changes the active generation and keeps the prior one.
 
 ```bat
 tools\launch_studio_workspace.bat --backup
 tools\launch_studio_workspace.bat --verify BACKUP_ID
 tools\launch_studio_workspace.bat --restore BACKUP_ID
-tools\launch_studio_workspace.bat --check
+tools\launch_studio_workspace.bat --restore BACKUP_ID --confirm BACKUP_ID
 ```
 
-Backup uses SQLite's backup API on the organization file alone. Keep the matching backup-UUID.sqlite and backup-UUID.sha256 together. These local snapshots are unencrypted and share the disk's failure domain. The checksum detects corruption, not malicious replacement of both files. Backup, verification and restoration can run with the catalog offline. They check the digest, application marker, schema, integrity and foreign keys. Restore creates a new generation and atomically switches the pointer after verification. The former generation remains for recovery. If the pointer or database is invalid, recover a verified matching snapshot before resuming. Do not copy live SQLite files by hand or remove journal files. Existing catalog backup requirements are unchanged.
+Add `--secondary` to verify or restore from the configured secondary archive. Older backup pairs in the workspace folder still work with the CLI. Recovery can run with the production catalog offline and needs the workspace pointer to identify the corresponding archive. If the pointer is damaged, preserve the workspace and manifests for manual identification. These snapshots are unencrypted. Preserve each snapshot directory as a unit. Do not remove SQLite journals or manually replace the active database file. Production catalog backup requirements are unchanged.
 
-Run `python -B -m unittest tests.test_studio_organization` with the checkout's src on PYTHONPATH and TEMP and TMP set to a private run folder. The tests create disposable synthetic catalogs and workspaces only.
+Run `python -B -m unittest tests.test_studio_backup tests.test_studio_organization` with the checkout's src on PYTHONPATH and TEMP and TMP set to a private run folder. The suite uses disposable SQLite databases and archives.

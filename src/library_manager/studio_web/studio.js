@@ -591,6 +591,7 @@ document.addEventListener('keydown',e=>{
   for(const menu of document.querySelectorAll('.browse-controls > details[open], #ai-tools[open]')){menu.open=false;$('summary',menu).focus();}
 });
 window.addEventListener('pagehide',()=>{state.scroll=$('#gallery-scroll').scrollTop;persist();});
+if (isolated) StudioBackup.init();
 StudioPeopleAssign.init(profile);
 StudioPeopleEditor.init(profile,()=>load()).then(enabled=>{if(enabled){$('.header-right .badge').textContent=isolated?'ORGANIZATION · EDITABLE':'FIXTURE EDITING';$('.sidebar-bottom p').textContent=isolated?'Edits are saved separately. Your catalog and photos stay read-only.':'Fixture editing enabled. Original files stay in your library.';}if(state.view==='people')load();else updateSelection();});
 StudioSearch.init();

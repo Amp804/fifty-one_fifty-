@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import asynccontextmanager, closing, contextmanager, nullcontext
 import os
 import socket
 import threading
@@ -11,25 +11,41 @@ import webbrowser
 
 os.environ['LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE'] = '1'
 
-from fastapi import FastAPI, Request
+from fastapi import APIRouter, Body, Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 import uvicorn
 
 from library_manager import studio_organization as org
-from library_manager.api.studio import repository, router
+from library_manager.api.studio import local_request, repository, router
+from library_manager.api.studio_people import run
+from library_manager import studio_backup as backups
 from library_manager.config import load_config
 from library_manager.db.readonly import ReadOnlySQLite
 
 
-def app_for(profile):
+def app_for(profile, *, automatic_backups=False):
     if profile not in ('production', org.PROFILE):
         raise ValueError('Unsupported workspace mode.')
-    app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+    @asynccontextmanager
+    async def lifespan(app):
+        stop = threading.Event()
+        worker = None
+        if automatic_backups and profile == org.PROFILE:
+            worker = threading.Thread(target=backups.scheduler, args=(stop,), daemon=True)
+            worker.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            if worker:
+                worker.join()
+
+    app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, lifespan=lifespan)
     entry = f'/studio?profile={profile}&pilot=1'
     public = {'files', 'people', 'capabilities', 'search/inventory', 'search/folders',
               'search/suggestions', 'search/query'}
     editable = {'people-edit', 'people-associations', 'person-attributes',
-                'image-classification', 'saved-searches'}
+                'image-classification', 'saved-searches', 'backup'}
 
     @app.middleware('http')
     async def gate(request: Request, call_next):
@@ -49,6 +65,29 @@ def app_for(profile):
         return await call_next(request)
 
     app.include_router(router)
+    if profile == org.PROFILE:
+        maintenance = APIRouter(prefix='/studio/backup', dependencies=[Depends(local_request)])
+
+        @maintenance.get('')
+        def backup_status():
+            return run(backups.status)
+
+        @maintenance.post('/now')
+        def backup_now():
+            return run(backups.run_backup)
+
+        @maintenance.put('/policy')
+        def backup_policy(values: dict = Body()):
+            allowed = backups.Policy.__dataclass_fields__.keys()
+            if values.keys() != allowed:
+                return JSONResponse({'detail': 'Send all supported backup settings.'}, 422)
+            return run(lambda: backups.save_policy(values))
+
+        @maintenance.post('/review/{key}')
+        def backup_review(key: str):
+            return run(lambda: backups.review_restore(key)[2])
+
+        app.include_router(maintenance)
     return app, entry
 
 
@@ -72,7 +111,7 @@ def exclusive():
 
 
 def serve(profile, no_browser):
-    app, entry = app_for(profile)
+    app, entry = app_for(profile, automatic_backups=True)
     with socket.socket() as sock:
         if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -109,16 +148,36 @@ def main():
     mode.add_argument('--verify', metavar='BACKUP_ID')
     mode.add_argument('--restore', metavar='BACKUP_ID')
     mode.add_argument('--reconcile', type=int, metavar='OFFSET')
+    parser.add_argument('--confirm', metavar='BACKUP_ID')
+    parser.add_argument('--secondary', action='store_true', help='Read the verified secondary archive for recovery')
     parser.add_argument('--check', action='store_true')
     parser.add_argument('--no-browser', action='store_true')
     args = parser.parse_args()
     with nullcontext() if args.read_only else exclusive():
         if args.verify or args.restore:
-            org.recovery(args.verify or args.restore, bool(args.restore))
-            print('Backup verified.' if args.verify else 'Backup restored. Previous generation retained.')
+            key = args.verify or args.restore
+            legacy = not args.secondary and org.local(f'backup-{org.UUID(key)}.sha256').is_file()
+            if legacy:
+                org.recovery(key)
+                print(f'Verified legacy backup {key}. Previous generation will be retained.')
+            else:
+                _, _, item = backups.review_restore(key, secondary=args.secondary)
+                print(f"Verified backup {key}, created {item['created_at']}. Previous generation will be retained.")
+            if args.restore:
+                if args.confirm != key:
+                    print(f'Review this backup and run again with --confirm {key} to switch generations.')
+                    return
+                if legacy:
+                    org.recovery(key, True)
+                else:
+                    backups.restore(key, args.confirm, secondary=args.secondary)
+                print('Backup restored. Previous generation retained.')
             return
         if args.backup:
-            print('Verified backup ID:', org.backup())
+            result = backups.run_backup()
+            if result['error']:
+                raise RuntimeError(result['error'])
+            print('Verified backup ID:', result['outcome']['primary'])
             return
         config = load_config()
         if args.read_only:

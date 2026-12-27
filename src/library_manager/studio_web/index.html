@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>fifty_one_fifty · Library</title><link rel="stylesheet" href="/studio/assets/studio.css"><script src="/studio/assets/studio_drafts.js" defer></script><script src="/studio/assets/countries.js" defer></script><script src="/studio/assets/studio_search.js" defer></script><script src="/studio/assets/studio_scans.js" defer></script><script src="/studio/assets/studio_moves.js" defer></script><script src="/studio/assets/studio_people_attributes.js" defer></script><script src="/studio/assets/studio_people_editor.js" defer></script><script src="/studio/assets/studio_people_assign.js" defer></script><script src="/studio/assets/studio_attribute_filters.js" defer></script><script src="/studio/assets/studio_saved_searches.js" defer></script><script src="/studio/assets/studio.js" defer></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>fifty_one_fifty · Library</title><link rel="stylesheet" href="/studio/assets/studio.css"><script src="/studio/assets/studio_drafts.js" defer></script><script src="/studio/assets/countries.js" defer></script><script src="/studio/assets/studio_search.js" defer></script><script src="/studio/assets/studio_scans.js" defer></script><script src="/studio/assets/studio_moves.js" defer></script><script src="/studio/assets/studio_people_attributes.js" defer></script><script src="/studio/assets/studio_people_editor.js" defer></script><script src="/studio/assets/studio_people_assign.js" defer></script><script src="/studio/assets/studio_attribute_filters.js" defer></script><script src="/studio/assets/studio_saved_searches.js" defer></script><script src="/studio/assets/studio_backup.js" defer></script><script src="/studio/assets/studio.js" defer></script></head>
 <body>
 <section id="studio-start" aria-labelledby="start-title" style="max-width:34rem;margin:12vh auto;padding:2rem;background:#202628;color:#e8edeb;border-radius:12px;font:16px/1.55 'Segoe UI',sans-serif;color-scheme:dark">
   <h1 id="start-title">Open your local Studio</h1>
@@ -116,7 +116,26 @@
         <button type="button" id="export-uuids">Download fixed UUID list</button><button type="button" id="export-handoff">Export selected file locations and tags</button>
         <button type="button" id="consolidation-preview" hidden>Preview person folder consolidation</button>
       </div></details>
-      <details id="settings"><summary>⚙ Settings</summary><div class="menu-panel"><details id="gpu-settings"><summary>AI &amp; GPU</summary><label>Preferred search device<select id="gpu-device"><option value="auto">Auto</option><option value="cpu">CPU</option></select></label><label class="inline-check"><input type="checkbox" id="gpu-fallback">Allow CPU fallback</label><label class="inline-check"><input type="checkbox" id="gpu-warm">Keep model warm</label><button type="button" id="release-model">Release models</button><p id="device-status"></p></details><details><summary>Inspector sections</summary><div id="inspector-fields"></div></details><label class="appearance-option"><input type="checkbox" id="show-borders">Show module borders</label></div></details>
+      <details id="settings"><summary>⚙ Settings</summary><div class="menu-panel"><details id="organization-backup" hidden>
+        <summary>Backup and Recovery</summary>
+        <p id="backup-status" role="status"></p>
+        <button id="backup-now" type="button">Backup Now</button>
+        <label>Verified backup<select id="backup-choice"></select></label>
+        <button id="backup-review" type="button">Review restore</button>
+        <div id="backup-restore" hidden></div>
+        <details><summary>Backup options</summary>
+          <form id="backup-policy">
+            <label>Interval in minutes<input name="interval_minutes" type="number" min="1" max="10080" required></label>
+            <label>Recent snapshots<input name="recent" type="number" min="1" max="1000" required></label>
+            <label>Daily snapshots<input name="daily" type="number" min="0" max="365" required></label>
+            <label>Weekly snapshots<input name="weekly" type="number" min="0" max="104" required></label>
+            <label>Monthly snapshots<input name="monthly" type="number" min="0" max="120" required></label>
+            <label>Secondary folder<input name="secondary" maxlength="512" placeholder="Optional separate physical disk"></label>
+            <p id="backup-retention"></p>
+            <button type="submit">Save backup options</button>
+          </form>
+        </details>
+      </details><details id="gpu-settings"><summary>AI &amp; GPU</summary><label>Preferred search device<select id="gpu-device"><option value="auto">Auto</option><option value="cpu">CPU</option></select></label><label class="inline-check"><input type="checkbox" id="gpu-fallback">Allow CPU fallback</label><label class="inline-check"><input type="checkbox" id="gpu-warm">Keep model warm</label><button type="button" id="release-model">Release models</button><p id="device-status"></p></details><details><summary>Inspector sections</summary><div id="inspector-fields"></div></details><label class="appearance-option"><input type="checkbox" id="show-borders">Show module borders</label></div></details>
       <div class="page-controls"><button id="previous-top" aria-label="Previous page" disabled>←</button><span id="page-number-top">Page 1</span><button id="next-top" aria-label="Next page" disabled>→</button><label>Go to page<input id="jump-page" type="number" min="1" step="1" value="1"></label><button id="go-page">Go</button></div>
     </div>
     <div id="notice" role="status" hidden></div>

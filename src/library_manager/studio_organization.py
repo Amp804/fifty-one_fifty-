@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import time
 from uuid import UUID, uuid4
 
 from library_manager.asset_identity import inspect_asset_identity_schema
@@ -255,8 +256,21 @@ def create(ws):
             _bootstrap.reset(token)
 
 
-def verify(ws):
-    with closing(open_local(ws)) as conn:
+def open_archive(ws):
+    path = safe_path(ws.database)
+    conn = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5)
+    try:
+        conn.execute('PRAGMA trusted_schema=OFF')
+        conn.execute('PRAGMA query_only=ON')
+        check_binding(conn, ws)
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
+def verify(ws, *, archive=False):
+    with closing(open_archive(ws) if archive else open_local(ws)) as conn:
         require(conn.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
                 and conn.execute('PRAGMA foreign_key_check').fetchone() is None,
                 'Workspace integrity verification failed.')
@@ -332,12 +346,22 @@ def checksum(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def copy_to(source, destination):
+    deadline = time.monotonic() + 120
+
+    def check_progress(status, remaining, total):
+        if time.monotonic() >= deadline:
+            raise TimeoutError('SQLite snapshot exceeded two minutes.')
+
+    destination.touch(exist_ok=False)
+    with closing(sqlite3.connect(destination.as_uri() + '?mode=rw', uri=True)) as out:
+        source.backup(out, pages=256, progress=check_progress, sleep=.1)
+
+
 def copy_database(ws, destination):
     target = Workspace(ws.catalog, destination, ws.instance, ws.workspace_id)
     with closing(open_local(ws)) as source:
-        destination.touch(exist_ok=False)
-        with closing(sqlite3.connect(destination.as_uri() + '?mode=rw', uri=True)) as out:
-            source.backup(out)
+        copy_to(source, destination)
     verify(target)
     return target
 
