@@ -105,6 +105,33 @@ class DistributionPackagingTests(unittest.TestCase):
             )
         )
 
+    def test_safety_scan_rejects_changed_content_at_allowed_screenshot_path(self) -> None:
+        from tools import check_repo_safety
+
+        rel = "docs/screenshots/5150-demo-attributes.png"
+        original = REPO_ROOT / rel
+        with tempfile.TemporaryDirectory() as tmp:
+            same = Path(tmp) / "same.png"
+            same.write_bytes(original.read_bytes())
+            self.assertTrue(
+                check_repo_safety._allowed_forbidden_extension(
+                    same,
+                    rel,
+                    scan_root=None,
+                    allow_package_artifacts=False,
+                )
+            )
+            changed = Path(tmp) / "changed.png"
+            changed.write_bytes(original.read_bytes() + b"\x00")
+            self.assertFalse(
+                check_repo_safety._allowed_forbidden_extension(
+                    changed,
+                    rel,
+                    scan_root=None,
+                    allow_package_artifacts=False,
+                )
+            )
+
     def test_tracked_repository_passes_safety_scan(self) -> None:
         result = subprocess.run(
             [sys.executable, str(REPO_ROOT / "tools" / "check_repo_safety.py"), "--tracked"],
