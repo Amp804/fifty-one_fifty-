@@ -26,6 +26,8 @@ Keep this research outside routine search and production work.
 
 ## Current Implementation
 
+- [UUID ingestion and portability policy](UUID_INGESTION_AND_PORTABILITY_POLICY.md): authoritative workflow and embedded-claim policy; see also [registration](CONTROLLED_FILE_REGISTRATION.md), [checkpoints](GUARDED_OPERATION_CHECKPOINT.md), [managed moves](MANAGED_FILE_MOVE.md), and [legacy backfill](ASSET_IDENTITY_UUID_BACKFILL.md).
+
 - `docs/CURRENT_HANDOFF_AND_ROADMAP.md`: current-session handoff, evidence-backed audit reconciliation, safe-use summary, image-anchor search architecture, hierarchical person/folder/group/file metadata design, troubleshooting, prioritized roadmap, and the single recommended next PR.
 - `docs/MANAGED_FILE_MOVE.md`: preview/apply/resume contract for registered-file moves, including operation-wide configuration stability, cross-root physical-namespace collision checks, Windows handle-bound same-volume no-replace rename, database-authoritative checkpoint recovery, identity invariants, and CLI use.
 
