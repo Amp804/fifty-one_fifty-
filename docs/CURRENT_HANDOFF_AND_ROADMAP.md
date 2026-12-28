@@ -120,9 +120,9 @@ An embedded UUID remains an untrusted claim until reconciled. Studio supports
 reconciliation previews; embedding remains deferred and optional. See the
 [UUID policy](UUID_INGESTION_AND_PORTABILITY_POLICY.md).
 
-In the completed-backfill snapshot, production installation and backfill covered 715,259
-registered files have distinct active file-record UUID mappings, with zero
-unmapped files, retirements, or conflicts. Recovered operation
+In the completed-backfill snapshot, all 715,259 registered files had distinct
+active file-record UUID mappings, with zero unmapped files, retirements, or
+conflicts. Recovered operation
 `451aabed-2658-4165-a626-14af08dda8b6` is complete with 144 prepared,
 mapping-applied, and committed checkpoints plus one complete checkpoint. This
 durable-state evidence does not authorize a new production operation.
