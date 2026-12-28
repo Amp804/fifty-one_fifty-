@@ -17,7 +17,8 @@ from library_manager.asset_identity import inspect_asset_identity_schema
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.studio_file_operations import FixtureOperationsUnavailable
 
-ROOT = Path(r'G:\Programs\fifty_one_fifty\organization\studio')
+ROOT = Path(os.environ.get('STUDIO_ORGANIZATION_ROOT') or
+            r'G:\Programs\fifty_one_fifty\organization\studio')
 PROFILE = 'organization'
 APP_ID = 0x51504F31
 _bootstrap = ContextVar('studio_schema_connection', default=None)

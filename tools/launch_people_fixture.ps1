@@ -1,7 +1,7 @@
-param([int]$Port = 8000, [string]$Python = 'G:\Programs\fifty_one_fifty\venvs\core\Scripts\python.exe', [switch]$NoBrowser)
+param([int]$Port = 8000, [string]$Python = 'G:\Programs\fifty_one_fifty\venvs\core\Scripts\python.exe', [string]$RunRoot = 'G:\Programs\fifty_one_fifty\logs\runs\studio_people_phase1', [switch]$NoBrowser, [switch]$PrepareOnly)
 $ErrorActionPreference = 'Stop'
 $repoPath = Split-Path -Parent $PSScriptRoot
-$runRoot = 'G:\Programs\fifty_one_fifty\logs\runs\studio_people_phase1'
+$runRoot = $RunRoot
 $fixture = Join-Path $runRoot 'people_editor_demo'
 if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) { throw 'Core Python was not found; pass -Python with the existing environment.' }
 if ($Port -lt 1 -or $Port -gt 65535) { throw 'Port must be between 1 and 65535.' }
@@ -30,8 +30,8 @@ try {
     } catch { throw 'The running fixture could not prepare the attribute editor. Close its launcher window and relaunch; fixture edits will be preserved.' }
     $existingUrl = "http://127.0.0.1:$existingPort/studio?profile=fixture"
     Write-Host "The fixture is already running: $existingUrl"
-    if (-not $NoBrowser) { Start-Process -FilePath $existingUrl | Out-Null }
-    exit 0
+    if (-not $NoBrowser -and -not $PrepareOnly) { Start-Process -FilePath $existingUrl | Out-Null }
+    return
 }
 $launcherLock.SetLength(0)
 function Test-FreePort([int]$Candidate) {
@@ -55,10 +55,12 @@ if (-not (Test-Path -LiteralPath $fixture)) {
 $env:LIBRARY_MANAGER_CONFIG = Join-Path $fixture 'demo_config.json'
 $env:LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE = '1'
 $env:STUDIO_FIXTURE_OPERATIONS_ROOT = $fixture
+$env:STUDIO_PEOPLE_FIXTURE_AREA = $runRoot
 $env:STUDIO_ENABLE_FIXTURE_PEOPLE = '1'
 $env:STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS = '0'
 & $Python -c "from library_manager.studio_people import migrate; from library_manager.studio_people_associations import migrate as migrate_links; from library_manager.studio_image_classification import migrate as migrate_class; from library_manager.studio_person_attributes import migrate as migrate_attributes; migrate('fixture'); migrate_links('fixture'); migrate_class('fixture'); migrate_attributes('fixture'); from library_manager.studio_saved_searches import migrate as migrate_saved; migrate_saved('fixture')"
 if ($LASTEXITCODE -ne 0) { throw 'The existing fixture could not be safely prepared; no reset was attempted.' }
+if ($PrepareOnly) { Write-Host "Synthetic Studio demonstration ready at $fixture"; $launcherLock.Dispose(); return }
 $env:STUDIO_FIXTURE_LAUNCH_ID = [guid]::NewGuid().ToString()
 $env:STUDIO_FIXTURE_PARENT_PID = [string]$PID
 $runId = $env:STUDIO_FIXTURE_LAUNCH_ID

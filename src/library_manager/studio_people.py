@@ -18,8 +18,9 @@ from library_manager.path_identity import path_is_equal_or_beneath
 from library_manager.managed_file_move import _safe_root
 
 ENABLE = 'STUDIO_ENABLE_FIXTURE_PEOPLE'
-# This phase is restricted to the owner's designated disposable run area.
-FIXTURE_AREA = Path(r'G:\Programs\fifty_one_fifty\logs\runs\studio_people_phase1')
+# The portable launcher designates its own disposable area; the owner default remains supported.
+FIXTURE_AREA = Path(os.environ.get('STUDIO_PEOPLE_FIXTURE_AREA') or
+                    r'G:\Programs\fifty_one_fifty\logs\runs\studio_people_phase1')
 
 
 def checked_context(profile, **kwargs):

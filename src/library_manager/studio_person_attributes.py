@@ -76,6 +76,8 @@ def migrate(profile):
             row=conn.execute('SELECT kind,builtin,units_json,choices_json FROM studio_person_attribute_definitions WHERE attribute_key=?',(key,)).fetchone()
             if row['kind']!=kind or row['builtin']!=1 or json.loads(row['units_json'])!=units or json.loads(row['choices_json'])!=[]:
                 raise ValueError('Conflicting built-in attribute definition.')
+        if profile == 'fixture':
+            migrate_organization(conn)
         return {'ready':True}
 
 
@@ -102,7 +104,7 @@ def validate_definition(data):
 
 def save_definition(profile, data):
     with transaction(profile) as conn:
-        if profile == 'organization' and 'enabled' in columns(conn, 'studio_person_attribute_definitions'):
+        if profile in ('organization', 'fixture') and 'enabled' in columns(conn, 'studio_person_attribute_definitions'):
             return save_organization_definition(conn, data)
         if set(data) - {'key', 'label', 'kind', 'choices', 'units'}:
             raise ValueError('Extended definitions require the migrated organizational workspace.')
@@ -268,8 +270,8 @@ def migrate_organization(conn):
 
 
 def preview_definition(profile, data):
-    if profile != 'organization':
-        raise ValueError('Definition previews require the organizational workspace.')
+    if profile not in ('organization', 'fixture'):
+        raise ValueError('Definition previews require an editable Studio workspace.')
     with closing(read_database(profile)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute('BEGIN')
