@@ -8,6 +8,7 @@ import socket
 import threading
 import time
 import webbrowser
+from uuid import uuid4
 
 os.environ['LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE'] = '1'
 
@@ -41,6 +42,7 @@ def app_for(profile, *, automatic_backups=False):
                 worker.join()
 
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, lifespan=lifespan)
+    app.state.studio_launch_id = str(uuid4())
     entry = f'/studio?profile={profile}&pilot=1'
     public = {'files', 'people', 'capabilities', 'search/inventory', 'search/folders',
               'search/suggestions', 'search/query'}
@@ -71,6 +73,12 @@ def app_for(profile, *, automatic_backups=False):
         @maintenance.get('')
         def backup_status():
             return run(backups.status)
+
+        @maintenance.get('/identity')
+        def workspace_identity():
+            ws = org.current()
+            return {'workspace_id': ws.workspace_id, 'catalog_id': ws.instance,
+                    'launch_id': app.state.studio_launch_id}
 
         @maintenance.post('/now')
         def backup_now():
@@ -121,6 +129,12 @@ def serve(profile, no_browser):
             sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
         url = f'http://127.0.0.1:{port}{entry}'
+        if profile == org.PROFILE:
+            ws = org.current()
+            backups.write_json(org.local('studio-server.json'), {
+                'workspace_id': ws.workspace_id, 'catalog_id': ws.instance,
+                'launch_id': app.state.studio_launch_id, 'port': port,
+            })
         server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=port, access_log=False,
                                                log_level='warning', proxy_headers=False))
         def ready():

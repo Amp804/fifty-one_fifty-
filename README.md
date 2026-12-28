@@ -22,7 +22,7 @@ Requirements: 64-bit Windows 10 or 11, Python **3.11** with pip and venv, Git, a
 
 2. Double-click `Setup_5150.bat` in the cloned folder. It creates `.venv`, installs only the core Python package and its dependencies, checks imports, and initializes synthetic data. Rerunning setup keeps demonstration edits.
 3. Double-click `Launch_5150.bat`. Choose **1** to explore the demonstration. Studio opens in your default browser. Keep the launcher window open; close it or press Ctrl+C to stop the server.
-4. Optionally double-click `Create_Desktop_Shortcut.bat`. The **5150 Studio** desktop shortcut uses the repository icon and opens the synthetic demonstration by default.
+4. Optionally double-click `Create_Desktop_Shortcut.bat`. **5150 Studio - Demo** opens the synthetic demonstration. On the owner's machine, its data stays under `G:\Programs\fifty_one_fifty`; elsewhere it uses the normal configurable application directory. **5150 Studio** opens the owner's existing configured real workspace directly and requires that machine's established core Python and organizational store. Both shortcuts use the repository icon.
 
 You can also run `Launch_5150.bat demo` directly. The launcher recognizes an existing demonstration instance, verifies its identity, and selects a different free port if its preferred port is occupied. It reports startup and dependency failures in the launcher window. The demonstration and its logs live under `%LOCALAPPDATA%\FiftyOneFifty\demonstrations\`. Set `FIFTYONEFIFTY_HOME` to a different writable application directory **before setup and launch** if desired; keep that value consistent so edits reopen in the same fixture.
 
