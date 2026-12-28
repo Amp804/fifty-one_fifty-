@@ -270,9 +270,7 @@ def preview_batch(manifest: BatchManifest, db_path: str | Path, config: AppConfi
                 ).fetchone()
                 if row is None or str(row["asset_id"] or "") != entry["asset_id"]:
                     raise SigLIP2BatchError("asset_identity_mismatch", "Current file identity differs from manifest.", file_id=entry["file_id"])
-                if _receipt_exists(conn, entry, manifest.policy):
-                    complete += 1
-                    continue
+                has_receipt = _receipt_exists(conn, entry, manifest.policy)
                 current_hash = conn.execute("SELECT content_hash FROM asset_hashes WHERE file_id=? AND hash_algorithm='sha256' AND status='ok'", (entry["file_id"],)).fetchone()
                 if current_hash is not None and str(current_hash[0]) != entry["content_sha256"]:
                     raise SigLIP2BatchError("stale_manifest", "Current authoritative content hash differs from manifest.", file_id=entry["file_id"])
@@ -292,7 +290,10 @@ def preview_batch(manifest: BatchManifest, db_path: str | Path, config: AppConfi
                     if exc.code in {"stale_model_input", "current_location_changed"}:
                         raise SigLIP2BatchError("stale_manifest", str(exc), file_id=entry["file_id"]) from exc
                     raise SigLIP2BatchError("current_input_blocked", str(exc), file_id=entry["file_id"]) from exc
-                pending += 1
+                if has_receipt:
+                    complete += 1
+                else:
+                    pending += 1
             except SigLIP2BatchError as exc:
                 code = exc.code
                 if code == "stale_manifest": stale += 1
@@ -524,7 +525,7 @@ class TransformersSigLIP2Runner:
             inputs = self._processor(images=image, return_tensors="pt")
             inputs = {key: value.to(self.device_name) for key, value in inputs.items()}
             with self._torch.inference_mode():
-                outputs = self._model(**inputs)
+                outputs = self._model.get_image_features(**inputs)
             # Explicit selection is intentional.  A tensor must never be used
             # as a Python truth value fallback.
             values_tensor = getattr(outputs, "pooler_output", None)

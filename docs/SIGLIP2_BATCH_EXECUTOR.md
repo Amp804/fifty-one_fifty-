@@ -35,9 +35,16 @@ python tools\run_siglip2_batch.py batch.json `
 Apply requires an explicit `--limit` within the executor maximum (5,000), the
 exact `--expected-digest`, `--progress-dir`, and acknowledgement
 `RUN_SIGLIP2_BATCH`. The operator supplies one already-pinned runner; the
-provided Transformers runner loads the reviewed model and processor once per
-run, selects `pooler_output` explicitly, and rejects missing, malformed,
+provided Transformers runner loads the pinned model and processor once per
+run, calls `get_image_features` with image inputs, selects `pooler_output`
+explicitly, and rejects missing, malformed,
 non-1152, or non-finite tensors. No tensor is used as a Boolean fallback.
+
+This runner preserves the raw pooler values under `none_v1` and stores them as
+little-endian float32. The historical embedding queue applied L2 normalization
+and did not record the exact model and processor revisions in its rows. Treat
+legacy vectors as a separate evidence set. Matching model names and dimensions
+are insufficient to establish compatibility.
 
 Each pending file is independently resolved, hashed, decoded, inferred,
 revalidated, and persisted through the existing writer. One file is one SQLite
@@ -45,7 +52,7 @@ transaction. A path-only move is allowed when the same `file_id`, UUID, and
 bytes are proven; content drift is stale and is never silently rebound.
 
 The exact current-policy receipt is the sole completion authority. On restart,
-the manifest and policy are revalidated and existing matching receipts are
+the manifest, current input bytes and policy are revalidated and matching receipts are
 skipped, regardless of the progress log. A missing log event after COMMIT is
 therefore safe; a log claiming completion without a receipt is not.
 

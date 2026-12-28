@@ -244,7 +244,14 @@ class BatchExecutorTests(unittest.TestCase):
         runner.device_name = "cpu"
         runner._torch = Torch()
         runner._processor = lambda **_kwargs: {"pixel_values": SimpleNamespace(to=lambda _device: object())}
-        runner._model = lambda **_kwargs: SimpleNamespace(pooler_output=Tensor())
+        class ImageOnlyModel:
+            def __call__(self, **_kwargs):
+                raise AssertionError("image-only inference must not call the joint model")
+
+            def get_image_features(self, *, pixel_values):
+                return SimpleNamespace(pooler_output=Tensor())
+
+        runner._model = ImageOnlyModel()
         result = runner.infer_whole_image(object(), SimpleNamespace())
         self.assertEqual(len(result.values), 1152)
 
@@ -258,7 +265,7 @@ class BatchExecutorTests(unittest.TestCase):
         runner.device_name = "cpu"
         runner._torch = Torch()
         runner._processor = lambda **_kwargs: {"pixel_values": SimpleNamespace(to=lambda _device: object())}
-        runner._model = lambda **_kwargs: SimpleNamespace()
+        runner._model = SimpleNamespace(get_image_features=lambda **_kwargs: SimpleNamespace())
         with self.assertRaises(SigLIP2BatchError) as caught:
             runner.infer_whole_image(object(), SimpleNamespace())
         self.assertEqual(caught.exception.code, "missing_pooler_output")
@@ -541,6 +548,34 @@ class BatchExecutorTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM files").fetchone()[0], 1)
         self.assertNotEqual(db_path.read_bytes(), before_db)
 
+    def test_existing_receipt_is_not_reused_when_current_bytes_change(self) -> None:
+        db_path, config, image, asset_id = self._create_real_fixture()
+        original = image.read_bytes()
+        entry = {"file_id": 1, "asset_id": asset_id, "content_sha256": hashlib.sha256(original).hexdigest(),
+                 "size_bytes": len(original), "root_name": "ig", "relative_path": "image.jpg"}
+        manifest = load_batch_manifest(self._write_manifest(self._payload([entry])))
+
+        class FixtureRunner:
+            def infer_whole_image(self, _image, request):
+                return SigLIP2InferenceOutput(request.policy.model_identity, request.policy.model_revision,
+                                              request.policy.preprocessing_identity, request.policy.processor_config_identity,
+                                              request.policy.normalization_policy, [0.125] * SIGLIP2_WHOLE_IMAGE_DIMENSION)
+
+        executor = SigLIP2BatchExecutor(db_path, config)
+        args = dict(acknowledgement=BATCH_ACKNOWLEDGEMENT, manifest_digest_value=manifest.digest,
+                    progress_dir=self.base / "receipt-drift", limit=1)
+        self.assertEqual(executor.apply(manifest, runner=FixtureRunner(), **args).completed, 1)
+        self.assertEqual(executor.preview(manifest).already_complete, 1)
+        image.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+        preview = executor.preview(manifest)
+        self.assertEqual((preview.already_complete, preview.stale), (0, 1))
+        with self.assertRaises(SigLIP2BatchError) as caught:
+            executor.apply(manifest, runner=FixtureRunner(), **args)
+        self.assertEqual(caught.exception.code, "preview_blocked")
+        with closing(sqlite3.connect(db_path)) as conn:
+            self.assertEqual(conn.execute(f"SELECT content_sha256 FROM {SIGLIP2_CURRENT_RECEIPT_TABLE}").fetchall(),
+                             [(entry["content_sha256"],)])
+
     def test_real_executor_uses_authoritative_location_after_path_only_move(self) -> None:
         db_path, config, image, asset_id = self._create_real_fixture()
         old_bytes = image.read_bytes()
@@ -715,7 +750,7 @@ class BatchExecutorTests(unittest.TestCase):
             runner = TransformersSigLIP2Runner.__new__(TransformersSigLIP2Runner)
             runner.policy, runner.device_name, runner._torch = self.policy, "cpu", Torch()
             runner._processor = lambda **_kwargs: {"pixel_values": SimpleNamespace(to=lambda _device: object())}
-            runner._model = lambda **_kwargs: SimpleNamespace(pooler_output=tensor)
+            runner._model = SimpleNamespace(get_image_features=lambda **_kwargs: SimpleNamespace(pooler_output=tensor))
             with self.subTest(shape=tensor.shape), self.assertRaises(SigLIP2BatchError) as caught:
                 runner.infer_whole_image(object(), SimpleNamespace())
             self.assertEqual(caught.exception.code, "invalid_pooler_output")
