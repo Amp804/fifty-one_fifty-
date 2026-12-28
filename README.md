@@ -1,93 +1,48 @@
-# Image Library Manager
+# 5150 Studio
 
-Local read-only service foundation and portable Windows build pipeline for the
-Image Library Intelligence application.
+5150 Studio is a local Windows photo-library browser with a synthetic demonstration that needs no personal photos, database, GPU, or model download. The application combines a read-only SQLite photo catalog with separate People and organizational editing services. It runs in a browser on your own computer.
 
-## Phase
+![Synthetic Studio photo gallery](docs/screenshots/5150-demo-gallery.png)
 
-This repository is in Phase 2 read-only service/UI work. Production SQLite remains
-authoritative and is opened with SQLite URI `mode=ro` plus `PRAGMA query_only=ON`.
+![Synthetic People gallery](docs/screenshots/5150-demo-people.png)
 
-The local FastAPI service is the control and policy boundary. Local machine
-configuration lives outside the installed artifact and outside Git.
+![Synthetic attribute manager](docs/screenshots/5150-demo-attributes.png)
 
-GitHub Actions builds the downloadable Windows artifact. Your workstation runs
-that artifact afterward against your local SQLite database and image folders.
-GitHub must never receive production SQLite, source images, models, embeddings,
-reports, secrets, or machine-local configuration.
+These screenshots show only generated landscape illustrations and fictional demonstration profiles. The third profile and custom rating were created during the synthetic walkthrough, so a fresh demonstration starts with two profiles.
 
-## Portable Windows Quick Start
+## Install on Windows
 
-1. Download the `fifty-one-fifty-windows-x64-<version>.zip` artifact from the
-   Windows Distributable workflow or a tagged release.
-2. Extract it to a normal folder.
-3. Run `scripts\configure_roots.bat gui` to create local configuration under
-   `%LOCALAPPDATA%\FiftyOneFifty\config.json`.
-4. Add logical roots with stable `root_id` values. Use Change Location if a
-   folder later moves to another drive.
-5. Run `scripts\launch_service.bat`.
-6. Run `scripts\install_fiftyone_plugin.bat` to copy the repository-owned plugin
-   into your local FiftyOne plugin folder without editing `site-packages`.
+Requirements: 64-bit Windows 10 or 11, Python **3.11** with pip and venv, Git, an Internet connection for the initial core dependency install, a modern browser, and enough free space for the private Python environment and small demonstration. A GPU is **not** required.
 
-Unregistering a root removes it from local configuration only. It never deletes
-files and never changes SQLite records.
+1. Clone this branch into a folder of your choice, including one with spaces:
 
-## Run Locally
+   ```powershell
+   git clone --branch feature/windows-portable-studio https://github.com/Amp804/fifty-one_fifty-.git "C:\Users\you\5150 Studio"
+   ```
 
-Use an application environment separate from the FiftyOne virtual environment,
-preferably Python 3.11. The installed FiftyOne package and virtual environment
-are read-only.
+2. Double-click `Setup_5150.bat` in the cloned folder. It creates `.venv`, installs only the core Python package and its dependencies, checks imports, and initializes synthetic data. Rerunning setup keeps demonstration edits.
+3. Double-click `Launch_5150.bat`. Choose **1** to explore the demonstration. Studio opens in your default browser. Keep the launcher window open; close it or press Ctrl+C to stop the server.
+4. Optionally double-click `Create_Desktop_Shortcut.bat`. The **5150 Studio** desktop shortcut uses the repository icon and opens the synthetic demonstration by default.
 
-```powershell
-$env:PYTHONPATH = "<repo>\src"
-python -m library_manager.api.app
-```
+You can also run `Launch_5150.bat demo` directly. The launcher recognizes an existing demonstration instance, verifies its identity, and selects a different free port if its preferred port is occupied. It reports startup and dependency failures in the launcher window. The demonstration and its logs live under `%LOCALAPPDATA%\FiftyOneFifty\demonstrations\`. Set `FIFTYONEFIFTY_HOME` to a different writable application directory **before setup and launch** if desired; keep that value consistent so edits reopen in the same fixture.
 
-OpenAPI is available at:
+## What you can explore
 
-```text
-http://127.0.0.1:8000/openapi.json
-```
+- Browse, search, sort, and filter a generated 24-image catalog. Thumbnails are synthetic artwork.
+- Create and edit People, aliases, notes, favorites, and pinned profiles; assign and review image associations.
+- Create custom person attributes, enter values, filter People and photos, and save searches or smart collections. The demonstration's attribute definitions and user edits persist between launches.
+- Use a read-only catalog with separate organizational data in explicitly configured real-workspace mode.
 
-The default config path is:
+The first-run launcher offers **Explore demonstration**, **Configure an existing library**, and **Open the configured real workspace**. It does not automatically select a production catalog. To configure an existing library, choose **2** and provide the path to an existing compatible SQLite catalog, then add logical image roots in the root configuration utility. Choose **3** only after reviewing that configuration. Equivalent direct commands are `Launch_5150.bat configure` and `Launch_5150.bat real`. Real mode requires the existing catalog's asset UUID and guarded checkpoint schemas; it does not create a new photo catalog. Its organizational SQLite database is stored separately under `%LOCALAPPDATA%\FiftyOneFifty\organization\studio\`, and backups under `%LOCALAPPDATA%\FiftyOneFifty\archives\organization\` by default. The real catalog and photographs remain read-only in Studio.
 
-```text
-%LOCALAPPDATA%\FiftyOneFifty\config.json
-```
+## Architecture and limits
 
-Set `LIBRARY_MANAGER_CONFIG` to override it. Repository-local
-`config/library_manager.local.json` remains supported for development and is
-ignored by Git.
+SQLite is the catalog authority. The local FastAPI service reads catalog records and generated thumbnails; fixture People edits operate only inside the marked disposable demonstration. Real-workspace People and attribute changes use a separate UUID-bound organizational database. The fixture write boundary validates the marked synthetic catalog and refuses a production target. The project also includes older read-only service and FiftyOne plugin paths; they are not required for the demonstration.
 
-## Test
+The core install excludes PyTorch, FiftyOne, AI model weights, embedding generation, and GPU dependencies. Some AI and managed-file features exist as separate experimental or operator workflows and are **not** part of this desktop setup. Automated face matching, general new-library import, and physical image management are not offered by the demonstration launcher. Real-library browsing requires a compatible catalog prepared by the existing library workflow; providing a folder of loose photos is not sufficient. See the [desktop product plan](docs/DESKTOP_PRODUCT_PLAN.md) for intended interactions and the [development history](docs/DEVELOPMENT_HISTORY_AND_TECHNICAL_DEBT.md) for implementation status and technical debt.
 
-The test suite uses only synthetic fixtures.
+The synthetic demonstration enables custom attribute management during setup. An existing or newly created real organizational workspace may still require its separate, reviewed attribute migration before definition editing; this launcher does not apply that migration automatically.
 
-```powershell
-$env:PYTHONPATH = "<repo>\src"
-python -m unittest discover -s tests
-```
+## Focused verification
 
-## Reports
-
-Generate read-only Phase 1 reports:
-
-```powershell
-$env:PYTHONPATH = "<repo>\src"
-python tools\generate_decode_failure_report.py
-python tools\inventory_big_dataset.py --max-files 20000 --max-overlap-checks 50
-```
-
-Reports are written under `reports/`. They are derived artifacts, not an
-authoritative catalog.
-
-Phase 2 reports:
-
-```powershell
-$env:PYTHONPATH = "<repo>\src"
-python tools\benchmark_face_search.py
-python tools\classify_broken_files.py
-```
-
-The read-only FiftyOne plugin scaffold lives in
-`fiftyone_plugins/library_manager_readonly` and talks only to the local API.
+The root setup and demonstration launcher can be rerun without resetting synthetic edits. The optional browser smoke script `tests/portable_install_smoke.cjs` checks a running demonstration and captures synthetic screenshots. It needs Node, `playwright-core`, and a local Chromium executable; none of those are needed by an ordinary user. Some historical Python tests still use owner-specific temporary paths and are not yet portable to another machine.

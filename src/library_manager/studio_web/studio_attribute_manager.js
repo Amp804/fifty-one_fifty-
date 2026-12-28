@@ -4,7 +4,8 @@ const StudioAttributeManager = (() => {
   const el = id => document.getElementById(id);
   const node = (tag, text) => { const item = document.createElement(tag); if (text !== undefined) item.textContent = text; return item; };
   async function request(path='', method='GET', body) {
-    const response = await fetch('/studio/person-attributes/definitions'+path+'?profile=organization', {
+    const mode = new URLSearchParams(location.search).get('profile');
+    const response = await fetch('/studio/person-attributes/definitions'+path+'?profile='+encodeURIComponent(mode), {
       method, cache:'no-store', headers:body ? {'Content-Type':'application/json'} : {},
       body:body ? JSON.stringify(body) : undefined
     });

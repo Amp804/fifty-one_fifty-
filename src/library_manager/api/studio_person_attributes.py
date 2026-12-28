@@ -53,16 +53,16 @@ def get_definition(attribute_key: str, profile: Profile = 'production'):
     return run(lambda: service.read(profile, 'definition', attribute_key=attribute_key))
 
 @router.post('/definitions')
-def create_definition(body: NewDefinition, profile: Literal['organization']):
+def create_definition(body: NewDefinition, profile: Literal['organization', 'fixture']):
     return run(lambda: service.save_definition(profile, dict(body.model_dump(exclude_unset=True), create_only=True)))
 
 @router.post('/definitions/{attribute_key}/preview')
-def preview_definition(attribute_key: str, body: DefinitionPatch, profile: Literal['organization']):
+def preview_definition(attribute_key: str, body: DefinitionPatch, profile: Literal['organization', 'fixture']):
     data = dict(body.model_dump(exclude_unset=True, exclude={'preview_token'}), key=attribute_key, update_only=True)
     return run(lambda: service.preview_definition(profile, data))
 
 @router.patch('/definitions/{attribute_key}')
-def patch_definition(attribute_key: str, body: DefinitionPatch, profile: Literal['organization']):
+def patch_definition(attribute_key: str, body: DefinitionPatch, profile: Literal['organization', 'fixture']):
     data = dict(body.model_dump(exclude_unset=True), key=attribute_key, update_only=True)
     return run(lambda: service.save_definition(profile, data))
 

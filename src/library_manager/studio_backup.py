@@ -16,7 +16,8 @@ from uuid import UUID, uuid4
 
 from library_manager import studio_organization as org
 
-ARCHIVE = Path(r'G:\Programs\fifty_one_fifty\archives\organization')
+ARCHIVE = Path(os.environ.get('STUDIO_ORGANIZATION_ARCHIVE') or
+               r'G:\Programs\fifty_one_fifty\archives\organization')
 LOCK = threading.RLock()
 FORMAT = 'studio.organization.backup.v1'
 
