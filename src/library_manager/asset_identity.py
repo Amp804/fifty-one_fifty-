@@ -2056,10 +2056,15 @@ def _inspect_asset_identity_schema_connection(
     }
 
 
-def inspect_asset_identity_schema(db: ReadOnlySQLite) -> dict[str, Any]:
+def inspect_asset_identity_schema(
+    db: ReadOnlySQLite, *, allow_checkpoint_v2: bool = False
+) -> dict[str, Any]:
     with db.read_snapshot() as conn:
         db.check_snapshot_deadline(conn)
         result = inspect_asset_identity_schema_connection(conn)
+        if allow_checkpoint_v2 and not result["schema_ready"]:
+            db.check_snapshot_deadline(conn)
+            result = inspect_asset_identity_schema_connection(conn, checkpoint_version=2)
         db.check_snapshot_deadline(conn)
         return result
 
@@ -2487,9 +2492,14 @@ def read_asset_identities(
     file_ids: Sequence[int],
     *,
     lookup_only: bool = False,
+    allow_checkpoint_v2: bool = False,
 ) -> dict[int, str]:
-    """Read mappings, optionally allowing schemas with extra mutation triggers."""
-    schema = inspect_asset_identity_schema(db)
+    """Read mappings using either display lookup or strict identity validation.
+
+    Strict readers can opt into the maintained v2 foundation without changing
+    the readiness contract for existing callers or the registration writer.
+    """
+    schema = inspect_asset_identity_schema(db, allow_checkpoint_v2=allow_checkpoint_v2 and not lookup_only)
     readiness_key = "lookup_ready" if lookup_only else "schema_ready"
     if not schema[readiness_key]:
         return {}

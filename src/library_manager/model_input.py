@@ -226,7 +226,7 @@ class CurrentModelInputAdapter:
                 "invalid_binding",
                 "open requires a ModelInputBinding; caller paths are not accepted.",
             )
-        identities = read_asset_identities(self.db, [binding.file_id])
+        identities = read_asset_identities(self.db, [binding.file_id], allow_checkpoint_v2=True)
         current_asset_id = identities.get(binding.file_id)
         if current_asset_id is None:
             raise ModelInputError(
