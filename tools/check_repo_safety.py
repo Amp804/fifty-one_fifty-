@@ -67,6 +67,11 @@ FORBIDDEN_EXTENSIONS = {
     ".feather",
 }
 ALLOWED_SQLITE_NAMES = {"synthetic_library_fixture.sqlite"}
+ALLOWED_DOC_SCREENSHOTS = frozenset({
+    "docs/screenshots/5150-demo-attributes.png",
+    "docs/screenshots/5150-demo-gallery.png",
+    "docs/screenshots/5150-demo-people.png",
+})
 SECRET_PATTERNS = [
     re.compile(r"BEGIN (RSA |OPENSSH |EC |DSA )?PRIVATE KEY"),
     re.compile(r"github_pat_[A-Za-z0-9_]+|ghp_[A-Za-z0-9]+|gho_[A-Za-z0-9]+"),
@@ -145,9 +150,11 @@ def _walk_files(root: Path) -> Iterable[Path]:
 
 
 def _allowed_forbidden_extension(path: Path, rel: str, *, scan_root: Path | None, allow_package_artifacts: bool) -> bool:
+    normalized = rel.replace("\\", "/")
+    if scan_root is None and normalized in ALLOWED_DOC_SCREENSHOTS:
+        return True
     if path.name not in ALLOWED_SQLITE_NAMES:
         return False
-    normalized = rel.replace("\\", "/")
     if scan_root is None:
         return normalized == "tests/fixtures/synthetic_library_fixture.sqlite"
     if not allow_package_artifacts:

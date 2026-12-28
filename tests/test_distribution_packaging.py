@@ -69,6 +69,53 @@ class DistributionPackagingTests(unittest.TestCase):
             self.assertEqual(nested_result.returncode, 2)
             self.assertIn("nested", nested_result.stdout)
 
+    def test_safety_scan_allows_only_synthetic_doc_screenshots_in_tracked_mode(self) -> None:
+        from tools import check_repo_safety
+
+        screenshots = (
+            "docs/screenshots/5150-demo-attributes.png",
+            "docs/screenshots/5150-demo-gallery.png",
+            "docs/screenshots/5150-demo-people.png",
+        )
+        for rel in screenshots:
+            self.assertTrue(
+                check_repo_safety._allowed_forbidden_extension(
+                    REPO_ROOT / rel,
+                    rel,
+                    scan_root=None,
+                    allow_package_artifacts=False,
+                ),
+                msg=rel,
+            )
+        unknown = "docs/screenshots/unlisted-private.png"
+        self.assertFalse(
+            check_repo_safety._allowed_forbidden_extension(
+                REPO_ROOT / unknown,
+                unknown,
+                scan_root=None,
+                allow_package_artifacts=False,
+            )
+        )
+        self.assertFalse(
+            check_repo_safety._allowed_forbidden_extension(
+                REPO_ROOT / screenshots[0],
+                screenshots[0],
+                scan_root=REPO_ROOT,
+                allow_package_artifacts=True,
+            )
+        )
+
+    def test_tracked_repository_passes_safety_scan(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "tools" / "check_repo_safety.py"), "--tracked"],
+            cwd=REPO_ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
+        self.assertIn("Safety scan passed", result.stdout)
+
     def _run_safety_scan(self, package: Path, *extra_args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [sys.executable, str(REPO_ROOT / "tools" / "check_repo_safety.py"), "--path", str(package), *extra_args],
