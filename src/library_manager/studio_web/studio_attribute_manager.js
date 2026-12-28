@@ -90,7 +90,8 @@ const StudioAttributeManager = (() => {
           if (impact.requires_review && !confirm('Apply these changes? Review the affected records shown in the editor.')) {
             el('attribute-message').textContent='Changes were not saved.'; return;
           }
-          await request('/'+editing.key,'PATCH',{...patch,preview_token:impact.preview_token});
+          const reviewedPreview = impact.preview_token;
+          await request('/'+editing.key,'PATCH',{...patch,preview_token:reviewedPreview});
         }
       }
       dirty=false;

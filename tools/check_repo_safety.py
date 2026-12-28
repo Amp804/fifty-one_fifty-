@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -67,6 +68,13 @@ FORBIDDEN_EXTENSIONS = {
     ".feather",
 }
 ALLOWED_SQLITE_NAMES = {"synthetic_library_fixture.sqlite"}
+# These exact documentation screenshots were reviewed as synthetic fixture content.
+# A replacement must be reviewed and its digest updated deliberately.
+APPROVED_SYNTHETIC_SCREENSHOTS = {
+    "docs/screenshots/5150-demo-attributes.png": "fd0f6e1545ce809498269fb2920f42a64ff6db8ea62ac7a165fa0c0a0677431c",
+    "docs/screenshots/5150-demo-gallery.png": "d595d3f7d8216483e974d21278284e0184f78883580babe36a86b0d291802caf",
+    "docs/screenshots/5150-demo-people.png": "609449b942889e39f6c29d32fb5dafab103c8d48ff81fa7503a3bb0f55cba656",
+}
 SECRET_PATTERNS = [
     re.compile(r"BEGIN (RSA |OPENSSH |EC |DSA )?PRIVATE KEY"),
     re.compile(r"github_pat_[A-Za-z0-9_]+|ghp_[A-Za-z0-9]+|gho_[A-Za-z0-9]+"),
@@ -145,9 +153,11 @@ def _walk_files(root: Path) -> Iterable[Path]:
 
 
 def _allowed_forbidden_extension(path: Path, rel: str, *, scan_root: Path | None, allow_package_artifacts: bool) -> bool:
+    normalized = rel.replace("\\", "/")
+    if scan_root is None and normalized in APPROVED_SYNTHETIC_SCREENSHOTS:
+        return hashlib.sha256(path.read_bytes()).hexdigest() == APPROVED_SYNTHETIC_SCREENSHOTS[normalized]
     if path.name not in ALLOWED_SQLITE_NAMES:
         return False
-    normalized = rel.replace("\\", "/")
     if scan_root is None:
         return normalized == "tests/fixtures/synthetic_library_fixture.sqlite"
     if not allow_package_artifacts:

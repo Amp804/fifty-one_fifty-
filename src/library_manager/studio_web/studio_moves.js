@@ -286,12 +286,12 @@ const StudioMoves = (() => {
   async function openHistory(id,trigger) {
     if (!enabled) return;
     showPanel(trigger);
-    const token = ++historyVersion;
+    const requestVersion = ++historyVersion;
     $m('history').hidden = false;
     $m('history-items').replaceChildren(element('p','Loading file '+id+' history…'));
     try {
       const data = await request('/history','GET',undefined,{file_id:id});
-      if (token !== historyVersion) return;
+      if (requestVersion !== historyVersion) return;
       const target = $m('history-items'); target.replaceChildren();
       for (const row of data.items || []) {
         const card = element('article',undefined,'scan-result');
@@ -304,7 +304,7 @@ const StudioMoves = (() => {
       }
       if (!target.children.length) target.append(element('p','No managed file history for file '+id+'.'));
       $m('history').scrollIntoView({block:'nearest'});
-    } catch (error) { if (token === historyVersion) $m('history-items').replaceChildren(element('p',error.message)); }
+    } catch (error) { if (requestVersion === historyVersion) $m('history-items').replaceChildren(element('p',error.message)); }
   }
   async function init() {
     // Fixture-only gate; production never requests or exposes managed controls.
