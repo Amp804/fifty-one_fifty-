@@ -1,5 +1,7 @@
 # Identity Semantics
 
+For the authoritative ingestion and portability workflow, see [UUID ingestion and portability policy](UUID_INGESTION_AND_PORTABILITY_POLICY.md).
+
 This document fixes the vocabulary for identity-related work without changing
 the existing `asset_identity.v1` database or API representation.
 

@@ -116,12 +116,13 @@ exact byte equality only. Similarity, perceptual hashes, face embeddings, metada
 and AI judgment may propose relationships but may never merge identities
 automatically.
 
-An embedded UUID is an untrusted claim until a future reconciliation contract
-exists. Metadata embedding remains deferred and optional.
+An embedded UUID remains an untrusted claim until reconciled. Studio supports
+reconciliation previews; embedding remains deferred and optional. See the
+[UUID policy](UUID_INGESTION_AND_PORTABILITY_POLICY.md).
 
-Production installation and legacy backfill have since completed: all 715,259
-registered files have distinct active file-record UUID mappings, with zero
-unmapped files, retirements, or conflicts. Recovered operation
+In the completed-backfill snapshot, all 715,259 registered files had distinct
+active file-record UUID mappings, with zero unmapped files, retirements, or
+conflicts. Recovered operation
 `451aabed-2658-4165-a626-14af08dda8b6` is complete with 144 prepared,
 mapping-applied, and committed checkpoints plus one complete checkpoint. This
 durable-state evidence does not authorize a new production operation.
@@ -299,7 +300,7 @@ beyond its linked boundary.
 | Current model input adapter | implemented in PR A | Verify current `main` before use; file-ID/asset-UUID bound, current-location resolved, descriptor/hash verified, no result writer or model execution. | `docs/CURRENT_LOCATION_MODEL_INPUT.md` |
 | DINOv3 evidence | proven stored evidence, not safely exposed | Whole-image 1024-dimensional and primary-face evidence are historical producers, not approved catch-up jobs. | Archaeology `MODEL_AND_RUN_EVIDENCE.md` |
 | Controlled registration | implemented in repository history | Production execution remains separately authorized and is not part of move v1. | `docs/CONTROLLED_FILE_REGISTRATION.md` |
-| Stable file-record UUID | installed and fully backfilled | Production has one distinct active UUID per registered file record; it remains separate from logical/content identity. | `docs/IDENTITY_SEMANTICS.md` |
+| Stable file-record UUID | installed and backfilled in the historical snapshot | File-record identity remains separate from logical/content identity. | `docs/IDENTITY_SEMANTICS.md` |
 | Managed-file move v1 | isolated implementation candidate | Disposable-fixture tested; independent review and all production use remain unauthorized. | `docs/MANAGED_FILE_MOVE.md` |
 | Logical asset identity | documentation/design only | Separate future concept; current `asset_id` must not be interpreted this way. | `docs/ASSET_IDENTITY_AND_WORKFLOW_FOUNDATION.md` |
 | Decoded-pixel identity | documentation/design only | No decoded-pixel hashing or reconciliation contract exists. | `docs/IDENTITY_SEMANTICS.md` |
@@ -308,7 +309,7 @@ beyond its linked boundary.
 | Temporary query anchors | absent | No bounded upload/model adapter/TTL anchor workflow exists. | `docs/LLM_SEARCH_TOOL_API.md` |
 | Persistent dataset drafts | absent | Search exports are not drafts; prefer a separate draft store for the first implementation. | `PROJECT_STATE.md` |
 | Model catch-up execution | disabled | Historical producers are evidence, not approved safe incremental adapters. | `docs/MODEL_PIPELINE_INVENTORY.md` |
-| Metadata-embedded identity | disabled | Optional future pilot only; embedded UUIDs are currently untrusted claims. | `docs/IDENTITY_SEMANTICS.md` |
+| Metadata-embedded identity | read and preview supported | Embedding is deferred; claims require reconciliation and writing needs a separate guarded contract. | `docs/UUID_INGESTION_AND_PORTABILITY_POLICY.md` |
 | Derived RTMW pose labels | historical only | Preserve raw evidence; derived v1 labels are not search, identity, or training truth. | Archaeology `MODEL_AND_RUN_EVIDENCE.md` |
 
 ## Script archaeology
@@ -392,8 +393,8 @@ starting every item.
 1. Completed in PR #67. The bounded whole-image SigLIP2 batch executor merged.
 2. Run only separately authorized bounded SigLIP2 manifests from authoritative
    current locations using receipt-based resume.
-3. Build the new-file pipeline in this order: survivor decision, UUID allocation,
-   metadata embed/readback under its own contract, then registration.
+3. Review provisional files, then use controlled registration to atomically assign
+   UUIDs. Optional embedding requires a separate reviewed contract.
 4. Add incremental model adapters one model family at a time.
 5. Later, implement separately reviewed legacy metadata-UUID embedding and
    reconciliation.

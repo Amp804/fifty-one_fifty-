@@ -286,7 +286,7 @@ const StudioMoves = (() => {
   async function openHistory(id,trigger) {
     if (!enabled) return;
     showPanel(trigger);
-    const token = ++historyVersion;
+    const token = (++historyVersion);
     $m('history').hidden = false;
     $m('history-items').replaceChildren(element('p','Loading file '+id+' history…'));
     try {

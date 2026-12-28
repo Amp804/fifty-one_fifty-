@@ -47,7 +47,8 @@ years, and time-field bounds; SQLite does not depend on a nullable
 Current hashes, face/image/visual embeddings, tags, identity links, duplicate
 families, regions/crops, derivatives, pose results, watermark annotations, and
 processing state remain attached through their existing direct or indirect
-`file_id` relationships. Production currently has no portable asset UUID.
+`file_id` relationships. At the time of this foundation assessment production
+had no portable asset UUID; the legacy backfill has since completed.
 `files.path` is the only location uniqueness constraint; `(root_name,
 relative_path)` is not SQLite-unique and remains application-validated pending
 a separate collision migration.
@@ -437,6 +438,10 @@ The example does not prescribe renaming current `erome_new`, `erome2`,
 
 ## Embedded Metadata Is Deferred
 
+The authoritative [UUID ingestion and portability policy](UUID_INGESTION_AND_PORTABILITY_POLICY.md)
+supersedes the historical proposed sequence below. Backup, schema installation,
+controlled registration and legacy backfill have since been implemented.
+
 No JPEG, PNG, WebP, GIF, HEIC, video, or production file is changed here. A
 future metadata phase may use one documented custom namespaced XMP field (or a
 justified portable alternative), and a reconciled embedded value must equal the
@@ -459,7 +464,7 @@ Metadata changes bytes even when pixels do not change. Existing byte-hash
 relocation certification therefore cannot survive metadata writing unchanged;
 the relevant certification must be re-established afterward.
 
-## Required Future Order
+## Historical Proposed Order
 
 1. Merge and review the identity/workflow foundation.
 2. Implement controlled SQLite backup, schema migration, and asset-ID backfill in a separate PR.
@@ -474,8 +479,7 @@ the relevant certification must be re-established afterward.
 11. Preview and separately authorize the K root remap.
 12. Preserve G until rollback and source deletion are separately approved.
 
-This foundation does not mean production assets have IDs, manual moves are
-fully recoverable, or the K cutover is ready.
+The historical proposal above does not establish that a K cutover is ready.
 
 ## Read-Only Planning Commands
 
