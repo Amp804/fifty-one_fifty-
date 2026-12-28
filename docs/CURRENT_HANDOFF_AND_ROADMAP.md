@@ -413,6 +413,9 @@ separate authorization. **DO NOT DELETE THE OLD LIBRARY COPY YET.**
 
 ## People: future architecture after the manual foundation
 
+The read-only extraction and review foundation is described in
+[`METADATA_DISCOVERY_AND_IMPORT_FOUNDATIONS.md`](METADATA_DISCOVERY_AND_IMPORT_FOUNDATIONS.md).
+
 The following are roadmap requirements, not authorization to run migrations, move
 files, alter metadata or enable production writers. People remain virtual and
 identified by stable person UUIDs; existing person identities must be preserved.
