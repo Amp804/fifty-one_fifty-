@@ -1,5 +1,41 @@
 # Controlled File Registration
 
+## Checkpoint v2 compatibility
+
+The asset identity schema remains v1. Registration's read-only readiness plan
+and writer-held check also accept the maintained exact checkpoint v2 and its
+location generation foundation. Only the strict validator can grant write
+readiness. The default v1 contract remains supported. Unexpected triggers,
+damaged schemas and missing identity coverage continue to block. Existing UUID
+lookup in a repeated registration uses the same strict supported contracts.
+
+An active guarded v2 operation protects its recovery namespace. Registration
+reports the conflict at preview and checks it again after acquiring the SQLite
+writer lock, before allocating any file ID or UUID. A completed or properly
+terminal historical operation is not rewritten. Registration still uses one
+withheld SQLite transaction for both parent rows and UUIDs. Restart after a
+failed transaction by re-observing the live database and generating a fresh
+preview. After an ambiguous or already committed outcome, reconcile live paths,
+IDs and UUIDs first. Registration does not create a durable checkpoint receipt
+or a catalog backup for each batch. Existing verified backups and operation
+recovery procedures remain separate.
+
+When SHA-256 is requested, the reviewed bytes also support a bounded known
+signature/extension check and exact duplicate grouping within the review scope.
+New files with a recognized signature and mismatched extension are held.
+New members of a same-scope exact-content group are held as a group, including
+when another member is already registered. No duplicate is deleted and no
+winner is picked by filename order. These checks do not authorize an image
+rename, claim all image formats were decoded, or change existing identities.
+The preview preserves the original discovery counts and reports content-review
+holds separately from eligible proposed rows.
+
+Prior audit hashes can narrow a review and serve as comparison evidence.
+Archived hashes, timestamps and file identity cannot establish that the bytes
+still match. The fresh preview, apply and final writer-held hash checks remain
+required where hashing is enabled. Verified SHA-256 persistence for already
+registered records remains a separate controlled operation.
+
 Registration resolves the requested durable logical `root_id` through the shared read-only resolver before preview or apply. Filesystem evidence comes from the configured current location; inserted and rechecked `files.root_name` values use the separately proven `database_root_name`. A display name or drive letter is never treated as identity. Unknown, ambiguous, disabled, or unproven mappings block before the controlled writer is reached.
 
 This document describes the first controlled write path for newly arrived files.

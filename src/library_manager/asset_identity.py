@@ -2071,11 +2071,20 @@ def inspect_asset_identity_schema(
 
 def inspect_asset_identity_coverage_connection(
     conn: sqlite3.Connection,
+    *,
+    allow_checkpoint_v2: bool = False,
 ) -> dict[str, Any]:
     """Inspect schema and coverage using the caller's current snapshot."""
 
     schema_internal = _inspect_asset_identity_schema_connection(conn)
+    checkpoint_validation_version = 1
+    if allow_checkpoint_v2 and not schema_internal["schema_ready"]:
+        candidate = _inspect_asset_identity_schema_connection(conn, checkpoint_version=2)
+        if candidate["schema_ready"]:
+            schema_internal = candidate
+            checkpoint_validation_version = 2
     schema = _public_schema_facts(schema_internal)
+    schema["checkpoint_validation_version"] = checkpoint_validation_version
     coverage_unavailable_reasons: list[str] = []
     if schema_internal["inspection_errors"]:
         coverage_unavailable_reasons.append(
@@ -2415,12 +2424,23 @@ def inspect_asset_identity_coverage(db: ReadOnlySQLite) -> dict[str, Any]:
         return result
 
 
-def plan_asset_identity_backfill(db: ReadOnlySQLite) -> dict[str, Any]:
+def asset_identity_guarded_recovery_active(conn: sqlite3.Connection) -> bool:
+    """Observe active recovery only after exact v2 schema validation."""
+    return conn.execute(
+        "SELECT 1 FROM main.guarded_operations WHERE lifecycle='active' OR terminal_at IS NULL LIMIT 1"
+    ).fetchone() is not None
+
+
+def plan_asset_identity_backfill(db: ReadOnlySQLite, *, allow_checkpoint_v2: bool = False) -> dict[str, Any]:
     """Return one snapshot-consistent read-only migration/backfill plan."""
 
     with db.read_snapshot() as conn:
         db.check_snapshot_deadline(conn)
-        coverage = inspect_asset_identity_coverage_connection(conn)
+        coverage = inspect_asset_identity_coverage_connection(conn, allow_checkpoint_v2=allow_checkpoint_v2)
+        recovery_active = (
+            coverage["schema"]["checkpoint_validation_version"] == 2
+            and asset_identity_guarded_recovery_active(conn)
+        )
         db.check_snapshot_deadline(conn)
         query_only = int(conn.execute("PRAGMA query_only").fetchone()[0]) == 1
         db.check_snapshot_deadline(conn)
@@ -2434,6 +2454,7 @@ def plan_asset_identity_backfill(db: ReadOnlySQLite) -> dict[str, Any]:
         "expected_schema_version": ASSET_IDENTITY_SCHEMA_VERSION,
         "schema_status": schema["schema_status"],
         "schema_ready": schema["schema_ready"],
+        "guarded_recovery_active": recovery_active,
         "coverage_ready": coverage["coverage_ready"],
         "write_ready": bool(
             schema["schema_ready"] and coverage["coverage_ready"]
@@ -2848,11 +2869,13 @@ def require_asset_identity_schema(conn: sqlite3.Connection) -> dict[str, Any]:
 
 def require_asset_identity_write_ready(
     conn: sqlite3.Connection,
+    *,
+    allow_checkpoint_v2: bool = False,
 ) -> dict[str, Any]:
     """Fail closed unless the active transaction has complete identity coverage."""
 
     _require_identity_mutation_context(conn)
-    coverage = inspect_asset_identity_coverage_connection(conn)
+    coverage = inspect_asset_identity_coverage_connection(conn, allow_checkpoint_v2=allow_checkpoint_v2)
     if not coverage["schema_ready"]:
         reasons = [
             *coverage["schema"]["missing_objects"],

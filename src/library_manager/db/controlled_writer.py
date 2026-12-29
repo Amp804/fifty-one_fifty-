@@ -16,6 +16,7 @@ from typing import Any, Callable, Sequence
 from library_manager.asset_identity import (
     FILES_REGISTRATION_INSERT_COLUMNS,
     _insert_asset_identity_prevalidated,
+    asset_identity_guarded_recovery_active,
     new_asset_id,
     require_asset_identity_write_ready,
 )
@@ -84,6 +85,10 @@ class RegistrationDeadlineExceededError(TimeoutError):
             "Controlled registration exceeded its non-bypassable 15-minute "
             f"apply deadline at {stage}."
         )
+
+
+class RegistrationGuardedRecoveryActiveError(RuntimeError):
+    """Registration cannot advance the v2 location namespace during recovery."""
 
 
 def capture_registration_database_identity_connection(
@@ -583,7 +588,12 @@ class ControlledSQLiteWriter:
                         deadline=deadline,
                     )
                 sqlite_stage = "schema_readiness"
-                require_asset_identity_write_ready(conn)
+                coverage = require_asset_identity_write_ready(conn, allow_checkpoint_v2=True)
+                if (coverage["schema"]["checkpoint_validation_version"] == 2
+                        and asset_identity_guarded_recovery_active(conn)):
+                    raise RegistrationGuardedRecoveryActiveError(
+                        "An active guarded operation must finish recovery before registration."
+                    )
                 prepared_rows, batch_conflicts = (
                     self._validate_registration_batch(
                         root_name,
