@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 import html
 import json
+import math
 from typing import TYPE_CHECKING, Any, Sequence
 from time import perf_counter
 
@@ -17,13 +18,11 @@ from library_manager.search_capabilities import (
     get_search_capability,
 )
 from library_manager.siglip2_current_location import (
-    SIGLIP2_NO_NORMALIZATION_POLICY,
+    SIGLIP2_L2_NORMALIZATION_POLICY,
     SIGLIP2_OUTPUT_ENCODING,
-    SIGLIP2_PREPROCESSING_POLICY,
     SIGLIP2_WHOLE_IMAGE_DIMENSION,
     SIGLIP2_WHOLE_IMAGE_MODEL,
-    validate_siglip2_model_revision,
-    validate_siglip2_processor_config_identity,
+    valid_l2_siglip2_embedding,
 )
 
 if TYPE_CHECKING:
@@ -112,6 +111,7 @@ class SearchExecutionOptions:
     embedding_preprocessing_identity: str | None = None
     embedding_processor_config_identity: str | None = None
     embedding_normalization_policy: str | None = None
+    legacy_siglip2: bool = False
 
     def normalized(self) -> "SearchExecutionOptions":
         search_id = str(self.search_id or "").strip()
@@ -190,6 +190,7 @@ class SearchExecutionOptions:
             embedding_preprocessing_identity=self.embedding_preprocessing_identity,
             embedding_processor_config_identity=self.embedding_processor_config_identity,
             embedding_normalization_policy=self.embedding_normalization_policy,
+            legacy_siglip2=self.legacy_siglip2,
         )
 
 
@@ -914,7 +915,7 @@ def _embedding_similarity(db: ReadOnlySQLite, opts: SearchExecutionOptions, capa
             [source.get("anchor_missing_reason") or "Anchor embedding was not found in the selected embedding source"],
         )
     try:
-        anchor_vec = normalize(decode_float32_vector(anchor["embedding"], int(anchor["embedding_dim"] or 0)))
+        anchor_vec = _similarity_vector(anchor, opts)
     except ValueError as exc:
         return _blocked(opts, capability, [f"Anchor embedding is malformed: {exc}"])
     anchor_ids = {int(anchor["file_id"])}
@@ -945,7 +946,7 @@ def _embedding_similarity(db: ReadOnlySQLite, opts: SearchExecutionOptions, capa
     warnings: list[str] = []
     for row in rows:
         try:
-            candidate_vec = normalize(decode_float32_vector(row["embedding"], int(row["embedding_dim"] or 0)))
+            candidate_vec = _similarity_vector(row, opts)
         except ValueError as exc:
             warnings.append(f"Skipped malformed embedding for file_id={row.get('file_id')}: {exc}")
             continue
@@ -973,6 +974,7 @@ def _embedding_similarity(db: ReadOnlySQLite, opts: SearchExecutionOptions, capa
                 "embedding_processor_config_identity": row.get("embedding_processor_config_identity"),
                 "embedding_normalization_policy": row.get("embedding_normalization_policy"),
                 "embedding_output_encoding": row.get("embedding_output_encoding"),
+                **({"embedding_provenance": "legacy_unverified"} if opts.legacy_siglip2 else {}),
                 "source_kind": source["kind"],
                 **_region_metadata(row),
                 **_person_identity_metadata(row, opts),
@@ -985,6 +987,16 @@ def _embedding_similarity(db: ReadOnlySQLite, opts: SearchExecutionOptions, capa
     payload["warnings"] = warnings[:20]
     _apply_person_diversification_outcome(payload, selected, opts)
     return payload
+
+
+def _similarity_vector(row: dict[str, Any], opts: SearchExecutionOptions):
+    blob = row["embedding"]
+    if opts.embedding_normalization_policy == SIGLIP2_L2_NORMALIZATION_POLICY and not valid_l2_siglip2_embedding(blob):
+        raise ValueError("Standardized SigLIP2 receipt is not a finite unit vector")
+    vector = decode_float32_vector(blob, int(row["embedding_dim"] or 0))
+    if opts.legacy_siglip2 and not all(map(math.isfinite, vector)):
+        raise ValueError("Historical SigLIP2 vector contains non-finite values")
+    return normalize(vector)
 
 
 def _global_embedding_source(
@@ -1027,6 +1039,24 @@ def _global_embedding_source(
                 SIGLIP2_OUTPUT_ENCODING,
                 SIGLIP2_WHOLE_IMAGE_DIMENSION * 4,
             ),
+        }
+    if opts is not None and opts.legacy_siglip2:
+        if not db.table_exists("image_embeddings"):
+            return None
+        columns = {row["name"] for row in db.fetch_all("PRAGMA main.table_info(image_embeddings)")}
+        if not {"file_id", "model", "status", "embedding", "embedding_dim"}.issubset(columns):
+            return None
+        kind_filter = ""
+        if "model_kind" in columns:
+            kind_filter = " AND (e.model_kind IS NULL OR LOWER(TRIM(e.model_kind)) IN ('full_image', 'siglip'))"
+        return {
+            "kind": "legacy_siglip2", "embedding_table": "image_embeddings", "alias": "e",
+            "id_column": "file_id", "model_column": "model", "version_column": "",
+            "status_column": "status", "file_id_expr": "e.file_id",
+            "join_sql": "JOIN files f ON f.file_id = e.file_id",
+            "extra_select": "NULL AS region_id, NULL AS region_type, NULL AS region_confidence",
+            "where_sql": "e.model=? AND e.status='embedded' AND e.embedding_dim=? AND length(e.embedding)=?" + kind_filter,
+            "where_params": (SIGLIP2_WHOLE_IMAGE_MODEL, SIGLIP2_WHOLE_IMAGE_DIMENSION, SIGLIP2_WHOLE_IMAGE_DIMENSION * 4),
         }
     if _has_populated_embedding(db, "file_visual_embeddings", "embedding", "status"):
         return {

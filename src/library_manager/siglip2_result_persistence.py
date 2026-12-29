@@ -13,11 +13,30 @@ from typing import Any
 
 from library_manager.config import AppConfig
 from library_manager.model_input import CurrentModelInputAdapter, VerifiedModelInput
-from library_manager.siglip2_current_location import VerifiedSigLIP2WholeImageResult
+from library_manager.siglip2_current_location import (
+    SIGLIP2_L2_NORMALIZATION_POLICY,
+    VerifiedSigLIP2WholeImageResult,
+    valid_l2_siglip2_embedding,
+)
 
 
 SIGLIP2_CURRENT_RECEIPT_TABLE = "siglip2_current_embedding_receipts"
 SIGLIP2_PRODUCTION_CONFIRMATION = "PERSIST_SIGLIP2_WHOLE_IMAGE"
+
+
+def legacy_whole_image_exists(conn: Any, file_id: int, model: str) -> bool:
+    if conn.execute("SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='image_embeddings'").fetchone() is None:
+        return False
+    columns = {str(row[1]) for row in conn.execute("PRAGMA main.table_info(image_embeddings)").fetchall()}
+    if not {"file_id", "model"}.issubset(columns):
+        return True
+    kind_clause = ""
+    if "model_kind" in columns:
+        kind_clause = " AND (model_kind IS NULL OR LOWER(TRIM(model_kind)) IN ('full_image','siglip'))"
+    return conn.execute(
+        f"SELECT 1 FROM image_embeddings WHERE file_id=? AND model=?{kind_clause} LIMIT 1",
+        (file_id, model),
+    ).fetchone() is not None
 
 _RECEIPT_COLUMNS = (
     "file_id",
@@ -340,7 +359,7 @@ class SigLIP2ResultWriter:
                 if existing is not None:
                     conn.rollback()
                     return self._classify_existing_receipt(existing, result)
-                if self._legacy_embedding_exists(conn, result):
+                if legacy_whole_image_exists(conn, result.binding.file_id, result.policy.model_identity):
                     conn.rollback()
                     return SigLIP2PersistenceResult(
                         "legacy_existing_requires_policy", result.binding.file_id, False, False
@@ -398,6 +417,8 @@ class SigLIP2ResultWriter:
                 "embedding_digest_mismatch",
                 "The verified result embedding no longer matches its digest.",
             )
+        if result.policy.normalization_policy == SIGLIP2_L2_NORMALIZATION_POLICY and not valid_l2_siglip2_embedding(result.embedding):
+            raise SigLIP2PersistenceError("invalid_embedding_norm", "The normalized policy requires a finite unit vector.")
 
     def _assert_transaction_identity(
         self,
@@ -452,29 +473,14 @@ class SigLIP2ResultWriter:
         if (
             str(existing["asset_id"]) == result.binding.asset_id
             and int(existing["byte_count"]) == result.provenance.size_bytes
+            and existing["normalization_policy"] == result.policy.normalization_policy
+            and existing["output_encoding"] == result.policy.output_encoding
+            and existing["embedding_dim"] == result.policy.embedding_dim
             and str(existing["embedding_sha256"]) == result.embedding_sha256
             and bytes(existing["embedding"]) == result.embedding
         ):
             return SigLIP2PersistenceResult("already_current", result.binding.file_id, False, False)
         return SigLIP2PersistenceResult("conflicting_current_result", result.binding.file_id, False, False)
-
-    def _legacy_embedding_exists(self, conn: sqlite3.Connection, result: VerifiedSigLIP2WholeImageResult) -> bool:
-        exists = conn.execute(
-            "SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='image_embeddings'"
-        ).fetchone()
-        if exists is None:
-            return False
-        columns = {str(row[1]) for row in conn.execute("PRAGMA main.table_info(image_embeddings)").fetchall()}
-        if not {"file_id", "model"}.issubset(columns):
-            return True
-        kind_clause = ""
-        if "model_kind" in columns:
-            kind_clause = " AND (model_kind IS NULL OR LOWER(TRIM(model_kind)) = 'full_image')"
-        row = conn.execute(
-            f"SELECT 1 FROM image_embeddings WHERE file_id=? AND model=?{kind_clause} LIMIT 1",
-            (result.binding.file_id, result.policy.model_identity),
-        ).fetchone()
-        return row is not None
 
     def _insert_receipt(self, conn: sqlite3.Connection, result: VerifiedSigLIP2WholeImageResult) -> None:
         placeholders = ", ".join("?" for _ in _RECEIPT_COLUMNS)

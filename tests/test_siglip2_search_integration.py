@@ -12,6 +12,8 @@ from library_manager.config import AppConfig, DatabaseConfig, PathsConfig
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.search_execution import SearchExecutionOptions, execute_search
 from library_manager.siglip2_current_location import (
+    SIGLIP2_CONFIGURED_PREPROCESSING_PREFIX,
+    SIGLIP2_L2_NORMALIZATION_POLICY,
     SIGLIP2_NO_NORMALIZATION_POLICY,
     SIGLIP2_OUTPUT_ENCODING,
     SIGLIP2_PREPROCESSING_POLICY,
@@ -72,7 +74,8 @@ class SigLIP2SearchIntegrationTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def _insert_receipt(self, conn: sqlite3.Connection, file_id: int, embedding: bytes, *, embedding_dim: int = SIGLIP2_WHOLE_IMAGE_DIMENSION, output_encoding: str = SIGLIP2_OUTPUT_ENCODING) -> None:
+    def _insert_receipt(self, conn: sqlite3.Connection, file_id: int, embedding: bytes, *, embedding_dim: int = SIGLIP2_WHOLE_IMAGE_DIMENSION, output_encoding: str = SIGLIP2_OUTPUT_ENCODING,
+                        normalization: str = SIGLIP2_NO_NORMALIZATION_POLICY, preprocessing: str = SIGLIP2_PREPROCESSING_POLICY) -> None:
         conn.execute(
             """INSERT INTO siglip2_current_embedding_receipts
                (file_id,asset_id,content_sha256,byte_count,model_identity,model_revision,
@@ -86,10 +89,10 @@ class SigLIP2SearchIntegrationTests(unittest.TestCase):
                 10,
                 SIGLIP2_WHOLE_IMAGE_MODEL,
                 self.revision,
-                SIGLIP2_PREPROCESSING_POLICY,
+                preprocessing,
                 self.processor,
                 output_encoding,
-                SIGLIP2_NO_NORMALIZATION_POLICY,
+                normalization,
                 embedding_dim,
                 embedding,
                 hashlib.sha256(embedding).hexdigest(),
@@ -157,6 +160,34 @@ class SigLIP2SearchIntegrationTests(unittest.TestCase):
         result = execute_search(ReadOnlySQLite(self.db_path), self._options())
         self.assertEqual([row["file_id"] for row in result["results"]], [2, 5])
         self.assertEqual(len({row["file_id"] for row in result["results"]}), 2)
+
+    def test_l2_and_explicit_historical_search_preserve_cosine_without_pool_mixing(self) -> None:
+        policy_key = SIGLIP2_CONFIGURED_PREPROCESSING_PREFIX + "d" * 64
+        unit = struct.pack("<1152f", 0.6, 0.8, *([0.0] * 1150))
+        raw = struct.pack("<1152f", 3.0, 4.0, *([0.0] * 1150))
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            for fid in (1, 2, 4):
+                self._insert_receipt(conn, fid, raw if fid == 4 else unit,
+                                     normalization=SIGLIP2_L2_NORMALIZATION_POLICY, preprocessing=policy_key)
+            conn.execute("UPDATE image_embeddings SET embedding=?, model_kind='siglip' WHERE file_id=3", (raw,))
+            conn.execute("CREATE TABLE file_visual_embeddings(file_id INTEGER,embedding BLOB,status TEXT)")
+            conn.execute("INSERT INTO file_visual_embeddings VALUES (1,?,'embedded')", (unit,))
+            conn.commit()
+        before = self.db_path.read_bytes()
+        db = ReadOnlySQLite(self.db_path)
+        current = execute_search(db, self._options(embedding_preprocessing_identity=policy_key,
+                         embedding_normalization_policy=SIGLIP2_L2_NORMALIZATION_POLICY))
+        self.assertEqual([row["file_id"] for row in current["results"]], [2])
+        self.assertIn("finite unit vector", str(current["warnings"]))
+        reference_raw = execute_search(db, self._options())
+        self.assertEqual([row["file_id"] for row in reference_raw["results"]], [2, 5])
+        legacy = execute_search(db, SearchExecutionOptions(search_id="global_image_similarity_search",
+                                anchor_file_id=1, candidate_limit=10, limit=10, legacy_siglip2=True))
+        self.assertEqual([row["file_id"] for row in legacy["results"]], [3])
+        self.assertAlmostEqual(legacy["results"][0]["score"], .6, places=6)
+        self.assertEqual(legacy["results"][0]["metadata"]["embedding_provenance"], "legacy_unverified")
+        self.assertIsNone(legacy["results"][0]["metadata"].get("embedding_model_version"))
+        self.assertEqual(self.db_path.read_bytes(), before)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import struct
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -575,6 +576,88 @@ class BatchExecutorTests(unittest.TestCase):
         with closing(sqlite3.connect(db_path)) as conn:
             self.assertEqual(conn.execute(f"SELECT content_sha256 FROM {SIGLIP2_CURRENT_RECEIPT_TABLE}").fetchall(),
                              [(entry["content_sha256"],)])
+
+    def test_configured_l2_receipts_keep_raw_and_separate_recipe_changes(self) -> None:
+        from dataclasses import asdict, replace
+        from library_manager.model_processing_contract import ModelProcessingConfig
+        from library_manager.siglip2_current_location import valid_l2_siglip2_embedding
+
+        recipe_path = Path(__file__).parents[1] / "config" / "siglip2_whole_image_l2_v1.json"
+        recipe = ModelProcessingConfig.from_dict(json.loads(recipe_path.read_text(encoding="utf-8")))
+        policy = SigLIP2WholeImagePolicy.normalized(recipe)
+        db_path, config, image, asset_id = self._create_real_fixture()
+        entry = {"file_id": 1, "asset_id": asset_id, "content_sha256": hashlib.sha256(image.read_bytes()).hexdigest(),
+                 "size_bytes": image.stat().st_size, "root_name": "ig", "relative_path": "image.jpg"}
+
+        def manifest(selected):
+            payload = self._payload([entry])
+            payload["policy"] = asdict(selected)
+            payload["manifest_sha256"] = manifest_digest(payload)
+            return load_batch_manifest(self._write_manifest(payload))
+
+        raw_policy = replace(self.policy, model_revision=policy.model_revision,
+                             processor_config_identity=policy.processor_config_identity)
+        raw, l2 = manifest(raw_policy), manifest(policy)
+        executor = SigLIP2BatchExecutor(db_path, config)
+        calls = []
+
+        class Runner:
+            def infer_whole_image(self, image, request):
+                p = request.policy
+                calls.append(p.normalization_policy)
+                return SigLIP2InferenceOutput(p.model_identity, p.model_revision, p.preprocessing_identity,
+                    p.processor_config_identity, p.normalization_policy, [3., 4., *([0.] * 1150)])
+
+        def run(selected):
+            return executor.apply(selected, acknowledgement=BATCH_ACKNOWLEDGEMENT,
+                                  manifest_digest_value=selected.digest, progress_dir=self.base / "l2-progress",
+                                  runner=Runner(), limit=1)
+
+        self.assertEqual(run(raw).completed, 1)
+        self.assertEqual(run(l2).completed, 1)
+        self.assertEqual(run(l2).already_complete, 1)
+        self.assertEqual(len(calls), 2)
+        different = replace(recipe, weights_sha256="1" * 64)
+        self.assertNotEqual(recipe.fingerprint, different.fingerprint)
+        different_manifest = manifest(SigLIP2WholeImagePolicy.normalized(different))
+        self.assertEqual(executor.preview(different_manifest).pending, 1)
+        with closing(sqlite3.connect(db_path)) as conn:
+            vectors = dict(conn.execute(f"SELECT normalization_policy,embedding FROM {SIGLIP2_CURRENT_RECEIPT_TABLE}"))
+            self.assertEqual(vectors[raw_policy.normalization_policy][:8], struct.pack("<2f", 3., 4.))
+            self.assertEqual(vectors[policy.normalization_policy][:8], struct.pack("<2f", .6, .8))
+            self.assertTrue(valid_l2_siglip2_embedding(vectors[policy.normalization_policy]))
+            conn.execute(f"UPDATE {SIGLIP2_CURRENT_RECEIPT_TABLE} SET embedding_sha256=? WHERE normalization_policy=?",
+                         ("0"*64, policy.normalization_policy))
+            conn.commit()
+        self.assertEqual(executor.preview(l2).issues[0]["code"], "conflicting_receipt")
+        self.assertEqual(executor.preview(raw).already_complete, 1)
+
+    def test_configured_l2_legacy_siglip_row_blocks_before_inference(self) -> None:
+        from dataclasses import asdict
+        from library_manager.model_processing_contract import ModelProcessingConfig
+
+        recipe_path = Path(__file__).parents[1] / "config" / "siglip2_whole_image_l2_v1.json"
+        selected = SigLIP2WholeImagePolicy.normalized(ModelProcessingConfig.from_dict(json.loads(recipe_path.read_text())))
+        db_path, config, image, asset_id = self._create_real_fixture()
+        legacy = struct.pack("<1152f", 1., *([0.] * 1151))
+        with closing(sqlite3.connect(db_path)) as conn:
+            conn.execute("CREATE TABLE image_embeddings(file_id INTEGER, model TEXT, model_kind TEXT, embedding BLOB)")
+            conn.execute("INSERT INTO image_embeddings VALUES (1,?,'siglip',?)", (selected.model_identity,legacy))
+            conn.commit()
+        payload = self._payload([{"file_id": 1, "asset_id": asset_id,
+            "content_sha256": hashlib.sha256(image.read_bytes()).hexdigest(), "size_bytes": image.stat().st_size,
+            "root_name": "ig", "relative_path": "image.jpg"}])
+        payload["policy"] = asdict(selected)
+        payload["manifest_sha256"] = manifest_digest(payload)
+        manifest = load_batch_manifest(self._write_manifest(payload))
+        executor = SigLIP2BatchExecutor(db_path, config)
+        self.assertEqual(executor.preview(manifest).issues[0]["code"], "legacy_existing_requires_policy")
+        with self.assertRaises(SigLIP2BatchError):
+            executor.apply(manifest, acknowledgement=BATCH_ACKNOWLEDGEMENT, manifest_digest_value=manifest.digest,
+                           progress_dir=self.base / "legacy-guard", runner_factory=lambda _: self.fail("unnecessary inference"), limit=1)
+        with closing(sqlite3.connect(db_path)) as conn:
+            self.assertEqual(conn.execute("SELECT embedding FROM image_embeddings").fetchone()[0], legacy)
+            self.assertEqual(conn.execute(f"SELECT COUNT(*) FROM {SIGLIP2_CURRENT_RECEIPT_TABLE}").fetchone()[0], 0)
 
     def test_real_executor_uses_authoritative_location_after_path_only_move(self) -> None:
         db_path, config, image, asset_id = self._create_real_fixture()

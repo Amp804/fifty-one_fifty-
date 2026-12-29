@@ -5,6 +5,8 @@ whole-image SigLIP2 coverage. It consumes an immutable JSON manifest and uses
 the existing current-location adapter, verified SigLIP2 seam, and trusted
 receipt writer. It does not add a queue or completion table.
 
+For the separately fingerprinted L2 output policy, see [Model processing configuration](MODEL_PROCESSING_CONTRACT.md).
+
 ## Manifest and preview
 
 The manifest must be version `siglip2_whole_image_batch.v1`, contain the exact
@@ -40,7 +42,7 @@ run, calls `get_image_features` with image inputs, selects `pooler_output`
 explicitly, and rejects missing, malformed,
 non-1152, or non-finite tensors. No tensor is used as a Boolean fallback.
 
-This runner preserves the raw pooler values under `none_v1` and stores them as
+The legacy raw policy preserves pooler values under `none_v1` and stores them as
 little-endian float32. The historical embedding queue applied L2 normalization
 and did not record the exact model and processor revisions in its rows. Treat
 legacy vectors as a separate evidence set. Matching model names and dimensions

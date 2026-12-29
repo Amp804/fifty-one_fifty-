@@ -11,20 +11,24 @@ from contextlib import closing
 from dataclasses import dataclass, asdict
 from datetime import UTC, datetime
 import hashlib
+from importlib.metadata import version
 import json
 import math
 from pathlib import Path
 import sqlite3
+import platform
 import time
 import uuid
 from pathlib import PureWindowsPath
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from library_manager.config import AppConfig, load_config
+from library_manager.model_processing_contract import ModelProcessingConfig
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.model_input import CurrentModelInputAdapter, ModelInputBinding, ModelInputError
 from library_manager.siglip2_current_location import (
     SIGLIP2_NO_NORMALIZATION_POLICY,
+    SIGLIP2_L2_NORMALIZATION_POLICY,
     SIGLIP2_OUTPUT_ENCODING,
     SIGLIP2_PREPROCESSING_POLICY,
     SIGLIP2_WHOLE_IMAGE_DIMENSION,
@@ -33,6 +37,7 @@ from library_manager.siglip2_current_location import (
     SigLIP2InferenceRequest,
     SigLIP2WholeImagePolicy,
     run_verified_siglip2_whole_image,
+    valid_l2_siglip2_embedding,
 )
 from library_manager.siglip2_result_persistence import (
     SIGLIP2_CURRENT_RECEIPT_TABLE,
@@ -40,6 +45,7 @@ from library_manager.siglip2_result_persistence import (
     SigLIP2PersistenceError,
     SigLIP2ResultWriter,
     inspect_siglip2_current_receipt_schema,
+    legacy_whole_image_exists,
     siglip2_current_receipt_schema_fingerprint,
 )
 from library_manager.path_identity import canonical_absolute_path_key, path_is_equal_or_beneath
@@ -167,6 +173,7 @@ def load_batch_manifest(path: str | Path, *, expected_digest: str | None = None,
     if not isinstance(policy_data, dict):
         raise SigLIP2BatchError("policy_missing", "Manifest must bind the complete SigLIP2 policy.")
     try:
+        processing_config = policy_data.get("processing_config")
         policy = SigLIP2WholeImagePolicy(
             model_identity=policy_data.get("model_identity", SIGLIP2_WHOLE_IMAGE_MODEL),
             model_revision=_require_text(policy_data.get("model_revision"), "model_revision"),
@@ -175,6 +182,7 @@ def load_batch_manifest(path: str | Path, *, expected_digest: str | None = None,
             normalization_policy=_require_text(policy_data.get("normalization_policy"), "normalization_policy"),
             output_encoding=policy_data.get("output_encoding", SIGLIP2_OUTPUT_ENCODING),
             embedding_dim=policy_data.get("embedding_dim", SIGLIP2_WHOLE_IMAGE_DIMENSION),
+            processing_config=None if processing_config is None else ModelProcessingConfig.from_dict(processing_config),
         )
     except (TypeError, ValueError, SigLIP2BatchError) as exc:
         if isinstance(exc, SigLIP2BatchError):
@@ -221,8 +229,10 @@ def load_batch_manifest(path: str | Path, *, expected_digest: str | None = None,
 
 
 def _receipt_exists(conn: Any, entry: Mapping[str, Any], policy: SigLIP2WholeImagePolicy) -> bool:
+    normalized = policy.normalization_policy == SIGLIP2_L2_NORMALIZATION_POLICY
+    metadata = ", normalization_policy, output_encoding, embedding_dim, embedding, embedding_sha256" if normalized else ""
     row = conn.execute(
-        f"SELECT content_sha256, asset_id, byte_count FROM {SIGLIP2_CURRENT_RECEIPT_TABLE} "
+        f"SELECT content_sha256, asset_id, byte_count{metadata} FROM {SIGLIP2_CURRENT_RECEIPT_TABLE} "
         "WHERE file_id=? AND model_identity=? AND model_revision=? AND preprocessing_identity=? AND processor_config_identity=?",
         (entry["file_id"], policy.model_identity, policy.model_revision, policy.preprocessing_identity, policy.processor_config_identity),
     ).fetchone()
@@ -232,6 +242,15 @@ def _receipt_exists(conn: Any, entry: Mapping[str, Any], policy: SigLIP2WholeIma
     # and identity.  A changed receipt is a block, never a silent overwrite.
     if str(row["content_sha256"]) != entry["content_sha256"] or str(row["asset_id"]) != entry["asset_id"] or int(row["byte_count"]) != entry["size_bytes"]:
         raise SigLIP2BatchError("conflicting_receipt", "Trusted receipt conflicts with manifest facts.", file_id=entry["file_id"])
+    if normalized and (
+        row["normalization_policy"] != policy.normalization_policy
+        or row["output_encoding"] != policy.output_encoding
+        or row["embedding_dim"] != policy.embedding_dim
+        or not isinstance(row["embedding"], bytes)
+        or not valid_l2_siglip2_embedding(row["embedding"])
+        or hashlib.sha256(row["embedding"]).hexdigest() != row["embedding_sha256"]
+    ):
+        raise SigLIP2BatchError("conflicting_receipt", "Normalized receipt failed output verification.", file_id=entry["file_id"])
     return True
 
 
@@ -292,6 +311,10 @@ def preview_batch(manifest: BatchManifest, db_path: str | Path, config: AppConfi
                     raise SigLIP2BatchError("current_input_blocked", str(exc), file_id=entry["file_id"]) from exc
                 if has_receipt:
                     complete += 1
+                elif manifest.policy.processing_config is not None and legacy_whole_image_exists(
+                    conn, entry["file_id"], manifest.policy.model_identity
+                ):
+                    raise SigLIP2BatchError("legacy_existing_requires_policy", "Existing legacy result requires review before inference.", file_id=entry["file_id"])
                 else:
                     pending += 1
             except SigLIP2BatchError as exc:
@@ -444,6 +467,10 @@ class SigLIP2BatchExecutor:
                             already_complete += 1
                             journal.append("already_complete", file_id=entry["file_id"])
                             continue
+                        if manifest.policy.processing_config is not None and legacy_whole_image_exists(
+                            conn, entry["file_id"], manifest.policy.model_identity
+                        ):
+                            raise SigLIP2BatchError("legacy_existing_requires_policy", "Existing legacy result requires review before inference.", file_id=entry["file_id"])
                     attempted += 1
                     journal.append("row_started", file_id=entry["file_id"])
                     if active_runner is None:
@@ -513,12 +540,55 @@ class TransformersSigLIP2Runner:
             from transformers import AutoModel, AutoProcessor
             self._torch = torch
             torch_dtype = getattr(torch, self.dtype_name)
-            self._processor = AutoProcessor.from_pretrained(SIGLIP2_WHOLE_IMAGE_MODEL, revision=self.policy.model_revision)
-            self._model = AutoModel.from_pretrained(SIGLIP2_WHOLE_IMAGE_MODEL, revision=self.policy.model_revision, torch_dtype=torch_dtype)
+            if self.policy.processing_config is None:
+                self._processor = AutoProcessor.from_pretrained(SIGLIP2_WHOLE_IMAGE_MODEL, revision=self.policy.model_revision)
+                self._model = AutoModel.from_pretrained(SIGLIP2_WHOLE_IMAGE_MODEL, revision=self.policy.model_revision, torch_dtype=torch_dtype)
+            else:
+                snapshot = self._verified_snapshot()
+                self._processor = AutoProcessor.from_pretrained(snapshot, local_files_only=True)
+                self._model = AutoModel.from_pretrained(snapshot, local_files_only=True, use_safetensors=True, torch_dtype=torch_dtype)
             self._model.to(self.device_name)
             self._model.eval()
+        except SigLIP2BatchError:
+            raise
         except Exception as exc:
             raise SigLIP2BatchError("model_load_failed", "Pinned SigLIP2 model could not be loaded.") from exc
+
+    def _verified_snapshot(self) -> Path:
+        from huggingface_hub import snapshot_download
+
+        config = self.policy.processing_config
+        assert config is not None
+        dependencies = dict(config.dependencies)
+        required = {"python", "torch", "torchvision", "transformers", "pillow", "numpy", "safetensors", "huggingface-hub"}
+        if not required.issubset(dependencies):
+            raise SigLIP2BatchError("processing_config_mismatch", "Required runtime dependencies are not pinned.")
+        if (self.dtype_name != config.inference_precision or config.input_precision != "processor_dtype_preserved_v1"
+                or self.dtype_name != "float16" or not self.device_name.startswith("cuda")):
+            raise SigLIP2BatchError("processing_config_mismatch", "This normalized recipe requires FP16 CUDA with processor tensor dtypes preserved.")
+        for name, expected in config.dependencies:
+            installed = platform.python_version() if name == "python" else version(name)
+            if installed != expected:
+                raise SigLIP2BatchError("runtime_version_mismatch", f"{name} is {installed}, expected {expected}.")
+        snapshot = Path(snapshot_download(
+            repo_id=config.model_identity, revision=config.checkpoint_revision, local_files_only=True
+        ))
+        files = dict(config.processor_files)
+        required_files = {"config.json", "preprocessor_config.json", "special_tokens_map.json",
+                          "tokenizer.json", "tokenizer.model", "tokenizer_config.json"}
+        if not required_files.issubset(files) or "model.safetensors" in files:
+            raise SigLIP2BatchError("processing_config_mismatch", "Processor or model configuration inputs are not pinned.")
+        files["model.safetensors"] = config.weights_sha256
+        unpinned = [p.name for p in snapshot.iterdir() if p.is_file()
+                    and p.suffix.lower() in {".json", ".model", ".safetensors", ".py", ".bin"} and p.name not in files]
+        if unpinned:
+            raise SigLIP2BatchError("processing_config_mismatch", "Cache contains unpinned model or processor inputs.", files=sorted(unpinned))
+        for name, expected in files.items():
+            with (snapshot / name).open("rb") as handle:
+                observed = hashlib.file_digest(handle, "sha256").hexdigest()
+            if observed != expected:
+                raise SigLIP2BatchError("model_file_checksum_mismatch", f"Cached artifact {name} does not match its pin.")
+        return snapshot
 
     def infer_whole_image(self, image: Any, request: SigLIP2InferenceRequest) -> SigLIP2InferenceOutput:
         try:
