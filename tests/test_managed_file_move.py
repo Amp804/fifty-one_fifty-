@@ -888,6 +888,47 @@ class ManagedFileMoveTests(unittest.TestCase):
         )
         self.assertEqual(resumed["status"], "complete", resumed)
 
+    def test_resume_preserves_identity_after_moving_a_decomposed_source(self) -> None:
+        literal = self.source.with_name("Cafe\u0301.jpg")
+        self.source.rename(literal)
+        if literal.with_name("Caf\u00e9.jpg").exists():
+            self.skipTest("This filesystem aliases Unicode normalization forms.")
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.execute(
+                "UPDATE files SET path=?, relative_path=?, filename=?, stem=? WHERE file_id=1",
+                (str(literal), f"incoming\\{literal.name}", literal.name, literal.stem),
+            )
+            conn.commit()
+        preview = self._preview()
+        self.assertEqual(preview["descriptor"]["moves"][0]["source"]["relative_path"], f"incoming\\{literal.name}")
+        request = self._request(
+            apply=True, preview_digest=preview["preview_digest"], acknowledgement=MOVE_ACKNOWLEDGEMENT,
+            operation_id="00000000-0000-4000-8000-000000000668",
+        )
+
+        def stop_after_move(_source, _destination):
+            raise sqlite3.OperationalError("fixture interruption after rename")
+
+        first = ManagedFileMoveExecutor(physical_rename_completed_hook=stop_after_move).apply(request)
+        self.assertEqual(first["status"], "blocked", first)
+        self.assertFalse(literal.exists())
+        resumed = ManagedFileMoveExecutor().resume(
+            self._request(
+                apply=True, resume=True, preview_digest=preview["preview_digest"],
+                acknowledgement=MOVE_ACKNOWLEDGEMENT, operation_id=request.operation_id,
+            )
+        )
+        self.assertEqual(resumed["status"], "complete", resumed)
+        destination = self.destination_root / "people" / "example" / "image.jpg"
+        self.assertEqual(destination.read_bytes(), b"fixture-image-content")
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(
+                conn.execute(
+                    "SELECT files.file_id, asset_id, path FROM files JOIN asset_identities USING (file_id)"
+                ).fetchone(),
+                (1, self.asset_id, str(destination)),
+            )
+
     def test_resume_after_committed_batch_finishes_without_second_move(self) -> None:
         preview = self._preview()
         operation_id = "00000000-0000-4000-8000-000000000663"

@@ -2,6 +2,7 @@
 from contextlib import closing
 from dataclasses import replace
 import sqlite3
+import unicodedata
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
@@ -9,6 +10,7 @@ from uuid import uuid4
 from PIL import Image
 from library_manager.asset_identity import is_valid_asset_id
 from library_manager.db.controlled_writer import ControlledSQLiteWriter
+from library_manager.file_location import CurrentFileLocationResolver, open_verified_root_relative
 from library_manager.file_location_generation import install_file_location_namespace_generation_in_transaction
 from library_manager import guarded_operation_checkpoint_v2 as checkpoint
 from library_manager.ingestion_registration import IngestionRegistrationRequest, REGISTRATION_CONFIRMATION_TOKEN
@@ -89,6 +91,63 @@ class RegistrationCheckpointV2Tests(unittest.TestCase):
         self.assertEqual([r["filename"] for r in preview["proposed_rows"]],["accepted.jpg"])
         self.assertEqual(self.apply(preview)["inserted_count"],1)
         self.assertTrue(all((a.parent/n).is_file() for n in ("copy1.jpg","copy2.jpg","looks_like_png.png","video.mp4")))
+
+    def test_hashed_decomposed_name_round_trips_through_v2_registration_and_reads(self):
+        literal = unicodedata.normalize("NFD", "Café.jpg")
+        photo = self.jpeg(literal)
+        composed = photo.with_name("Café.jpg")
+        if composed.exists():
+            self.skipTest("This filesystem aliases Unicode normalization forms.")
+        expected_relative = f"new_scope\\{literal}"
+        unverified = self.fixture._service().register(replace(self.request, compute_hashes=False))
+        self.assertEqual(unverified["preview"]["registration_path_identity"]["conflict_count"], 1)
+
+        preview = self.preview()
+        self.assertEqual(preview["preview"]["registration_path_identity"]["conflict_count"], 0)
+        self.assertEqual(preview["proposed_rows"][0]["relative_path"], expected_relative)
+        applied = self.apply(preview)
+        self.assertEqual(applied["inserted_count"], 1, applied.get("blocked_reasons"))
+        file_id = applied["inserted_id_pairs"][0]["file_id"]
+
+        service = self.fixture._service()
+        resolver = CurrentFileLocationResolver(service.db, service.config)
+        location = resolver.resolve_file_id(file_id)
+        self.assertEqual(location.stored_relative_path, expected_relative)
+        self.assertEqual(location.canonical_relative_path, "new_scope\\Café.jpg")
+        self.assertEqual(location.path, photo)
+        with resolver.open_resolved(location) as verified:
+            self.assertEqual(verified.handle.read(), photo.read_bytes())
+        with open_verified_root_relative(
+            self.root, expected_relative, file_id=file_id, database_root_name="ingest_root"
+        ) as verified:
+            self.assertEqual(verified.handle.read(), photo.read_bytes())
+
+        self.assertTrue(self.apply(self.preview())["applied_noop"])
+        self.assertFalse(composed.exists())
+
+    def test_distinct_unicode_spellings_collide_even_for_a_format_hold(self):
+        composed = self.jpeg("Café.png")
+        decomposed = composed.with_name(unicodedata.normalize("NFD", composed.name))
+        if decomposed.exists():
+            self.skipTest("This filesystem aliases Unicode normalization forms.")
+        Image.new("RGB", (8, 8), "blue").save(decomposed, format="PNG")
+        preview = self.preview()
+        self.assertEqual(preview["preview"]["registration_path_identity"]["conflict_count"], 2)
+        before = self.catalog_state()
+        self.assertFalse(self.apply(preview)["database_written"])
+        self.assertEqual(self.catalog_state(), before)
+
+    def test_stale_preview_blocks_when_only_unicode_spelling_changes(self):
+        photo = self.jpeg(unicodedata.normalize("NFD", "Café.jpg"))
+        composed = photo.with_name("Café.jpg")
+        if composed.exists():
+            self.skipTest("This filesystem aliases Unicode normalization forms.")
+        preview = self.preview()
+        photo.rename(composed)
+        before = self.catalog_state()
+        result = self.apply(preview)
+        self.assertFalse(result["database_written"])
+        self.assertEqual(self.catalog_state(), before)
 
     def test_changed_bytes_and_filename_collision_block_stale_preview(self):
         p=self.jpeg("photo.jpg")

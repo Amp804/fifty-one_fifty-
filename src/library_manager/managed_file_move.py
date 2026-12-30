@@ -58,8 +58,10 @@ from library_manager.ingestion_registration import (
 )
 from library_manager.path_identity import (
     canonical_absolute_path_key,
+    filesystem_absolute_path_key,
     canonicalize_relative_path,
     join_root_relative,
+    join_root_relative_exact,
     path_is_equal_or_beneath,
 )
 from library_manager.relocation_compare import _resolve_filesystem_path, inspect_comparison_root
@@ -515,8 +517,8 @@ def move_effect_sha256(move: Mapping[str, Any]) -> str:
 def _prepared_location_path(move: Mapping[str, Any], side: str) -> Path:
     recorded = move[side]
     root = Path(os.fspath(recorded["filesystem_root"]))
-    candidate = join_root_relative(root, recorded["relative_path"])
-    if canonical_absolute_path_key(candidate) != canonical_absolute_path_key(
+    candidate = join_root_relative_exact(root, recorded["relative_path"])
+    if filesystem_absolute_path_key(candidate) != filesystem_absolute_path_key(
         os.fspath(recorded["absolute_path"])
     ):
         raise ManagedFileMoveError("prepared_absolute_path_mismatch")
@@ -892,7 +894,7 @@ class ManagedFileMoveExecutor:
             "source": {
                 "logical_root_id": source.logical_root_id,
                 "database_root_name": source.database_root_name,
-                "relative_path": source.canonical_relative_path,
+                "relative_path": canonicalize_relative_path(source.stored_relative_path).filesystem_path,
                 # ``stored_path`` is the exact legacy/database compatibility
                 # fact. It is distinct from ``absolute_path``, which is
                 # reconstructed from the current configured root.

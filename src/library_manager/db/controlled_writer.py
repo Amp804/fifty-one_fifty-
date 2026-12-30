@@ -30,7 +30,8 @@ from library_manager.path_identity import (
     PathIdentityError,
     canonical_absolute_path_key,
     canonicalize_relative_path,
-    join_root_relative,
+    filesystem_absolute_path_key,
+    join_root_relative_exact,
     path_is_equal_or_beneath,
 )
 
@@ -1048,13 +1049,21 @@ class ControlledSQLiteWriter:
                 )
                 conflict_rows.append(row)
                 continue
-            if relative_path != relative_identity.canonical_path:
+            if relative_path != relative_identity.filesystem_path:
                 row["conflict_reason"] = (
-                    "The proposed row is not in canonical NFC Windows path form."
+                    "The proposed row is not in literal Windows path form."
                 )
                 conflict_rows.append(row)
                 continue
-            row["relative_path"] = relative_identity.canonical_path
+            if relative_path != relative_identity.canonical_path and (
+                approved_root is None or not row.get("_expected_sha256")
+            ):
+                row["conflict_reason"] = (
+                    "Registration of this Unicode spelling requires an approved "
+                    "root and exact SHA-256 evidence."
+                )
+                conflict_rows.append(row)
+                continue
             row["_registration_relative_identity_key"] = (
                 relative_identity.identity_key
             )
@@ -1091,14 +1100,14 @@ class ControlledSQLiteWriter:
                     )
                     conflict_rows.append(row)
                     continue
-                expected_path = join_root_relative(
+                expected_path = join_root_relative_exact(
                     approved_root,
-                    relative_identity.canonical_path,
+                    relative_path,
                 )
-                if canonical_absolute_path_key(expected_path) != absolute_key:
+                if filesystem_absolute_path_key(expected_path) != filesystem_absolute_path_key(absolute_path):
                     row["conflict_reason"] = (
                         "The absolute path does not equal the approved root plus "
-                        "the canonical root-relative path."
+                        "the literal root-relative path."
                     )
                     conflict_rows.append(row)
                     continue
@@ -1192,28 +1201,20 @@ class ControlledSQLiteWriter:
                     "reparse-free directory."
                 )
 
-            relative_identity = canonicalize_relative_path(
-                row.get("relative_path")
-            )
-            candidate = join_root_relative(
-                root_path,
-                relative_identity.canonical_path,
-            )
+            candidate = join_root_relative_exact(root_path, row.get("relative_path"))
             if (
-                canonical_absolute_path_key(candidate)
-                != canonical_absolute_path_key(str(row.get("path") or ""))
+                filesystem_absolute_path_key(candidate)
+                != filesystem_absolute_path_key(str(row.get("path") or ""))
             ):
                 return (
                     "The candidate path no longer equals the approved root plus "
-                    "its canonical root-relative path."
+                    "its literal root-relative path."
                 )
             if not path_is_equal_or_beneath(candidate, root_path):
                 return "The candidate path is outside the approved root."
 
             current = root_path
-            parts = PureWindowsPath(
-                relative_identity.canonical_path
-            ).parts
+            parts = candidate.relative_to(root_path).parts
             for index, part in enumerate(parts):
                 self._assert_apply_deadline(deadline, "filesystem_path_walk")
                 current = current / part
@@ -1244,6 +1245,8 @@ class ControlledSQLiteWriter:
                 resolved_root,
             ):
                 return "The resolved candidate escapes the approved root."
+            if filesystem_absolute_path_key(resolved_candidate) != filesystem_absolute_path_key(candidate):
+                return "The candidate resolves through an alternate filesystem spelling."
 
             expected = row.get("_filesystem_evidence")
             if not isinstance(expected, dict):
@@ -1922,10 +1925,10 @@ class ControlledExactHashWriter:
             raise ValueError("The authoritative root must be absolute.")
         stored_relative = canonicalize_relative_path(row.get("relative_path"))
         preview_relative = canonicalize_relative_path(snapshot.get("hashed_relative_path"))
-        if stored_relative.identity_key != preview_relative.identity_key:
+        if stored_relative.filesystem_path != preview_relative.filesystem_path:
             raise ValueError("The preview relative path changed before the transaction.")
 
-        expected_path = join_root_relative(root_real, stored_relative.canonical_path)
+        expected_path = join_root_relative_exact(root_real, stored_relative.filesystem_path)
         if not path_is_equal_or_beneath(expected_path, root_real):
             raise ValueError("The transaction-derived path escapes the authoritative root.")
 
@@ -1933,7 +1936,7 @@ class ControlledExactHashWriter:
         preview_path = Path(str(snapshot.get("hashed_path") or ""))
         if canonical_absolute_path_key(preview_root) != canonical_absolute_path_key(root_real):
             raise ValueError("The preview root is not the authoritative root.")
-        if canonical_absolute_path_key(preview_path) != canonical_absolute_path_key(expected_path):
+        if filesystem_absolute_path_key(preview_path) != filesystem_absolute_path_key(expected_path):
             raise ValueError("The preview path is not the transaction-derived path.")
         return expected_path
 

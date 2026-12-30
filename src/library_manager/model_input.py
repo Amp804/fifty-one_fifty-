@@ -317,7 +317,7 @@ class CurrentModelInputAdapter:
             ) from exc
         if (
             current.database_root_name != model_input.location.database_root_name
-            or current.canonical_relative_path != model_input.location.canonical_relative_path
+            or current.stored_relative_path != model_input.location.stored_relative_path
             or current.file_identity != model_input.provenance.file_identity
         ):
             raise ModelInputError(

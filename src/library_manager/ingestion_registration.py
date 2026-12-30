@@ -60,7 +60,8 @@ from library_manager.path_identity import (
     PathIdentityError,
     canonical_absolute_path_key,
     canonicalize_relative_path,
-    join_root_relative,
+    filesystem_absolute_path_key,
+    join_root_relative_exact,
     path_is_equal_or_beneath,
 )
 from library_manager.workflow_policy import (
@@ -1880,7 +1881,6 @@ class ControlledFileRegistrationService:
             row
             for row in rows
             if row.get("relative_path")
-            and row.get("classification") != "unsupported"
         ]
         row_numbers = {id(row): index for index, row in enumerate(assessed_rows, start=1)}
         conflicts_by_row: dict[int, dict[str, Any]] = {}
@@ -1925,18 +1925,27 @@ class ControlledFileRegistrationService:
                     f"Root-relative path has no safe canonical Windows identity: {exc}",
                 )
                 continue
-            supplied_windows = str(
-                PureWindowsPath(relative_path.replace("/", "\\"))
-            )
-            if supplied_windows != identity.canonical_path:
+            if relative_path != identity.filesystem_path:
                 add_conflict(
                     row,
-                    "Root-relative path spelling is not canonical NFC Windows form.",
+                    "Discovered root-relative path is not in literal Windows form.",
                 )
                 continue
             row["_registration_relative_identity_key"] = identity.identity_key
-            row["_registration_canonical_relative_path"] = identity.canonical_path
             relative_groups.setdefault(identity.identity_key, []).append(row)
+
+            if row.get("classification") == "unsupported":
+                continue
+            if (
+                relative_path != identity.canonical_path
+                and row.get("classification") == "new"
+                and not row.get("_registration_sha256")
+            ):
+                add_conflict(
+                    row,
+                    "Registration of this Unicode spelling requires exact SHA-256 evidence.",
+                )
+                continue
 
             absolute_path = str(row.get("path") or "")
             if not absolute_path or not Path(absolute_path).is_absolute():
@@ -1948,18 +1957,18 @@ class ControlledFileRegistrationService:
             absolute_key = canonical_absolute_path_key(absolute_path)
             row["_registration_absolute_identity_key"] = absolute_key
             if root is not None and root_path is not None:
-                configured_expected_path = join_root_relative(
+                configured_expected_path = join_root_relative_exact(
                     root.path,
-                    identity.canonical_path,
+                    relative_path,
                 )
                 if (
-                    canonical_absolute_path_key(configured_expected_path)
-                    != absolute_key
+                    filesystem_absolute_path_key(configured_expected_path)
+                    != filesystem_absolute_path_key(absolute_path)
                 ):
                     add_conflict(
                         row,
                         "Discovered absolute path does not match the configured "
-                        "root spelling plus canonical root-relative path.",
+                        "root spelling plus literal root-relative path.",
                     )
                     continue
                 retained_root = str(
@@ -1977,9 +1986,9 @@ class ControlledFileRegistrationService:
                     )
                     continue
                 absolute_key = canonical_absolute_path_key(
-                    join_root_relative(
+                    join_root_relative_exact(
                         root_path,
-                        identity.canonical_path,
+                        relative_path,
                     )
                 )
                 row["_registration_absolute_identity_key"] = absolute_key
@@ -2505,17 +2514,14 @@ class ControlledFileRegistrationService:
         root_defaults: dict[str, Any],
         resolved_root_name: str,
     ) -> dict[str, Any]:
-        relative_identity = canonicalize_relative_path(
-            str(row.get("relative_path") or "")
-        )
-        relative_path = relative_identity.canonical_path
-        relative_windows = PureWindowsPath(relative_path.replace("/", "\\"))
+        relative_path = str(row.get("relative_path") or "")
+        relative_windows = PureWindowsPath(relative_path)
         parent_folder = str(relative_windows.parent)
         if parent_folder in {".", ""}:
             parent_folder = resolved_root_name
         top_folder = str(relative_windows.parts[0]) if len(relative_windows.parts) > 1 else "_root"
         absolute_path = str(
-            join_root_relative(root_path, relative_identity.canonical_path)
+            join_root_relative_exact(root_path, relative_path)
         )
         now = _utc_now()
         return {

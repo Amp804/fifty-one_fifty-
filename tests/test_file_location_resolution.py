@@ -834,7 +834,7 @@ class LegacyPathReadBoundaryGuardTests(unittest.TestCase):
 
         writer_source = (repo / "src/library_manager/db/controlled_writer.py").read_text(encoding="utf-8")
         self.assertIn(
-            "join_root_relative(root_real, stored_relative.canonical_path)",
+            "join_root_relative_exact(root_real, stored_relative.filesystem_path)",
             writer_source,
         )
         self.assertNotIn('current_path = Path(str(payload.get("hashed_path")', writer_source)
