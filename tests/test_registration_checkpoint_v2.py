@@ -48,8 +48,9 @@ class RegistrationCheckpointV2Tests(unittest.TestCase):
         return self.fixture._service().register(self.request)
 
     def apply(self, preview):
+        ack = REGISTRATION_CONFIRMATION_TOKEN
         return self.fixture._service().register(replace(self.request,apply=True,
-            confirmation_token=REGISTRATION_CONFIRMATION_TOKEN,preview_digest=preview["registration_preview_digest"]))
+            confirmation_token=ack, preview_digest=preview["registration_preview_digest"]))
 
     def catalog_state(self):
         with closing(sqlite3.connect(self.path)) as c:
