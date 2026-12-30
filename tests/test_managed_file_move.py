@@ -265,6 +265,124 @@ class ManagedFileMoveTests(unittest.TestCase):
         self.assertEqual(result["status"], "preview", result)
         return result
 
+    def _production_v2(self, **kwargs):
+        from library_manager import guarded_operation_checkpoint_v2 as v2
+        from library_manager.file_location_generation import install_file_location_namespace_generation_in_transaction
+        from library_manager.production_move_v2 import ProductionV2MoveExecutor
+
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            v2.migrate_guarded_operation_checkpoint_v1_to_v2(
+                conn, acknowledgement="MIGRATE_GUARDED_CHECKPOINT_V1_TO_V2_WITH_VERIFIED_BACKUP"
+            )
+            conn.execute("BEGIN IMMEDIATE")
+            install_file_location_namespace_generation_in_transaction(
+                conn, installed_at="2026-12-19T00:00:00.000Z", checkpoint_version=2
+            )
+            conn.commit()
+        config = json.loads(self.config.read_text(encoding="utf-8"))
+        config["database"]["production_path"] = str(self.db)
+        self.config.write_text(json.dumps(config), encoding="utf-8")
+        patch = mock.patch.dict(os.environ, {"LIBRARY_MANAGER_CONFIG": str(self.config)})
+        patch.start()
+        self.addCleanup(patch.stop)
+        backup = tempfile.TemporaryDirectory(dir=self.base.parent)
+        self.addCleanup(backup.cleanup)
+        directory = Path(backup.name)
+        executor = ProductionV2MoveExecutor(directory, **kwargs)
+        result = executor.preview(self._request(profile="production"))
+        self.assertEqual(result["status"], "preview", result)
+        apply = self._request(profile="production", apply=True, preview_digest=result["preview_digest"],
+                              acknowledgement=MOVE_ACKNOWLEDGEMENT)
+        return executor, apply, directory
+
+    def test_production_v2_verified_backup_and_location_move(self):
+        executor, request, directory = self._production_v2()
+        result = executor.apply(request)
+        self.assertEqual(result["status"], "complete", result)
+        self.assertTrue(result["backup"]["postpublication_verified"])
+        self.assertFalse(self.source.exists())
+        destination = self.destination_root / "people" / "example" / "image.jpg"
+        self.assertEqual(destination.read_bytes(), b"fixture-image-content")
+        for db, expected in ((self.db, destination), (directory / result["backup"]["name"], self.source)):
+            with closing(sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
+                self.assertEqual(conn.execute("SELECT file_id,path FROM files").fetchone(), (1, str(expected)))
+                self.assertEqual(conn.execute("SELECT file_id,asset_id FROM asset_identities").fetchone(), (1, self.asset_id))
+                self.assertEqual(conn.execute("SELECT file_id FROM fixture_model_outputs").fetchone(), (1,))
+
+    def test_production_v2_stale_generation(self):
+        executor, request, directory = self._production_v2()
+        self._set_stored_path(str(self.source.with_name("different.jpg")))
+        result = executor.apply(request)
+        self.assertEqual(result["failure_classification"], "stale_preview", result)
+        self.assertTrue(self.source.exists())
+        self.assertEqual(list(directory.iterdir()), [])
+
+    def test_production_v2_destination_conflict(self):
+        executor, request, directory = self._production_v2()
+        destination = self.destination_root / "people" / "example" / "image.jpg"
+        destination.write_bytes(b"other file")
+        result = executor.apply(request)
+        self.assertEqual(result["failure_classification"], "destination_exists", result)
+        self.assertEqual(destination.read_bytes(), b"other file")
+        self.assertTrue(self.source.exists())
+        self.assertEqual(list(directory.iterdir()), [])
+
+    def test_production_v2_recovers_after_rename_before_database_commit(self):
+        from dataclasses import replace
+        from library_manager.guarded_operation_checkpoint_v2 import GuardedEffectConnection
+        from library_manager.production_move_v2 import ProductionV2MoveExecutor
+
+        second = self._add_registered_file(2, self.source_root, "source_db", r"incoming\second.jpg", b"second file")
+        manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+        manifest["moves"].append(
+            {"file_id": 2, "destination_root_id": "decided_good",
+             "destination_relative_path": r"people\example\second.jpg"}
+        )
+        self.manifest.write_text(json.dumps(manifest), encoding="utf-8")
+
+        execute = GuardedEffectConnection.execute
+
+        def fail_database_update(connection, sql, parameters=()):
+            if sql.startswith("UPDATE main.files SET path=") and not second.exists():
+                raise sqlite3.OperationalError("simulated catalog update failure after second rename")
+            return execute(connection, sql, parameters)
+
+        executor, request, directory = self._production_v2()
+        with mock.patch.object(GuardedEffectConnection, "execute", fail_database_update):
+            blocked = executor.apply(request)
+        self.assertEqual(blocked["head_checkpoint_type"], "prepared", blocked)
+        self.assertEqual(blocked["files_moved"], 1)
+        self.assertFalse(self.source.exists())
+        self.assertFalse(second.exists())
+        self.assertTrue(blocked["backup_created"])
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(conn.execute("SELECT path FROM files WHERE file_id=2").fetchone(), (str(second),))
+        resume = replace(request, apply=False, resume=True, operation_id=blocked["operation_id"])
+        resumed = ProductionV2MoveExecutor(directory).resume(resume)
+        self.assertEqual(resumed["status"], "complete", resumed)
+        self.assertEqual(resumed["files_moved"], 2)
+        self.assertEqual(resumed["backup"]["backup_name"], blocked["backup"]["name"])
+        self.assertEqual(len(list(directory.glob("*.sqlite"))), 1)
+
+    def test_production_v2_blocks_recovery_if_backup_changes(self):
+        from dataclasses import replace
+        from library_manager.production_move_v2 import ProductionV2MoveExecutor
+
+        def interrupt(source, destination):
+            raise OSError("simulated post-rename interruption")
+
+        executor, request, directory = self._production_v2(physical_rename_completed_hook=interrupt)
+        blocked = executor.apply(request)
+        self.assertEqual(blocked["head_checkpoint_type"], "prepared", blocked)
+        with (directory / blocked["backup"]["name"]).open("ab") as backup:
+            backup.write(b"changed backup")
+        resume = replace(request, apply=False, resume=True, operation_id=blocked["operation_id"])
+        result = ProductionV2MoveExecutor(directory).resume(resume)
+        self.assertEqual(result["failure_classification"], "recovery_backup_unverified", result)
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(conn.execute("SELECT path FROM files").fetchone(), (str(self.source),))
+
     def test_preview_is_zero_mutation_and_binds_authoritative_identity(self) -> None:
         before = self.db.read_bytes()
         result = self._preview()

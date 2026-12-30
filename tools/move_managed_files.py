@@ -10,6 +10,7 @@ from library_manager.managed_file_move import (
     ManagedFileMoveExecutor,
     ManagedFileMoveRequest,
 )
+from library_manager.production_move_v2 import ProductionV2MoveExecutor
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -18,6 +19,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--manifest", required=True, type=Path)
     parser.add_argument("--config", type=Path)
     parser.add_argument("--profile", default="fixture")
+    parser.add_argument("--v2-backup-directory", type=Path,
+                        help="Use the production v2 mover and store a verified backup in this existing directory.")
     parser.add_argument("--requested-by", required=True)
     parser.add_argument("--reason", required=True)
     parser.add_argument("--timeout-seconds", type=int, default=3_600)
@@ -45,7 +48,8 @@ def main(argv: list[str] | None = None) -> int:
         timeout_seconds=args.timeout_seconds,
         profile=args.profile,
     )
-    executor = ManagedFileMoveExecutor()
+    executor = (ProductionV2MoveExecutor(args.v2_backup_directory)
+                if args.v2_backup_directory is not None else ManagedFileMoveExecutor())
     result = executor.resume(request) if args.resume else executor.apply(request) if args.apply else executor.preview(request)
     print(json.dumps(result, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
     return 0 if result["status"] in {"preview", "complete", "already_complete"} else 2

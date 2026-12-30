@@ -1323,11 +1323,15 @@ class ManagedFileMoveExecutor:
             for binding in bindings
         )
 
+    def _check_operation_state(self, conn: Any, operation_id: str) -> None:
+        """Additional checks under the same writer lock as a move or completion."""
+
     def _apply_database_location(self, conn: sqlite3.Connection, operation_id: str, batch: int, move: Mapping[str, Any], *, deadline: float) -> int:
         payload = encode_prepared_move(move)
         effect_hash = move_effect_sha256(move)
         physical = {"moved": 0}
         def effect(effect_conn: Any) -> int:
+            self._check_operation_state(effect_conn, operation_id)
             if self._database_state(effect_conn, move) != "source":
                 raise ManagedFileMoveError("recovery_database_location_mismatch")
             if self._destination_conflicts(
@@ -1428,6 +1432,7 @@ class ManagedFileMoveExecutor:
                 if head == "committed" and batch == expected:
                     def terminal(read_conn: Any) -> bool:
                         try:
+                            self._check_operation_state(read_conn, operation_id)
                             if _database_fact_digests(read_conn) != descriptor["database_facts"]:
                                 return False
                             self._validate_prepared_root_bindings(

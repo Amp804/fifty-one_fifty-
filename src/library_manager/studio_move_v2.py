@@ -1,4 +1,4 @@
-"""Studio fixture-only v2 checkpoint/verified backup composition."""
+"""Shared v2 checkpoint validation, verified backup and recovery."""
 from __future__ import annotations
 
 from contextlib import closing
@@ -42,16 +42,16 @@ def v2_guards(conn):
     return {"database_identity": checkpoint["database_identity_sha256"], "generation": generation["generation"]}
 
 
-def backup_engine(config):
+def backup_engine(config, policy=BACKUP_POLICY):
     def classify(source, parent):
         facts = _backup_destination_classification(source, parent, config)
         facts["destination_policy"] = {
-            "temporary_prefix": BACKUP_POLICY.temporary_prefix,
-            "final_prefix": BACKUP_POLICY.published_prefix, "suffix": BACKUP_POLICY.published_suffix,
+            "temporary_prefix": policy.temporary_prefix,
+            "final_prefix": policy.published_prefix, "suffix": policy.published_suffix,
             "must_not_preexist": True, "same_directory_no_overwrite_publication": True,
         }
         return facts
-    return VerifiedSQLiteBackup(policy=BACKUP_POLICY, destination_classifier=classify)
+    return VerifiedSQLiteBackup(policy=policy, destination_classifier=classify)
 
 
 def _deadline(deadline):
@@ -88,11 +88,11 @@ def _active(conn):
 
 
 def initialize_v2(conn, request, descriptor, config, directory, *, scope, operation_id,
-                  authorized, precondition, deadline):
+                  authorized, precondition, deadline, policy=BACKUP_POLICY):
     """One verified pre-operation backup, complete before the writer lock."""
     source = Path(request.database_path)
     preview = descriptor["v2_backup_authorization"]
-    engine = backup_engine(config)
+    engine = backup_engine(config, policy)
     try:
         if engine.validate_destination(source, directory, deadline=deadline) != preview["parent"]:
             raise ManagedFileMoveError("backup_destination_changed")
@@ -140,7 +140,7 @@ def initialize_v2(conn, request, descriptor, config, directory, *, scope, operat
         raise ManagedFileMoveError(exc.classification) from exc
 
 
-def verify_resume(conn, request, authorized, directory, deadline):
+def verify_resume(conn, request, authorized, directory, deadline, policy=BACKUP_POLICY):
     operation = v2.inspect_guarded_operation(conn, request.operation_id, deadline=deadline)
     if (operation["operation_kind"] != MOVE_OPERATION_KIND or operation["descriptor_sha256"] != authorized
             or not operation["chain_valid"] or operation["lifecycle"] not in {"active", "complete"}):
@@ -149,7 +149,7 @@ def verify_resume(conn, request, authorized, directory, deadline):
         receipt = json.loads(operation["provenance"])
         name = receipt["backup_name"]
         if (set(receipt) != {"backup_name", "sha256", "generation"} or Path(name).name != name
-                or not name.startswith(BACKUP_POLICY.published_prefix) or not name.endswith(".sqlite")
+                or not name.startswith(policy.published_prefix) or not name.endswith(policy.published_suffix)
                 or type(receipt["generation"]) is not int):
             raise ValueError("invalid receipt")
         path = directory / name
@@ -165,8 +165,14 @@ def verify_resume(conn, request, authorized, directory, deadline):
             raise ValueError("changed backup")
     except (OSError, ValueError, TypeError, KeyError) as exc:
         raise ManagedFileMoveError("recovery_backup_unverified") from exc
-    applied = conn.execute("SELECT count(*) FROM main.guarded_operation_checkpoints WHERE operation_id=? AND checkpoint_type='mapping_applied'", (request.operation_id,)).fetchone()[0]
-    if (v2_guards(conn)["generation"] != receipt["generation"] + applied
-            or any(oid != request.operation_id for oid in _active(conn))):
-        raise ManagedFileMoveError("v2_recovery_generation_or_operation_changed")
+    v2_guards(conn)
+    check_operation_generation(conn, request.operation_id, receipt["generation"])
     return operation, receipt
+
+
+def check_operation_generation(conn, operation_id, original_generation):
+    applied = conn.execute("SELECT count(*) FROM main.guarded_operation_checkpoints WHERE operation_id=? AND checkpoint_type='mapping_applied'", (operation_id,)).fetchone()[0]
+    generation = conn.execute("SELECT generation FROM main.file_location_namespace_state WHERE singleton=1").fetchone()
+    if (generation is None or generation[0] != original_generation + applied
+            or any(oid != operation_id for oid in _active(conn))):
+        raise ManagedFileMoveError("v2_recovery_generation_or_operation_changed")
