@@ -190,6 +190,23 @@ reconstruct in-progress entries.
 Production use requires a new production preview and separately authorized apply.
 Fixture tests and branch publication do not authorize a production move.
 
+For a production catalog with checkpoint schema v2, use `--profile production`
+and pass `--v2-backup-directory <existing-directory>` in the preview, apply and
+resume commands. The backup directory must be outside the repository, configured
+media roots and source catalog directory. The production v2 path requires the
+exact v2 checkpoint, location generation and asset identity schemas. It uses the
+same no-replace, same-volume move protocol as the v1 CLI.
+
+The verified SQLite backup is published before any move checkpoint. Its name,
+SHA-256 and starting location generation are recorded in the operation. The
+preview binds the backup directory and starting generation. Resume checks the
+backup digest and rolls the original authorization forward through the recorded
+checkpoints. Use the same operation ID, manifest, preview digest, backup
+directory, config and provenance. Stop on an unexplained path, identity,
+generation or backup mismatch. A catalog backup does not undo filesystem
+renames. Recovery normally completes the existing operation using its prepared
+records and the verified source or destination file.
+
 A future pilot should select one low-risk registered regular file, pre-create and
 review its destination parent, run and archive a fresh preview, separately approve
 apply, then verify the destination identity/content, missing source, unchanged
