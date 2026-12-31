@@ -48,6 +48,19 @@ class GalleryDropdownTests(unittest.TestCase):
                 server.should_exit = True
                 thread.join(10)
 
+    def test_process_person_preview(self):
+        self.require_browser()
+        from tests.test_ingestion_registration import IngestionRegistrationTests
+        fixture = IngestionRegistrationTests()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        photos = fixture.root / "photos"
+        photos.mkdir()
+        for i in range(25):
+            Image.new("RGB", (20, 20), (i, 0, 0)).save(photos / f"test-{i}.png")
+        (photos / "hold.mp4").write_bytes(b"video")
+        self.run_browser(fixture.config_path, "--person-preview", {"STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS": "0"})
+
     def test_gallery_dropdown(self):
         self.require_browser()
         with tempfile.TemporaryDirectory() as temp:

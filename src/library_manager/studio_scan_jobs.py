@@ -6,7 +6,7 @@ from pathlib import Path
 import logging
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 
 from library_manager.config import AppConfig
@@ -56,6 +56,7 @@ class ScanJob:
     classifications: dict[str, list[int]] = field(default_factory=dict)
     catalog: dict[str, Any] | None = None
     error: str | None = None
+    validate_page: Callable[[], None] | None = None
     cancel: threading.Event = field(default_factory=threading.Event)
     started: float = field(default_factory=time.monotonic)
     finished: float | None = None
@@ -74,6 +75,10 @@ class ScanJob:
         }
 
 
+class ScanInterrupted(Exception):
+    """Expected cancellation or a safe, user-facing preview limit."""
+
+
 class ScanJobRegistry:
     """Keep at most two jobs, one running, with immutable completed results."""
 
@@ -82,7 +87,7 @@ class ScanJobRegistry:
         self._jobs: dict[str, ScanJob] = {}
 
     def start(self, profile: str, config: AppConfig, db_path: Path, root_id: str | None,
-              folder: str, recursive: bool) -> dict[str, Any]:
+              folder: str, recursive: bool, *, worker: Callable | None = None) -> dict[str, Any]:
         with self._lock:
             if any(job.status not in TERMINAL for job in self._jobs.values()):
                 raise RuntimeError("A library scan is already running. Cancel it or wait for completion.")
@@ -90,10 +95,10 @@ class ScanJobRegistry:
                 del self._jobs[next(iter(self._jobs))]
             job = ScanJob(uuid4().hex, profile, config, db_path, root_id, folder, recursive)
             self._jobs[job.scan_id] = job
-            threading.Thread(target=self._run, args=(job,), daemon=True, name="studio-library-scan").start()
+            threading.Thread(target=self._run, args=(job, worker), daemon=True, name="studio-library-scan").start()
             return job.public()
 
-    def _run(self, job: ScanJob) -> None:
+    def _run(self, job: ScanJob, worker: Callable | None = None) -> None:
         def progress(update: dict[str, Any]) -> None:
             with self._lock:
                 job.progress = dict(update)
@@ -103,7 +108,7 @@ class ScanJobRegistry:
         try:
             db = ReadOnlySQLite(job.db_path, query_timeout_ms=120_000)
             before = catalog_state(db)
-            scan = LibraryScanner(db, job.config).scan(
+            scan = worker(db, job.cancel.is_set, progress) if worker else LibraryScanner(db, job.config).scan(
                 job.root_id, job.folder, job.recursive, cancelled=job.cancel.is_set, progress=progress,
             )
             after = catalog_state(db)
@@ -112,11 +117,14 @@ class ScanJobRegistry:
             classes: dict[str, list[int]] = {}
             for index, row in enumerate(rows):
                 classes.setdefault(row["classification"], []).append(index)
+                if row.get("duplicate"):
+                    classes.setdefault("duplicate", []).append(index)
             with self._lock:
                 job.summary = summary
                 job.results = rows
                 job.classifications = classes
                 job.catalog = after
+                job.validate_page = scan.get("validate_page")
                 if job.cancel.is_set() or summary.get("cancelled") or scan.get("cancelled"):
                     job.status = "cancelled"
                 elif before != after:
@@ -126,6 +134,10 @@ class ScanJobRegistry:
                     job.status = "partial"
                 else:
                     job.status = "complete"
+        except ScanInterrupted as exc:
+            with self._lock:
+                job.status = "cancelled" if job.cancel.is_set() else "partial"
+                job.error = str(exc)
         except Exception:
             LOGGER.exception("Studio library scan failed")
             with self._lock:
@@ -158,6 +170,12 @@ class ScanJobRegistry:
             job = self._get(scan_id, profile)
             if job.status not in TERMINAL:
                 raise RuntimeError("Scan results are available after scanning finishes.")
+            if job.validate_page and (job.error or job.status == "cancelled"):
+                raise RuntimeError("This preview is incomplete. Refresh the selection.")
+        # Rechecking local evidence can be slow. Never hold the registry lock for I/O.
+        if job.validate_page:
+            job.validate_page()
+        with self._lock:
             indices = (job.classifications.get(classification, []) if classification
                        else range(len(job.results)))
             return {

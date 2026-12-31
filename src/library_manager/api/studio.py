@@ -29,6 +29,7 @@ from .studio_saved_searches import router as saved_search_router
 from .studio_people import router as people_edit_router
 from .studio_people_associations import router as people_association_router
 from .studio_scans import router as library_scan_router
+from .studio_person_preview import router as person_preview_router
 from .studio_file_operations import router as file_operations_router
 from library_manager import studio_search as search, studio_inference as inference
 from starlette.concurrency import run_in_threadpool
@@ -52,6 +53,7 @@ router.include_router(saved_search_router)
 router.include_router(people_edit_router)
 router.include_router(people_association_router)
 router.include_router(library_scan_router)
+router.include_router(person_preview_router)
 router.include_router(file_operations_router)
 STATIC = Path(__file__).resolve().parents[1] / 'studio_web'
 Profile = Literal['production', 'fixture', 'organization']
@@ -95,7 +97,7 @@ def index():
 
 
 @router.get('/assets/{name}', include_in_schema=False)
-def asset(name: Literal['studio.css', 'studio.js', 'studio_drafts.js','studio_search.js','countries.js','studio_scans.js','studio_moves.js','studio_people_editor.js','studio_people_assign.js','studio_people_attributes.js','studio_attribute_filters.js','studio_saved_searches.js','studio_backup.js','studio_attribute_manager.js']):
+def asset(name: Literal['studio.css', 'studio.js', 'studio_drafts.js','studio_search.js','countries.js','studio_scans.js','studio_person_preview.js','studio_moves.js','studio_people_editor.js','studio_people_assign.js','studio_people_attributes.js','studio_attribute_filters.js','studio_saved_searches.js','studio_backup.js','studio_attribute_manager.js']):
     return FileResponse(STATIC / name, headers=HEADERS)
 
 

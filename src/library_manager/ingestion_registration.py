@@ -197,13 +197,21 @@ class ControlledFileRegistrationService:
         config: AppConfig | None = None,
         *,
         clock: Callable[[], float] = perf_counter,
+        entry_guard: Callable[[Path, os.stat_result | None], None] | None = None,
     ):
         self.db = db
         self.config = config or load_config()
         self._clock = clock
+        self._entry_guard = entry_guard
         self._cached_schema_guard: dict[str, Any] | None = None
 
-    def register(self, request: IngestionRegistrationRequest) -> dict[str, Any]:
+    def register(
+        self, request: IngestionRegistrationRequest, *,
+        preview_rows: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Optional in-process dry-run evidence stays outside sampled API responses."""
+        if request.apply and (preview_rows is not None or self._entry_guard is not None):
+            raise ValueError("Preview evidence hooks are read-only.")
         started = self._clock()
         normalized = request.normalized()
         apply_requested = bool(normalized.apply)
@@ -631,6 +639,8 @@ class ControlledFileRegistrationService:
                 )
 
         if not apply_requested:
+            if preview_rows is not None:
+                preview_rows.extend(retained_rows)
             return self._result_payload(
                 request=normalized,
                 operation_id=operation_id,
@@ -1644,6 +1654,7 @@ class ControlledFileRegistrationService:
             config=self.config,
             clock=self._clock,
         )
+        preflight_service.entry_guard = self._entry_guard
         previous_deadline = self.db.operation_deadline
         if deadline is not None:
             remaining = max(0.0, deadline - self._clock())

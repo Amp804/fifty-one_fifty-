@@ -25,6 +25,44 @@ async function fixturePage(browser, width, scale) {
   return {page, errors};
 }
 
+async function checkPersonPreview(browser, width) {
+  const {page, errors} = await fixturePage(browser, width, 1);
+  await page.goto(base + '/studio?profile=fixture');
+  const loc = selector => page.locator(selector);
+  await loc('#library-management-toggle').click();
+  await loc('#person-preview summary').focus();
+  await page.keyboard.press('Enter');
+  await loc('#pp-name').fill('Sample');
+  await loc('#pp-sources input').fill('photos');
+  await loc('#pp-mode').selectOption('move');
+  assert.equal(await loc('#pp-target input').inputValue(), 'Sample');
+  await loc('#pp-target input').fill('Archive');
+  await loc('#pp-name').fill('Edited');
+  assert.equal(await loc('#pp-target input').inputValue(), 'Archive');
+  await loc('#pp-add').click();
+  assert.equal(await loc('#pp-sources input').count(), 2);
+  await loc('#pp-sources button').last().click();
+  await loc('#pp-mode').selectOption('here');
+  await loc('#pp-start').focus();
+  await page.keyboard.press('Enter');
+  await loc('#pp-items article').first().waitFor({timeout:20000});
+  assert.equal(await loc('#pp-title').innerText(), 'Edited · 26 files');
+  assert.equal(await loc('#pp-items article').count(), 24);
+  await loc('#pp-next').click();
+  await page.waitForFunction(() => document.querySelectorAll('#pp-items article').length === 2);
+  await loc('#pp-counts button').filter({hasText:'Deferred'}).click();
+  await page.waitForFunction(() => document.querySelectorAll('#pp-items article').length === 1);
+  assert.match(await loc('#pp-items').innerText(), /hold\.mp4/);
+  assert.ok(await loc('#library-management').evaluate(panel => panel.scrollWidth <= panel.clientWidth + 1));
+  await loc('#pp-name').fill('Changed');
+  assert.ok(await loc('#pp-review').isHidden());
+  await page.keyboard.press('Escape');
+  assert.ok(await loc('#library-management').isHidden());
+  assert.ok(await loc('#q').isVisible());
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
 async function checkGallery(browser, width, scale) {
   const {page, errors} = await fixturePage(browser, width, scale);
   // Upgrade from a browser profile that had collapsed the old toolbar.
@@ -454,7 +492,9 @@ async function checkManagedFiles(browser, width) {
   assert.equal(await loc('#managed-scope').innerText(),'2 files selected for review');
   assert.ok(await loc('#search-dropdown').isHidden());
   assert.equal(Math.round((await filters.boundingBox()).y),Math.round(position.y));
-  assert.equal(await loc('#managed-root option[value=unavailable]').isDisabled(),true);
+  // Check the option itself. Some Playwright versions report its enabled parent select.
+  assert.ok(await loc('#managed-root option[value=unavailable]').evaluate(
+    option => option.disabled && option.matches(':disabled')));
   await loc('#managed-root').selectOption('fixture-destination');
   await loc('#managed-folder').fill('new');
   await loc('#managed-create').check();
@@ -622,6 +662,10 @@ async function checkLiveManagedFiles(browser) {
   const browser = await chromium.launch({ executablePath: process.env.STUDIO_TEST_CHROMIUM, headless: true });
   try {
     if (process.argv.includes('--live-managed')) { await checkLiveManagedFiles(browser); return; }
+    if (process.argv.includes('--person-preview')) {
+      for (const width of [1280, 390]) await checkPersonPreview(browser, width);
+      return;
+    }
     await checkGallery(browser, 1280, 1);
     await checkGallery(browser, 390, 1.5);
     await checkLibraryManagement(browser, 1280);
