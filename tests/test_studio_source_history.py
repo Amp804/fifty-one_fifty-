@@ -115,7 +115,6 @@ class SourceHistoryTests(unittest.TestCase):
         self.assertEqual(self.client.get("/studio/files/11000/source-history?profile=fixture&limit=49").status_code, 422)
 
     def test_consolidated_pending_files_keep_original_group_after_registration(self):
-        import hashlib
         from unittest.mock import patch
         from library_manager.config import load_config
         from library_manager.db.controlled_writer import ControlledSQLiteWriter
@@ -144,23 +143,232 @@ class SourceHistoryTests(unittest.TestCase):
             result = fixture.library._register_preview_bound(IngestionRegistrationRequest(
                 profile="fixture", root_id="ingest_root", folder="reviewed", compute_hashes=True,
                 apply=True, confirmation_token=confirmation, operation_id="synthetic-history",
+                source_history_job_id="consolidate",
                 requested_by="tester", reason="Verify preserved inventory on disposable files."))
         self.assertEqual(result["inserted_count"], 2, result)
-        ids = []
+        self.assertEqual(result["source_history"]["committed_links"], 2)
+        self.assertEqual(result["source_history"]["mode"], "reconcile")
         with closing(sqlite3.connect(self.db)) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            for key, item in enumerate(items, 1):
-                fid, uid = conn.execute(
-                    "SELECT file_id,asset_id FROM files JOIN asset_identities USING(file_id) "
-                    "WHERE root_name=? AND relative_path=?", ("ingest_root", item.target_relative_path)).fetchone()
-                digest = hashlib.sha256((fixture.root / item.target_relative_path).read_bytes()).hexdigest()
-                bind_registered_item(conn, "consolidate", key, file_id=fid, asset_id=uid,
-                                     database_root_name="ingest_root", verified_sha256=digest,
-                                     registered_relative_path=item.target_relative_path)
-                ids.append(fid)
-            conn.commit()
+            ids = [r[0] for r in conn.execute(
+                "SELECT l.file_id FROM source_links l JOIN source_items i ON i.id=l.item_id ORDER BY i.item_key")]
+            self.assertEqual(len(ids), 2)
+            self.assertEqual(conn.execute("SELECT count(*) FROM source_inventories").fetchone()[0], 1)
         history = self.history(ids[0])
         self.assertEqual(history["origin"]["relative_path"], items[0].relative_path)
         self.assertEqual(history["items"][0]["relative_path"], items[1].relative_path)
         self.assertEqual(history["items"][0]["current_relative_path"], items[1].target_relative_path)
         self.assertEqual(history["items"][0]["file_id"], ids[1])
+
+    def install_history(self):
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            install_fixture_schema(conn)
+            conn.commit()
+
+    def register(self, **overrides):
+        import os
+        from unittest.mock import patch
+        from library_manager.db.controlled_writer import ControlledSQLiteWriter
+        from fastapi.testclient import TestClient
+        from library_manager.api.writer_app import ACKNOWLEDGEMENT_ENV_VAR, ACKNOWLEDGEMENT_VALUE, create_app
+
+        body = dict(root_id="ingest_root", folder="batch", compute_hashes=True, operation_id="source-apply",
+                    requested_by="fixture", reason="Test guarded source preservation", sample_limit=1)
+        body.update(overrides)
+        if body.get("apply"):
+            body["confirmation_token"] = self.preview.library.tok
+        with patch.dict(os.environ, {ACKNOWLEDGEMENT_ENV_VAR: ACKNOWLEDGEMENT_VALUE}), patch(
+            "library_manager.ingestion_registration.ControlledSQLiteWriter", ControlledSQLiteWriter
+        ):
+            with TestClient(create_app()) as writer:
+                response = writer.post("/ingestion/register?profile=fixture", json=body)
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()["data"]
+
+    def test_atomic_capture_existing_new_and_deferred(self):
+        self.install_history()
+        self.preview.add("batch/first.jpg", b"front")
+        self.preview.add("batch/second.jpg", b"back")
+        self.preview.add("batch/third.jpg", b"side")
+        self.preview.library._write_bytes("batch/hold.mp4", b"video")
+        self.preview.seed(["batch/first.jpg"], 11000)
+        before = self.preview.snapshot()
+        review = self.register()
+        self.assertEqual(review["source_history"]["planned_links"], 2, review["blocked_reasons"])
+        self.assertEqual(self.preview.snapshot(), before)
+        result = self.register(apply=True, preview_digest=review["registration_preview_digest"])
+        self.assertEqual(result["inserted_count"], 2, result["blocked_reasons"])
+        self.assertEqual(result["source_history"]["committed_links"], 2)
+        self.assertEqual(result["query_counts"]["transaction_insert"], 12)
+        history = self.history(11000)
+        self.assertEqual(len(history["items"]), 3)
+        self.assertEqual(sorted(i["status"] for i in history["items"]), ["available", "available", "unregistered"])
+        self.assertEqual({i["file_id"] for i in history["items"] if i["file_id"]}, set(result["inserted_file_ids"]))
+        repeat = self.register()
+        retry = self.register(apply=True, preview_digest=repeat["registration_preview_digest"])
+        self.assertTrue(retry["applied_noop"])
+        self.assertFalse(retry["database_written"])
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM source_inventories").fetchone()[0], 1)
+
+    def test_partial_link_failure_rolls_back_entire_registration(self):
+        from unittest.mock import patch
+
+        self.install_history()
+        for index in (1, 2):
+            self.preview.add(f"batch/new{index}.jpg", str(index).encode())
+        review = self.register()
+        tables = ("files", "asset_identities", "source_items", "source_inventories", "source_links")
+
+        def counts():
+            with closing(sqlite3.connect(self.db)) as conn:
+                return [conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in tables]
+
+        before = counts()
+        calls = []
+
+        def fail_second(*args, **kwargs):
+            calls.append(kwargs["file_id"])
+            if len(calls) == 2:
+                raise ValueError("Synthetic link failure")
+            return bind_registered_item(*args, **kwargs)
+
+        with patch("library_manager.source_history.bind_registered_item", side_effect=fail_second):
+            result = self.register(apply=True, preview_digest=review["registration_preview_digest"])
+        self.assertEqual(len(calls), 2, result["blocked_reasons"])
+        self.assertEqual(result["status"], "blocked")
+        self.assertFalse(result["database_written"])
+        self.assertTrue(result["write_transaction_executed"])
+        self.assertTrue(result["rollback_proven"])
+        self.assertEqual(result["source_history"]["committed_links"], 0)
+        self.assertEqual(counts(), before)
+        retry = self.register()
+        result = self.register(apply=True, preview_digest=retry["registration_preview_digest"])
+        self.assertEqual(result["source_history"]["committed_links"], 2)
+
+    def test_explicit_job_and_schema_guards(self):
+        self.preview.add("batch/new.jpg", b"front")
+        missing = self.register(source_history_job_id="missing")
+        self.assertEqual(missing["status"], "blocked")
+        self.assertIn("not installed", str(missing["blocked_reasons"]))
+        self.install_history()
+        self.assertEqual(self.register(compute_hashes=False)["status"], "blocked")
+        self.assertEqual(self.register(source_history_job_id="missing")["status"], "blocked")
+        review = self.register()
+        switched = self.register(apply=True, preview_digest=review["registration_preview_digest"],
+                                 source_history_job_id="missing")
+        self.assertFalse(switched["database_written"])
+        self.assertFalse(switched["preview_digest_valid"])
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.execute("CREATE TRIGGER alter_history AFTER INSERT ON source_links BEGIN SELECT 1; END")
+        self.assertEqual(self.register()["status"], "blocked")
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.execute("DROP TRIGGER alter_history")
+            conn.execute("DROP TABLE source_links")
+        self.assertEqual(self.register()["status"], "blocked")
+
+    def test_pending_source_requires_exact_job_target_and_content(self):
+        from hashlib import sha256
+
+        self.install_history()
+        target = self.preview.add("batch/new.jpg", b"front")
+        item = SourceItem("ingest_root", r"incoming\old.jpg", target.stat().st_size,
+                          target.stat().st_mtime_ns, sha256(target.read_bytes()).hexdigest(),
+                          target_root_id="ingest_root", target_relative_path=r"batch\new.jpg")
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            capture(conn, "old-folder", [item], root_names=self.roots)
+            capture(conn, "different-job", [replace(item, relative_path=r"other\old.jpg")], root_names=self.roots)
+            conn.commit()
+        self.assertEqual(self.register()["status"], "blocked")
+        review = self.register(source_history_job_id="old-folder")
+        self.assertEqual(review["source_history"]["mode"], "reconcile")
+        switched = self.register(source_history_job_id="different-job", apply=True,
+                                 preview_digest=review["registration_preview_digest"])
+        self.assertFalse(switched["preview_digest_valid"])
+        self.assertFalse(switched["database_written"])
+        target.write_bytes(b"X" * item.size_bytes)
+        self.assertEqual(self.register(source_history_job_id="old-folder")["status"], "blocked")
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM source_links").fetchone()[0], 0)
+
+    def test_companion_change_after_link_rolls_back_capture(self):
+        from unittest.mock import patch
+
+        self.install_history()
+        companion = self.preview.add("batch/existing.jpg", b"existing")
+        self.preview.seed(["batch/existing.jpg"], 11000)
+        self.preview.add("batch/new.jpg", b"new")
+        review = self.register()
+
+        def change(*args, **kwargs):
+            bind_registered_item(*args, **kwargs)
+            companion.write_bytes(b"changed after preview")
+
+        with patch("library_manager.source_history.bind_registered_item", side_effect=change):
+            applied = self.register(apply=True, preview_digest=review["registration_preview_digest"])
+        self.assertEqual(applied["status"], "blocked")
+        self.assertIn("companion changed", str(applied["blocked_reasons"]))
+        self.assertFalse(applied["database_written"])
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM source_items").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT count(*) FROM files WHERE filename='new.jpg'").fetchone()[0], 0)
+
+    def test_staged_cli_review_and_failed_reconciliation_preserve_pending_item(self):
+        from contextlib import redirect_stdout
+        import hashlib
+        import io
+        import json
+        from unittest.mock import patch
+        from tools.register_ingestion import main
+
+        self.install_history()
+        target = self.preview.add("batch/new.jpg", b"test")
+        item = SourceItem("ingest_root", r"incoming\alias.jpg", target.stat().st_size,
+                          target.stat().st_mtime_ns, hashlib.sha256(target.read_bytes()).hexdigest(),
+                          target_root_id="ingest_root", target_relative_path=r"batch\new.jpg")
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            capture(conn, "staged", [item], root_names=self.roots)
+            conn.commit()
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = main(["--profile", "fixture", "--root-id", "ingest_root", "--folder", "batch",
+                         "--compute-hashes", "--summary", "--source-history-job-id", "staged",
+                         "--operation-id", "source-apply", "--requested-by", "fixture", "--sample-limit", "1",
+                         "--reason", "Test guarded source preservation"])
+        self.assertEqual(code, 0, output.getvalue())
+        review = json.loads(output.getvalue())
+        self.assertEqual(review["source_history"]["job_id"], "staged")
+        with patch("library_manager.source_history.bind_registered_item", side_effect=ValueError("interrupted")):
+            blocked = self.register(source_history_job_id="staged", apply=True,
+                                    preview_digest=review["registration_preview_digest"])
+        self.assertTrue(blocked["rollback_proven"], blocked["blocked_reasons"])
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM source_links").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT relative_path FROM source_items").fetchone()[0], item.relative_path)
+        retry = self.register(source_history_job_id="staged")
+        applied = self.register(source_history_job_id="staged", apply=True,
+                                preview_digest=retry["registration_preview_digest"])
+        self.assertEqual(applied["source_history"]["committed_links"], 1)
+
+    def test_temporary_history_trigger_blocks_writer(self):
+        from unittest.mock import patch
+        from library_manager.db.controlled_writer import ControlledSQLiteWriter
+
+        self.install_history()
+        self.preview.add("batch/new.jpg", b"front")
+        review = self.register()
+        connect = ControlledSQLiteWriter._connect
+
+        def temporary_trigger(writer):
+            conn = connect(writer)
+            conn.execute("CREATE TEMP TRIGGER extra AFTER INSERT ON main.source_links BEGIN SELECT 1; END")
+            return conn
+
+        with patch.object(ControlledSQLiteWriter, "_connect", temporary_trigger):
+            result = self.register(apply=True, preview_digest=review["registration_preview_digest"])
+        self.assertEqual(result["status"], "blocked")
+        self.assertFalse(result["database_written"])
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM source_inventories").fetchone()[0], 0)

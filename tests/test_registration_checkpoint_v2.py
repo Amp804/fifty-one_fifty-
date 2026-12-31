@@ -62,6 +62,27 @@ class RegistrationCheckpointV2Tests(unittest.TestCase):
                 "SELECT * FROM guarded_operation_checkpoints",
             ))
 
+    def test_history_link_and_generation_roll_back_together(self):
+        from library_manager.source_history import install_fixture_schema
+
+        with closing(sqlite3.connect(self.path)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            install_fixture_schema(conn)
+            conn.commit()
+        self.jpeg("evidence.jpg")
+        before = self.catalog_state()
+        review = self.preview()
+        with patch("library_manager.source_history.bind_registered_item", side_effect=ValueError("stop")):
+            blocked = self.apply(review)
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertEqual(self.catalog_state(), before)
+        with closing(sqlite3.connect(self.path)) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM source_inventories").fetchone()[0], 0)
+        applied = self.apply(self.preview())
+        self.assertEqual(applied["source_history"]["committed_links"], 1)
+        self.assertEqual(self.catalog_state()[2][0][0], before[2][0][0]+1)
+        self.assertTrue(self.apply(self.preview())["applied_noop"])
+
     def test_atomic_apply_restart_reuses_existing_ids(self):
         self.jpeg("first.jpg")
         preview = self.preview()

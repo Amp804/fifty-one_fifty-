@@ -38,27 +38,34 @@ def inventory_positions(locations):
         yield (key[1] if key[1] != "." else None), seen[key], totals[key]
 
 
-def install_fixture_schema(conn: sqlite3.Connection):
-    """Called only during synthetic catalog construction, never while browsing."""
-    if not conn.in_transaction:
-        raise ValueError("An enclosing fixture transaction is required.")
-    conn.execute("""CREATE TABLE source_inventories (
+TARGET_INDEX = "CREATE INDEX source_destination ON source_items(registration_root,registration_path)"
+SOURCE_SCHEMA = (
+    """CREATE TABLE source_inventories (
         job_id TEXT PRIMARY KEY, recorded_at TEXT NOT NULL, policy TEXT NOT NULL,
-        manifest_sha256 TEXT NOT NULL)""")
-    conn.execute("""CREATE TABLE source_items (
+        manifest_sha256 TEXT NOT NULL)""",
+    """CREATE TABLE source_items (
         id INTEGER PRIMARY KEY, job_id TEXT NOT NULL REFERENCES source_inventories(job_id),
         item_key INTEGER NOT NULL, root_id TEXT NOT NULL, parent TEXT, relative_path TEXT NOT NULL,
         sequence INTEGER NOT NULL, size_bytes INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,
         sha256 TEXT, download_event TEXT, downloaded_at TEXT,
         registration_root TEXT NOT NULL, registration_path TEXT NOT NULL,
-        UNIQUE(job_id,item_key), UNIQUE(job_id,root_id,relative_path))""")
-    conn.execute("""CREATE INDEX source_folder ON source_items(job_id,root_id,parent,sequence)""")
-    conn.execute("""CREATE INDEX source_download ON source_items(job_id,download_event)
-                    WHERE download_event IS NOT NULL""")
-    conn.execute("""CREATE TABLE source_links (
+        UNIQUE(job_id,item_key), UNIQUE(job_id,root_id,relative_path))""",
+    """CREATE INDEX source_folder ON source_items(job_id,root_id,parent,sequence)""",
+    """CREATE INDEX source_download ON source_items(job_id,download_event)
+                    WHERE download_event IS NOT NULL""",
+    """CREATE TABLE source_links (
         item_id INTEGER PRIMARY KEY REFERENCES source_items(id), file_id INTEGER NOT NULL,
-        asset_id TEXT NOT NULL, linked_at TEXT NOT NULL)""")
-    conn.execute("CREATE INDEX source_asset ON source_links(asset_id,file_id,item_id)")
+        asset_id TEXT NOT NULL, linked_at TEXT NOT NULL)""",
+    "CREATE INDEX source_asset ON source_links(asset_id,file_id,item_id)",
+)
+
+
+def install_fixture_schema(conn: sqlite3.Connection):
+    """Called only during synthetic catalog construction, never while browsing."""
+    if not conn.in_transaction:
+        raise ValueError("An enclosing fixture transaction is required.")
+    for statement in (*SOURCE_SCHEMA, TARGET_INDEX):
+        conn.execute(statement)
 
 
 def _now():

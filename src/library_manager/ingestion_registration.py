@@ -33,6 +33,7 @@ from library_manager.db.controlled_writer import (
     capture_registration_database_identity,
 )
 from library_manager.db.readonly import QueryTimeoutError, ReadOnlySQLite
+from library_manager.source_registration import SourceHistoryConflict, plan_registration
 from library_manager.db.repositories import display_path
 from library_manager.image_io.formats import is_image_extension, known_image_signature_extensions
 from library_manager.ingestion_preflight import (
@@ -110,6 +111,7 @@ class IngestionRegistrationRequest:
     operation_id: str | None = None
     requested_by: str | None = None
     reason: str | None = None
+    source_history_job_id: str | None = None
 
     def normalized(self) -> "IngestionRegistrationRequest":
         profile = _normalized_registration_profile(self.profile)
@@ -155,6 +157,9 @@ class IngestionRegistrationRequest:
             apply=_strict_bool(self.apply, "apply"),
             confirmation_token=confirmation,
             preview_digest=_normalized_preview_digest(self.preview_digest),
+            source_history_job_id=_normalized_provenance(
+                self.source_history_job_id, "source_history_job_id", REGISTRATION_OPERATION_ID_MAX_UTF8_BYTES
+            ),
             operation_id=_normalized_provenance(
                 self.operation_id,
                 "operation_id",
@@ -532,6 +537,25 @@ class ControlledFileRegistrationService:
             "_complete_authorization_evidence"
         )
         preview["workflow_policy"] = workflow_assessment
+        source_plan = None
+        try:
+            source_plan = plan_registration(
+                self.db, operation_id=operation_id, source_job_id=normalized.source_history_job_id,
+                root_id=root.root_id if root else None, root_name=resolved_root_name,
+                rows=retained_rows, proposed=proposed_rows, compute_hashes=normalized.compute_hashes,
+            )
+        except QueryTimeoutError:
+            return self._early_blocked_result(
+                request=normalized, operation_id=operation_id, started=started,
+                failure_code="registration_deadline_exceeded", failure_stage="source_history",
+                reason="Source history verification timed out before registration.",
+                database_target=database_target,
+            )
+        except SourceHistoryConflict as exc:
+            preview["status"] = "blocked"
+            preview.setdefault("blocked_reasons", []).append(str(exc))
+        if source_plan:
+            preview["source_history"] = source_plan.summary()
         try:
             descriptor = self._registration_preview_descriptor(
                 request=normalized,
@@ -550,6 +574,11 @@ class ControlledFileRegistrationService:
                 deadline=apply_deadline,
             )
             self._assert_apply_deadline(apply_deadline, "preview_descriptor")
+            if source_plan or normalized.source_history_job_id is not None:
+                descriptor["source_history"] = {
+                    "requested_job_id": normalized.source_history_job_id,
+                    "plan": source_plan.summary() if source_plan else None,
+                }
             preview_digest = _canonical_json_sha256(descriptor)
             self._assert_apply_deadline(apply_deadline, "preview_descriptor")
         except RegistrationDeadlineExceededError as exc:
@@ -952,8 +981,10 @@ class ControlledFileRegistrationService:
                 root_path=root_real,
                 expected_database_identity=database_identity,
                 deadline=apply_deadline,
+                source_plan=source_plan,
             )
         except (
+            SourceHistoryConflict,
             AssetIdentityCallerLocalTriggerError,
             AssetIdentityMigrationRequiredError,
             DatabaseIdentityChangedError,
@@ -972,6 +1003,7 @@ class ControlledFileRegistrationService:
                 exc, RegistrationDeadlineExceededError
             )
             guarded_recovery_active = isinstance(exc, RegistrationGuardedRecoveryActiveError)
+            history_conflict = isinstance(exc, SourceHistoryConflict)
             blocked_reasons.append(str(exc))
             blocked_result = self._result_payload(
                 request=normalized,
@@ -1003,6 +1035,7 @@ class ControlledFileRegistrationService:
                 root_defaults=root_defaults,
                 started=started,
                 query_log_started=inspection["query_log_started"],
+                write_transaction_executed=history_conflict,
                 database_written_reason=(
                     "caller-local TEMP trigger guard blocked registration writes"
                     if caller_local_trigger_conflict
@@ -1012,6 +1045,8 @@ class ControlledFileRegistrationService:
                     if database_identity_changed
                     else "active guarded recovery blocked registration writes"
                     if guarded_recovery_active
+                    else "source history validation blocked registration writes"
+                    if history_conflict
                     else "asset identity migration guard blocked registration writes"
                 ),
                 schema_guard=(
@@ -1021,7 +1056,7 @@ class ControlledFileRegistrationService:
                     }
                     if caller_local_trigger_conflict
                     else schema_guard
-                    if database_identity_changed or deadline_exceeded or guarded_recovery_active
+                    if database_identity_changed or deadline_exceeded or guarded_recovery_active or history_conflict
                     else {
                         **schema_guard,
                         "schema_compatible": False,
@@ -1029,6 +1064,11 @@ class ControlledFileRegistrationService:
                     }
                 ),
             )
+            if history_conflict:
+                proven = getattr(exc, "rollback_proven", True)
+                blocked_result["source_history"]["committed_links"] = 0 if proven else None
+                blocked_result["rollback_proven"] = proven
+                blocked_result["failure_code"] = "source_history_conflict"
             if getattr(exc, "rollback_proven", True) is False:
                 blocked_result.update(
                     {
@@ -1052,6 +1092,8 @@ class ControlledFileRegistrationService:
                     }
                 )
             return blocked_result
+        if source_plan:
+            preview["source_history"]["committed_links"] = write_result.inserted_count
         registration_conflict_rows = write_result.conflict_rows
         if registration_conflict_rows:
             warnings.append(
@@ -3275,6 +3317,10 @@ def render_markdown(result: dict[str, Any]) -> str:
         f"- reason: `{result.get('reason')}`",
         f"- source_type: `{result.get('source_type')}`",
         f"- source_reference: `{result.get('source_reference')}`",
+        f"- source_history_mode: `{(result.get('source_history') or {}).get('mode')}`",
+        f"- source_history_job_id: `{(result.get('source_history') or {}).get('job_id')}`",
+        f"- source_history_planned_links: `{(result.get('source_history') or {}).get('planned_links', 0)}`",
+        f"- source_history_committed_links: `{(result.get('source_history') or {}).get('committed_links')}`",
         f"- schema_compatible: `{result.get('schema_compatible')}`",
         f"- file_id_generation_supported: `{result.get('file_id_generation_supported')}`",
         f"- discovered_count: `{result.get('discovered_count')}`",

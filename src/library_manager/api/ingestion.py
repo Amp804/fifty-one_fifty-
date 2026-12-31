@@ -64,6 +64,7 @@ class IngestionPreflightBody(BaseModel):
 
 class IngestionRegistrationBody(BaseModel):
     root_id: str
+    source_history_job_id: str | None = None
     relative_path: str | None = None
     folder: str | None = None
     recursive: bool = True
@@ -85,6 +86,7 @@ class IngestionRegistrationBody(BaseModel):
         confirmation = self.confirmation_token
         return IngestionRegistrationRequest(
             profile=profile,
+            source_history_job_id=self.source_history_job_id,
             root_id=self.root_id,
             relative_path=self.relative_path,
             folder=self.folder,

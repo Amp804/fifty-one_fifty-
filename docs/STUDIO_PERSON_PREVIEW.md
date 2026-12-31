@@ -27,11 +27,9 @@ Open a photo's right-hand inspector and choose **Origin & History → Show origi
 
 ### Storage and rollout
 
-Only disposable move fixtures install and populate the three SQLite tables during synthetic import. There is no migration on startup, production backfill, or Process Person apply endpoint. Running a preview creates no history records. The registration handoff is covered by fixture tests.
+The [guarded registration writer](CONTROLLED_FILE_REGISTRATION.md#source-history-during-guarded-registration) saves source links alongside file IDs and UUIDs. With the history tables installed, in-place registration automatically captures the full reviewed inventory when it adds files. Only disposable fixtures currently install those tables. There is no startup migration or production backfill.
 
-For a future guarded execution, rebuild the approved inventory and call `PersonPreview.source_inventory()` on the fresh worker. Public page results omit hash evidence. The transaction owner must capture the entire inventory before the first physical change. `capture` records the job and 1-based item keys with an immutable manifest digest. Replaying an identical job is safe. Reusing its ID with different inputs fails.
-
-Registered items link to the existing file ID and UUID. For new files, pass the original job and item keys, verified content digest, reviewed registration location and assigned ID pair to `bind_registered_item`. Never select an item by hash alone. The helpers require a caller-owned transaction and never open or commit a database. Integrating this into the approved production writer and extracting download events from external metadata remain future work.
+Consolidation still needs a separate approved execution step. Before any physical change the owner of that step must revalidate the inventory with `PersonPreview.source_inventory()` and persist it with `capture`. After the move, preview registration again at the destination and supply the original `source_history_job_id` on preview and apply. The writer checks exact destination and content evidence and links the original item keys automatically. The Studio preview itself never saves records or moves photos. External download metadata extraction remains future work.
 
 ## Checks
 
