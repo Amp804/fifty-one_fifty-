@@ -165,14 +165,17 @@
         <button type="button" id="pp-add" hidden>+ Add source folder</button>
         <div id="pp-target" hidden></div>
         <label class="inline-check"><input type="checkbox" id="pp-recursive" checked>Include subfolders</label>
-        <small>Use folders relative to a configured root. Up to 1,000 files or 2 GiB per preview.</small>
+        <small>Enter folders relative to the selected root. Limit 1,000 files and 2 GiB.</small>
         <button class="primary" id="pp-start" type="submit">Preview files</button>
       </fieldset>
     </form>
     <button id="pp-cancel" type="button" hidden>Cancel preview</button>
     <p id="pp-status" role="status" aria-live="polite"></p>
     <section id="pp-review" hidden aria-label="Preview results">
-      <h3 id="pp-title" tabindex="-1"></h3>
+      <div class="pp-heading">
+        <h3 id="pp-title" tabindex="-1"></h3>
+        <button id="pp-edit" type="button">Edit folders</button>
+      </div>
       <div id="pp-counts" aria-label="Filter preview"></div>
       <div id="pp-notes"></div>
       <div id="pp-pager">

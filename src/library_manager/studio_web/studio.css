@@ -216,6 +216,9 @@ body.selection-active #grid .select-photo{opacity:1}
 #attribute-editor{position:fixed;z-index:50;right:0;top:0;bottom:0;width:min(440px,100vw);overflow:auto;background:#1f2825;padding:24px;box-shadow:-12px 0 36px #0009;animation:menu-in .18s ease-out}#attribute-editor[hidden]{display:none}#attribute-editor form{display:grid;gap:12px}#attribute-editor label{display:grid;gap:5px}#attribute-manager{max-width:780px;padding:12px 0 24px}.attribute-manager-heading{display:flex;justify-content:space-between;align-items:center}.attribute-manager-row{display:flex;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid #39413f}.attribute-manager-row small{color:#a8b9ae;flex:1}#attribute-impact{color:#b7dbc3}
 
 /* Process Person stays within the Library Management drawer. */
+#library-management:has(#person-preview[open]) > .inspector-heading {
+  top:-18px;padding-top:26px;box-shadow:0 1px var(--border);
+}
 #person-preview summary {display:flex;align-items:center;justify-content:space-between;font-weight:600}
 #person-preview summary::before {content:'▸';margin-right:8px}
 #person-preview[open] summary::before {content:'▾'}
@@ -231,7 +234,13 @@ body.selection-active #grid .select-photo{opacity:1}
 #pp-cancel {width:100%;margin:8px 0}
 #pp-status:empty {display:none}
 #pp-status.error,#pp-notes .warning {color:#ffc2aa}
-#pp-title {overflow-wrap:anywhere}
+#person-preview,#pp-status,#pp-title {scroll-margin-top:82px}
+.pp-heading {display:flex;align-items:center;justify-content:space-between;gap:10px;margin:10px 0}
+#library-management #pp-title {overflow-wrap:anywhere;margin:0}
+#pp-edit {flex:none;font-size:12px;padding:6px 9px}
+#pp-notes {margin:8px 0}
+#pp-notes small {color:#b7c8c2}
+#pp-counts button[data-filter=blocked]:not(:disabled) strong {color:#ffc2aa}
 #pp-counts {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
 #pp-counts button {text-align:left;white-space:normal;padding:8px 10px;display:flex;align-items:center;justify-content:space-between;gap:5px;font-size:12px}
 #pp-counts button[aria-pressed=true] {background:#294936;border-color:var(--mint);color:var(--mint)}

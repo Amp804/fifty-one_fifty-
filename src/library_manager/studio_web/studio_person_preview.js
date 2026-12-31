@@ -46,7 +46,7 @@ const StudioPersonPreview = (() => {
     const input = element('input');
     input.required = select.required = true;
     input.maxLength = 1000;
-    input.placeholder = target ? 'People / name' : 'Folder within root';
+    input.placeholder = target ? 'People/Name' : 'Folder within root';
     input.value = folder;
     fillRoots(select, root);
     const rootLabel = element('label','Root'), pathLabel = element('label','Folder');
@@ -112,6 +112,13 @@ const StudioPersonPreview = (() => {
     return result.data;
   }
 
+  const explanations = new Map([
+    ['Cheap evidence matches the existing file row.', 'File size and modification time match the catalog.'],
+    ['New file in source dry run.', 'New in this folder. Eligible for registration.'],
+    ['Recognized image signature does not match the filename extension.', 'The image format differs from its filename extension.'],
+    ['File extension is not in the supported image list.', 'This file type is outside image registration.']
+  ]);
+
   function card(item) {
     const article = element('article');
     if (item.asset_id && item.classification === 'registered') {
@@ -126,13 +133,13 @@ const StudioPersonPreview = (() => {
     text.append(element('strong',item.root_id + ' / ' + item.relative_path));
     if (item.destination) text.append(element('p','→ ' + item.destination));
     text.append(element('small',labels[item.classification] + (item.duplicate ? ' · Duplicate' : '')),
-      element('p',item.reason));
+      element('p',explanations.get(item.reason) || item.reason));
     if (item.asset_id) text.append(item.location_uri ? safeLink(item.asset_id,item.location_uri) : element('small',item.asset_id));
     article.append(text);
     return article;
   }
 
-  async function page(start = 0) {
+  async function page(start = 0, showSummary = false) {
     const current = ++version;
     $('#pp-items').replaceChildren();
     $('#pp-range').textContent = 'Loading…';
@@ -142,6 +149,10 @@ const StudioPersonPreview = (() => {
       if (current !== version) return;
       offset = start;
       $('#pp-items').replaceChildren(...data.items.map(card));
+      if (showSummary && !$('#library-management').hidden && $('#person-preview').open &&
+          !$('#pp-form').contains(document.activeElement)) {
+        $('#pp-status').scrollIntoView({block:'start'});
+      }
       $('#pp-range').textContent = data.total ? (start+1)+'–'+(start+data.items.length)+' of '+data.total : 'No files';
       $('#pp-prev').disabled = start === 0;
       $('#pp-next').disabled = start + data.items.length >= data.total;
@@ -153,13 +164,15 @@ const StudioPersonPreview = (() => {
   function review(job) {
     const summary = job.summary;
     $('#pp-review').hidden = false;
-    $('#pp-title').textContent = summary.label + ' · ' + job.result_count + ' files';
+    $('#pp-title').textContent = summary.label + ' · ' + job.result_count + (job.result_count === 1 ? ' file' : ' files');
     const counts = $('#pp-counts');
     counts.replaceChildren();
     for (const [key,name] of Object.entries(labels)) {
       const btn = element('button',name);
       btn.type = 'button';
       const n = key === 'duplicate' ? summary.duplicates : key ? summary.counts[key] || 0 : job.result_count;
+      btn.dataset.filter = key;
+      btn.disabled = !n && key !== '';
       btn.append(element('strong',String(n)));
       btn.setAttribute('aria-pressed',String(!key));
       btn.onclick = () => {
@@ -177,10 +190,13 @@ const StudioPersonPreview = (() => {
     if (summary.missing) notes.append(element('p',summary.missing+' catalog paths missing from disk.', 'warning'));
     for (const issue of summary.issues) notes.append(element('p',issue,'warning'));
     if (summary.issue_count > summary.issues.length) notes.append(element('p',summary.issue_count+' issues in total.', 'warning'));
-    notes.append(element('small','Duplicates overlap other totals. Analysis coverage unknown. Refresh after any changes.'));
+    notes.append(element('small','Duplicates are included in the counts. Analysis coverage has not been checked.'));
     filter = '';
-    $('#pp-title').focus();
-    page();
+    const drawer = $('#library-management');
+    if (!drawer.hidden && $('#person-preview').open && drawer.contains(document.activeElement)) {
+      $('#pp-title').focus({preventScroll:true});
+    }
+    page(0, true);
   }
 
   async function start(event) {
@@ -197,6 +213,8 @@ const StudioPersonPreview = (() => {
       let job = await request('',{},body);
       scanId = job.scan_id;
       $('#pp-cancel').hidden = false;
+      if (document.activeElement === document.body && !$('#library-management').hidden &&
+          $('#person-preview').open) $('#pp-cancel').focus({preventScroll:true});
       while (['queued','running'].includes(job.status)) {
         const p = job.progress;
         report((p.phase || 'Checking folders') + (p.files ? ' · '+p.files+' files' : '')+'…');
@@ -204,8 +222,10 @@ const StudioPersonPreview = (() => {
         job = await request('/'+scanId);
       }
       const complete = job.status === 'complete';
-      report(job.error || (complete ? 'Preview complete. No changes made.' :
-        job.status === 'cancelled' ? 'Preview cancelled.' : 'Incomplete preview. Review the issues below.'), !complete);
+      const blocked = job.summary?.counts?.blocked || 0;
+      const outcome = blocked ? blocked + ' blocked. No changes made.' : 'Preview complete. No changes made.';
+      report(job.error || (complete ? outcome :
+        job.status === 'cancelled' ? 'Preview cancelled.' : 'Incomplete preview. Review the issues below.'), !complete || blocked > 0);
       if (job.summary && !job.error && job.status !== 'cancelled') review(job);
     } catch (error) {
       report(error.message,true);
@@ -217,6 +237,10 @@ const StudioPersonPreview = (() => {
   }
 
   function init() {
+    $('#pp-edit').onclick = () => {
+      $('#pp-name').focus({preventScroll:true});
+      $('#person-preview').scrollIntoView({block:'start'});
+    };
     $('#pp-form').onsubmit = start;
     $('#pp-form').oninput = invalidate;
     $('#pp-name').oninput = suggest;

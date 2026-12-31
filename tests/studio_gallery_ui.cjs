@@ -46,6 +46,11 @@ async function checkPersonPreview(browser, width) {
   await loc('#pp-start').focus();
   await page.keyboard.press('Enter');
   await loc('#pp-items article').first().waitFor({timeout:20000});
+  const pager = await loc('#pp-pager').boundingBox();
+  const drawer = await loc('#library-management').boundingBox();
+  const heading = await loc('#library-management > .inspector-heading').boundingBox();
+  assert.ok(pager && drawer && heading && pager.y >= heading.y + heading.height && pager.y + pager.height <= drawer.y + drawer.height,
+    'Preview pager should be visible below the sticky heading inside the drawer viewport');
   assert.equal(await loc('#pp-title').innerText(), 'Edited · 26 files');
   assert.equal(await loc('#pp-items article').count(), 24);
   await loc('#pp-next').click();
@@ -54,6 +59,13 @@ async function checkPersonPreview(browser, width) {
   await page.waitForFunction(() => document.querySelectorAll('#pp-items article').length === 1);
   assert.match(await loc('#pp-items').innerText(), /hold\.mp4/);
   assert.ok(await loc('#library-management').evaluate(panel => panel.scrollWidth <= panel.clientWidth + 1));
+  await loc('#pp-edit').waitFor({state:'visible'});
+  assert.equal(await loc('#pp-name').inputValue(), 'Edited');
+  assert.equal(await loc('#pp-sources input').first().inputValue(), 'photos');
+  assert.equal(await loc('#pp-mode').inputValue(), 'here');
+  await loc('#pp-edit').click();
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'pp-name');
+  assert.equal(await loc('#pp-sources input').first().inputValue(), 'photos');
   await loc('#pp-name').fill('Changed');
   assert.ok(await loc('#pp-review').isHidden());
   await page.keyboard.press('Escape');
