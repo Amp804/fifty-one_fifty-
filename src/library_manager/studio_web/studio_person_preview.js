@@ -131,6 +131,7 @@ const StudioPersonPreview = (() => {
     }
     const text = element('div');
     text.append(element('strong',item.root_id + ' / ' + item.relative_path));
+    text.append(element('small','Source folder · file '+item.source_sequence+' of '+item.source_count+' in this inventory'));
     if (item.destination) text.append(element('p','→ ' + item.destination));
     text.append(element('small',labels[item.classification] + (item.duplicate ? ' · Duplicate' : '')),
       element('p',explanations.get(item.reason) || item.reason));

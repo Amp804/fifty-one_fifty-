@@ -53,6 +53,7 @@ async function checkPersonPreview(browser, width) {
     'Preview pager should be visible below the sticky heading inside the drawer viewport');
   assert.equal(await loc('#pp-title').innerText(), 'Edited · 26 files');
   assert.equal(await loc('#pp-items article').count(), 24);
+  assert.match(await loc('#pp-items article').first().innerText(), /of 26 in this inventory/);
   await loc('#pp-next').click();
   await page.waitForFunction(() => document.querySelectorAll('#pp-items article').length === 2);
   await loc('#pp-counts button').filter({hasText:'Deferred'}).click();
@@ -196,9 +197,16 @@ async function checkGallery(browser, width, scale) {
   await waitGrid();
   assert.ok(await trigger.isVisible());
   assert.ok(await loc('#q').isVisible());
+  let historyRequests=0;
+  page.on('request',req=>{ if(new URL(req.url()).pathname.endsWith('/source-history')) historyRequests++; });
   await loc('#grid .photo-open').first().click();
   await loc('#inspector .identity-link').waitFor();
   assert.equal(await loc('#inspector .identity-link').innerText(), uuid);
+  const originHistory=loc('#inspector-content').getByRole('button',{name:'Show origin and history'});
+  assert.equal(historyRequests,0,'Origin history should load only when expanded');
+  await originHistory.click();
+  await loc('#inspector-content').getByText('No source context or recorded location history is available.').waitFor();
+  assert.equal(historyRequests,1);
   await page.keyboard.press('Escape');
   await loc('[data-view="people"]').click();
   await loc('#grid .portrait-open').first().waitFor();
@@ -660,6 +668,11 @@ async function checkLiveManagedFiles(browser) {
   const history = await request('file-operations/history',{file_id:selected[0]});
   assert.ok(history.items.length>=2,'Expected both move and rename history');
   assert.ok(history.items.every(row => row.asset_id === renamed.asset_id && row.file_id === selected[0]));
+  await loc('#inspector-content').getByRole('button',{name:'Show origin and history'}).click();
+  await loc('#inspector-content .origin-history-item').first().waitFor();
+  assert.ok((await loc('#inspector-content').innerText()).includes(before[0].relative_path));
+  assert.ok((await loc('#inspector-content').innerText()).includes('Download time unknown'));
+  assert.ok(await loc('#inspector-content .origin-history-item button img').count());
   await loc('#inspector-content').getByRole('button',{name:'File location history'}).click();
   await loc('#managed-history .scan-result').first().waitFor();
   assert.ok((await loc('#managed-history .scan-result').count())>=2);

@@ -20,6 +20,7 @@ from library_manager.config import load_config
 from library_manager.db.readonly import QueryTimeoutError
 from library_manager.file_location import filesystem_io_path
 from library_manager.studio import StudioRepository, StudioUnavailable
+from library_manager.studio_source_history import source_history
 from .deps import get_db
 from .envelope import envelope
 from .studio_image_classification import router as image_classification_router
@@ -162,6 +163,12 @@ def people(profile: Profile = 'production', q: str = Query('', max_length=200),
 @router.get('/files/{file_id}')
 def detail(file_id: int, profile: Profile = 'production'):
     return execute(lambda: envelope(repository(profile).detail(file_id)))
+
+
+@router.get('/files/{file_id}/source-history')
+def history(file_id: int, profile: Profile = 'production', offset: int = Query(0, ge=0),
+            limit: int = Query(12, ge=1, le=48)):
+    return execute(lambda: envelope(source_history(repository(profile), file_id, offset, limit)))
 
 
 @router.get('/files/{file_id}/thumbnail')

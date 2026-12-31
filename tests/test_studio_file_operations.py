@@ -157,6 +157,11 @@ class ManagedOperationApiTests(unittest.TestCase):
         self.assertEqual(scan["summary"]["counts"]["unchanged"], 12)
         self.assertEqual(scan["summary"]["counts"]["missing"], 0)
 
+    def source_history(self, file_id):
+        response = self.client.get(f"/studio/files/{file_id}/source-history?profile=fixture")
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()["data"]
+
     def test_history_fallback_survives_multiple_moves(self):
         before = self.row(5)
         with closing(sqlite3.connect(self.db)) as conn:
@@ -175,6 +180,25 @@ class ManagedOperationApiTests(unittest.TestCase):
         self.assertEqual(history["original_filename"], before["filename"])
         self.assertEqual(len(history["items"]), 2)
         self.assertTrue(all(item["verification_status"] == "verified_committed" for item in history["items"]))
+        origin = self.source_history(5)
+        self.assertEqual(origin["origin"]["relative_path"], before["relative_path"])
+        self.assertEqual(origin["origin"]["source"], "capture")
+        self.assertEqual(len(origin["moves"]), 2)
+        self.assertEqual({i["file_id"] for i in origin["items"]}, {1, 3, 7, 11})
+        relocated = next(i for i in self.source_history(1)["items"] if i["file_id"] == 5)
+        self.assertEqual(relocated["current_root_id"], "demo_destination")
+        self.assertEqual(relocated["current_relative_path"], self.row(5)["relative_path"])
+        self.assertNotIn(str(self.root), str(origin))
+        # A legacy catalog may have committed checkpoints but no source inventory.
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.execute("DROP TABLE source_links")
+            conn.commit()
+        earlier = self.source_history(5)
+        self.assertEqual(earlier["origin"]["source"], "checkpoint")
+        self.assertEqual(earlier["origin"]["relative_path"], before["relative_path"])
+        self.assertEqual(earlier["items"], [])
+
+
     def test_uuid_and_batch_rename_and_history(self):
         before = self.protected()
         old = self.row(5)
@@ -241,6 +265,10 @@ class ManagedOperationApiTests(unittest.TestCase):
         self.assertFalse(source.exists())
         self.assertEqual(destination.read_bytes(), contents)
         self.assertEqual(self.row(5)["path"], old["path"])
+        self.assertEqual(self.source_history(5)["moves"], [])
+        unavailable = [r for r in self.source_history(1)["items"] if r["relative_path"] == old["relative_path"]]
+        self.assertEqual(unavailable[0]["status"], "unverified")
+        self.assertIsNone(unavailable[0]["file_id"])
         with patch.object(studio_file_operations, "operations", FixtureOperationRegistry()):
             state = self.data("GET", f"/{plan['operation_id']}")
             self.assertEqual(state["status"], "paused", state)
@@ -326,7 +354,8 @@ class ManagedOperationApiTests(unittest.TestCase):
     def test_long_unicode_rename_remains_available_in_studio(self):
         old = self.row(5)
         content = Path(old["path"]).read_bytes()
-        filename = "長" * 160 + ".jpg"
+        # Temporary root lengths vary across development machines and CI.
+        filename = "長" * max(160, 265 - len(str(Path(old["path"]).parent))) + ".jpg"
         plan = self.preview(file_ids=[5], action="rename", rename_mode="name", new_name=filename)
         self.assertEqual(plan["status"], "ready", plan)
         self.apply(plan)

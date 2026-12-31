@@ -444,6 +444,98 @@ $('#consolidation-preview').onclick=async event=>{
   finally {button.disabled=false;}
 };
 function section(title) { const s=element('section',undefined,'inspector-section'); s.hidden=!StudioSearch.inspectorVisible(title);s.append(element('h3',title)); return s; }
+function originHistory(id, signal) {
+  const panel = section('Origin & History');
+  const toggle = element('button','Show origin and history');
+  toggle.type = 'button';
+  toggle.setAttribute('aria-expanded','false');
+  const body = element('div');
+  body.hidden = true;
+  const more = element('button','Show more companions');
+  more.type = 'button';
+  more.hidden = true;
+  let offset = 0, loaded = false;
+
+  function describe(result) {
+    const source = result.origin;
+    if (!source) {
+      body.append(element('p','No source context or recorded location history is available.'));
+      return;
+    }
+    body.append(element('h4',source.source === 'checkpoint' ? 'Earliest recorded move' : 'Original inventory'),
+      element('p',source.root_id+' / '+source.relative_path));
+    if (source.sequence != null) body.append(element('small','Folder position '+source.sequence+' in inventory order'));
+    body.append(element('p','Recorded '+source.recorded_at));
+    if (source.download_event) body.append(element('p','Download event · '+source.download_event));
+    body.append(element('p',source.downloaded_at ? 'Downloaded '+source.downloaded_at : 'Download time unknown'));
+    for (const move of result.moves) {
+      body.append(element('p',move.from_path+' → '+move.to_path), element('small',move.recorded_at));
+    }
+    if (result.moves_truncated) body.append(element('small','Showing the first 100 moves.'));
+    if (result.items.length) body.append(element('h4','Source companions'));
+    body.append(element('small','Source context alone cannot confirm who appears in a photo.'));
+  }
+
+  async function load() {
+    if (more.disabled) return;
+    more.disabled = true;
+    body.querySelector('.error')?.remove();
+    const status = element('p','Loading source context…');
+    body.append(status);
+    try {
+      const result = await api('files/'+id+'/source-history',{offset,limit:12},signal);
+      if (signal.aborted || !panel.isConnected) return;
+      if (!loaded) describe(result);
+      for (const item of result.items) {
+        const entry = element('p',undefined,'origin-history-item');
+        entry.append(element('span',item.root_id+' / '+item.relative_path));
+        if (item.same_download) entry.append(element('small',' · Same download'));
+        if (item.status === 'available' && Number.isSafeInteger(item.file_id)) {
+          const open = element('button','Open file #'+item.file_id);
+          open.type = 'button';
+          open.onclick = () => openInspector(item.file_id);
+          const thumbnail = element('img');
+          thumbnail.loading = 'lazy';
+          thumbnail.alt = '';
+          thumbnail.onerror = () => thumbnail.remove();
+          thumbnail.src = media(item.file_id,256);
+          open.prepend(thumbnail);
+          if (item.current_root_id !== item.root_id || item.current_relative_path !== item.relative_path) {
+            entry.append(element('small',' → '+item.current_root_id+' / '+item.current_relative_path));
+          }
+          entry.append(' ',open);
+        } else {
+          entry.append(element('small',item.status === 'unregistered' ? ' · Unregistered' : ' · Location unverified'));
+        }
+        body.append(entry);
+      }
+      loaded = true;
+      offset += result.items.length;
+      more.hidden = !result.has_more;
+      more.textContent = 'Show more companions';
+    } catch (error) {
+      if (!signal.aborted) {
+        body.append(element('p',error.message,'error'));
+        more.textContent = 'Retry';
+        more.hidden = false;
+      }
+    } finally {
+      status.remove();
+      more.disabled = false;
+      body.append(more);
+    }
+  }
+  more.onclick = load;
+  toggle.onclick = () => {
+    body.hidden = !body.hidden;
+    toggle.setAttribute('aria-expanded',String(!body.hidden));
+    toggle.textContent = body.hidden ? 'Show origin and history' : 'Hide origin and history';
+    if (!body.hidden && !loaded) load();
+  };
+  panel.append(toggle,body);
+  return panel;
+}
+
 async function openInspector(id, focus=true) {
   if (focus) StudioSearch.dismissDropdown();
   detailController?.abort(); detailController=new AbortController();
@@ -547,6 +639,7 @@ async function openInspector(id, focus=true) {
     for(const e of row.identity_evidence) evidence.append(element('p',`${e.canonical_label} · ${e.identity_type} · ${e.source} / ${e.link_type}`));
     if(!row.identity_evidence.length) evidence.append(element('p','No stored identity links'));
     evidence.append(element('small','Folder and model links are evidence, separate from assignments. Face instances and image identities are different concepts.')); content.append(evidence);
+    content.append(originHistory(id,detailController.signal));
   } catch(error) { if(error.name!=='AbortError') $('#inspector-content').replaceChildren(element('p',error.message)); }
 }
 function closeInspector() { detailController?.abort(); state.inspectorOpen=false; persist(); $('#inspector').hidden=true; if(lastFocus?.isConnected) lastFocus.focus({preventScroll:true}); }

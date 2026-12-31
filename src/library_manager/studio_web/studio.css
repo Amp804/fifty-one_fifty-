@@ -251,3 +251,7 @@ body.selection-active #grid .select-photo{opacity:1}
 #pp-items small,#pp-items a {display:block;margin:4px 0 0;color:var(--mint)}
 #pp-items p {margin:4px 0 0}
 #pp-items article > div {min-width:0}
+
+.origin-history-item {border-top:1px solid #38433d;padding-top:10px}
+.origin-history-item button {display:flex;align-items:center;gap:10px}
+.origin-history-item img {width:72px;height:72px;object-fit:contain;background:#111817;border-radius:5px}

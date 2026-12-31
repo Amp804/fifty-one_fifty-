@@ -19,6 +19,7 @@ from library_manager.path_identity import (
     join_root_relative_exact, path_is_equal_or_beneath,
 )
 from library_manager.root_resolution import LibraryRootResolver
+from library_manager.source_history import SourceItem, inventory_positions
 from library_manager.studio_library_scan import (
     MAX_HASH_BYTES, PROTECTED_DIRECTORIES, _filename_uuid, _metadata_read, _safe_stat,
 )
@@ -287,7 +288,31 @@ class PersonPreview:
                             issue = "Unsafe or inaccessible destination."
                 items.append(self._classify(r, claims.get(path, {}), ids, duplicate,
                                             objects[self.observed[path][:2]] > 1, issue))
+        positions = inventory_positions((r["root_id"], r["relative_path"]) for r in items)
+        for item, (_, sequence, count) in zip(items, positions):
+            item.update(source_sequence=sequence, source_count=count)
         return items
+
+    def _source_items(self, items):
+        for raw, item in zip(self.rows, items):
+            path = Path(raw["path"])
+            stamp = self.observed[path]
+            registered = item["classification"] == "registered"
+            yield SourceItem(
+                root_id=item["root_id"], relative_path=str(path.relative_to(raw["root"])),
+                size_bytes=stamp[3], mtime_ns=stamp[4], sha256=raw.get("_registration_sha256"),
+                file_id=item["file_id"] if registered else None,
+                asset_id=item["asset_id"] if registered else None,
+                target_root_id=self.plan.destination.root_id if self.plan.destination else None,
+                target_relative_path=item["destination"],
+            )
+
+    def source_inventory(self):
+        """Private handoff to a guarded caller. Never store hashes in a scan job."""
+        if not getattr(self, "_validated_items", None):
+            raise ValueError("A complete, conflict-free inventory is required.")
+        self._validate_inventory()
+        return list(self._validated_items)
 
     def _verify(self, path):
         self._clock()
@@ -320,6 +345,9 @@ class PersonPreview:
             self._verify(path)
         validate = _page_validator(db, self.config, self.observed)
         counts = Counter(item["classification"] for item in items)
+        if not self.issues and not counts["blocked"]:
+            self._validated_items = tuple(self._source_items(items))
+            self._validate_inventory = validate
         summary = {
             "label": self.plan.label, "profile": self.profile, "policy": "person-preview.v1",
             "complete": not self.issues, "counts": dict(counts), "missing": self.missing,
