@@ -87,6 +87,26 @@ def _active(conn):
         "SELECT operation_id FROM main.guarded_operations WHERE lifecycle='active' OR terminal_at IS NULL ORDER BY operation_id")]
 
 
+def verified_fixture_backup(engine, source, directory, watcher, facts, deadline):
+    """Publish and verify the exact fixture snapshot before a guarded change."""
+    def capture(path, backup_conn, end):
+        return _snapshot(backup_conn, end)
+
+    def verify(backup_conn, end):
+        if _snapshot(backup_conn, end) != facts or backup_conn.execute("PRAGMA foreign_key_check").fetchone():
+            raise ManagedFileMoveError("backup_logical_state_mismatch")
+        return {"protected_data_exact": True, "v2_ready": True, "foreign_key_check_ok": True}
+
+    backup = engine.create_verified_backup(
+        source, directory, deadline=deadline, expected_source_evidence=facts,
+        capture_source_evidence=capture, logical_verifier=verify,
+        immutable_verification=watcher.execute("PRAGMA journal_mode").fetchone()[0] == "wal",
+    )
+    if backup.get("postpublication_verified") is not True:
+        raise ManagedFileMoveError("backup_unverified")
+    return backup
+
+
 def initialize_v2(conn, request, descriptor, config, directory, *, scope, operation_id,
                   authorized, precondition, deadline):
     """One verified pre-operation backup, complete before the writer lock."""
@@ -102,21 +122,7 @@ def initialize_v2(conn, request, descriptor, config, directory, *, scope, operat
             if facts["guards"] != preview["guards"] or _active(watcher):
                 raise ManagedFileMoveError("v2_preview_or_active_operation_changed")
 
-            def capture(path, backup_conn, end):
-                return _snapshot(backup_conn, end)
-
-            def verify(backup_conn, end):
-                if _snapshot(backup_conn, end) != facts or backup_conn.execute("PRAGMA foreign_key_check").fetchone():
-                    raise ManagedFileMoveError("backup_logical_state_mismatch")
-                return {"protected_data_exact": True, "v2_ready": True, "foreign_key_check_ok": True}
-
-            backup = engine.create_verified_backup(
-                source, directory, deadline=deadline, expected_source_evidence=facts,
-                capture_source_evidence=capture, logical_verifier=verify,
-                immutable_verification=watcher.execute("PRAGMA journal_mode").fetchone()[0] == "wal",
-            )
-            if backup.get("postpublication_verified") is not True:
-                raise ManagedFileMoveError("backup_unverified")
+            backup = verified_fixture_backup(engine, source, directory, watcher, facts, deadline)
             provenance = json.dumps({"backup_name": backup["name"], "sha256": backup["sha256"],
                                      "generation": facts["guards"]["generation"]},
                                     sort_keys=True, separators=(",", ":"))

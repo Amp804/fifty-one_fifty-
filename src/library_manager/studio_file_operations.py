@@ -247,6 +247,25 @@ def plan_moves(context: FixtureContext, operation_id: str, request: dict) -> dic
     resolver = CurrentFileLocationResolver(db, context.config)
     roots = LibraryRootResolver(db, context.config)
     folder = canonicalize_relative_path(request["folder"]).canonical_path if request.get("folder") else ""
+    # Only the Process Person controller can supply this sealed per-file manifest.
+    person = request.get("person_manifest")
+    if person is not None:
+        if action != "move" or request["rename_mode"] != "keep" or set(person) != {str(i) for i in ids}:
+            raise ValueError("Invalid Process Person membership.")
+        from library_manager.studio_consolidation import verify_links
+        verify_links(context, person)
+
+    def destination_folder(fid, source_relative):
+        if action != "move":
+            return str(PureWindowsPath(source_relative).parent)
+        if person is None:
+            return folder
+        destination = canonicalize_relative_path(person[str(fid)]["destination"]).canonical_path
+        parent = PureWindowsPath(destination).parent
+        if not parent.is_relative_to(PureWindowsPath(folder)):
+            raise ValueError("Process Person destination escaped its reviewed folder.")
+        return str(parent)
+
     moves, folders, blocked, collisions = [], {}, [], []
     locations = resolver.resolve_file_ids_with_errors(sorted(ids))
     identities = {}
@@ -291,7 +310,7 @@ def plan_moves(context: FixtureContext, operation_id: str, request: dict) -> dic
         try:
             uid = validate_asset_id(row["asset_id"])
             destination_id = root_id if action == "move" else source.logical_root_id
-            parent = folder if action == "move" else str(PureWindowsPath(source.canonical_relative_path).parent)
+            parent = destination_folder(fid, source.canonical_relative_path)
             parent = "" if parent == "." else parent
             name = _filename(PureWindowsPath(source.canonical_relative_path).name, uid, request, index)
             relative = canonicalize_relative_path(str(PureWindowsPath(parent) / name)).canonical_path
@@ -336,10 +355,15 @@ def plan_moves(context: FixtureContext, operation_id: str, request: dict) -> dic
                 raise ValueError("Current source bytes differ from authoritative hash evidence. Review the modified file first.")
             dest_root_id = root_id if action == "move" else source.logical_root_id
             dest_root = context.roots[dest_root_id]
-            parent = folder if action == "move" else str(PureWindowsPath(source.canonical_relative_path).parent)
+            parent = destination_folder(fid, source.canonical_relative_path)
             parent = "" if parent == "." else parent
             proposed_name = _filename(PureWindowsPath(source.canonical_relative_path).name, uid, request, index)
             relative = canonicalize_relative_path(str(PureWindowsPath(parent) / proposed_name)).canonical_path
+            if person is not None:
+                expected = person[str(fid)]
+                if (expected["root_id"] != source.logical_root_id or expected["relative_path"] != source.canonical_relative_path
+                        or expected["asset_id"] != uid or expected["sha256"] != sha or expected["destination"] != relative):
+                    raise ValueError("Source evidence changed since Process Person review.")
             for creation in _folder_plan(dest_root, dest_root_id, parent, bool(request["create_folders"])):
                 folders[(creation["root_id"], creation["relative_path"])] = creation
             destination = join_root_relative(dest_root, relative)
@@ -687,6 +711,9 @@ class FixtureOperationRegistry:
                         engine_digest = _verify_engine_preview(plan, _read_json(engine_path))
                     result = engine.apply(_engine_request(context, directory, operation_id, engine_digest))
                 else:
+                    if plan["request"].get("person_manifest") is not None:
+                        from library_manager.studio_consolidation import verify_links
+                        verify_links(context, plan["request"]["person_manifest"])
                     engine_digest = _verify_engine_preview(plan, _read_json(engine_path))
                     if ledger["descriptor_sha256"] != engine_digest:
                         raise ValueError("Guarded authorization does not match the reviewed preview.")

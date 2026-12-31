@@ -25,6 +25,45 @@ async function fixturePage(browser, width, scale) {
   return {page, errors};
 }
 
+async function checkPersonConsolidation(browser) {
+  const {page, errors} = await fixturePage(browser,1280,1);
+  const loc = selector => page.locator(selector);
+  await page.goto(base+'/studio?profile=fixture');
+  await loc('#managed-files').waitFor({state:'attached'});
+  await loc('#library-management-toggle').click();
+  await loc('#person-preview summary').click();
+  await loc('#pp-name').fill('Sample');
+  await loc('#pp-sources select').selectOption('demo');
+  await loc('#pp-sources input').fill('set_1');
+  await loc('#pp-mode').selectOption('move');
+  await loc('#pp-target select').selectOption('demo_destination');
+  await loc('#pp-target input').fill('people/example');
+  await loc('#pp-start').click();
+  try {
+    await loc('#pp-prepare-moves').waitFor({timeout:20000});
+    assert.ok(await loc('#pp-prepare-moves').isDisabled());
+    assert.match(await loc('#pp-prepare').innerText(), /7 files to review for moving/);
+    await loc('#pp-approve').check();
+    await loc('#pp-prepare-moves').click();
+    await loc('#managed-apply').waitFor({timeout:30000});
+    assert.ok(await loc('#managed-apply').isDisabled());
+    assert.ok(!(await loc('#managed-confirm').isChecked()));
+    assert.equal(await loc('#managed-preview-output article').count(),7);
+    assert.match(await loc('#managed-preview-output').innerText(),/new\.jpg/);
+    assert.doesNotMatch(await loc('#managed-preview-output').innerText(),/hold\.mp4/);
+    await loc('#managed-confirm').check();
+    await loc('#managed-apply').click();
+    await page.waitForFunction(()=>document.querySelector('#managed-status-name').textContent==='Complete',
+      null,{timeout:30000});
+  } catch(error) {
+    console.error(await loc('#pp-status').textContent(),await loc('#pp-notes').textContent(),
+      await loc('#pp-prepare').textContent(),await loc('#managed-message').textContent());
+    throw error;
+  }
+  assert.deepEqual(errors,[]);
+  await page.close();
+}
+
 async function checkPersonPreview(browser, width) {
   const {page, errors} = await fixturePage(browser, width, 1);
   await page.goto(base + '/studio?profile=fixture');
@@ -687,6 +726,7 @@ async function checkLiveManagedFiles(browser) {
   const browser = await chromium.launch({ executablePath: process.env.STUDIO_TEST_CHROMIUM, headless: true });
   try {
     if (process.argv.includes('--live-managed')) { await checkLiveManagedFiles(browser); return; }
+    if (process.argv.includes('--person-consolidation')) { await checkPersonConsolidation(browser); return; }
     if (process.argv.includes('--person-preview')) {
       for (const width of [1280, 390]) await checkPersonPreview(browser, width);
       return;

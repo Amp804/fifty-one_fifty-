@@ -1,5 +1,6 @@
-"""Loopback-only Studio preview, isolated from reconciliation and writer routes."""
+"""Loopback read-only preview and explicitly confirmed synthetic preparation."""
 from typing import Literal
+from threading import Lock
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -7,12 +8,15 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from library_manager.config import load_config
 from library_manager.path_identity import canonicalize_relative_path
 from library_manager.studio_person_preview import MAX_SOURCES, PROTECTED, PersonPreview, Plan, Scope
-from library_manager.studio_scan_jobs import ScanJobRegistry
+from library_manager.studio_scan_jobs import ScanInterrupted, ScanJobRegistry
+from library_manager import studio_consolidation as consolidation
+from . import studio_file_operations
 from .envelope import envelope
 from .studio_scans import Profile, run
 
 router = APIRouter(prefix="/person-previews")
 jobs = ScanJobRegistry()
+preparation_lock = Lock()
 Outcome = Literal["registered", "eligible", "deferred", "blocked", "duplicate"]
 
 
@@ -50,18 +54,50 @@ class PreviewBody(BaseModel):
             raise ValueError("Choose one folder in place or supply a separate destination.")
         return self
 
+    def plan(self):
+        return Plan(self.label.strip(), tuple(s.scope() for s in self.sources),
+                    self.destination.scope() if self.destination else None, self.recursive)
+
+
+class PrepareBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    selection: PreviewBody
+    preview_digest: str = Field(pattern="^[0-9a-f]{64}$")
+    acknowledgement: str = Field(max_length=100)
+
 
 @router.post("")
 def start(body: PreviewBody, profile: Profile):
     config = load_config()
     enabled = {root.root_id for root in config.library_roots if root.enabled}
-    plan = Plan(body.label.strip(), tuple(s.scope() for s in body.sources),
-                body.destination.scope() if body.destination else None, body.recursive)
+    plan = body.plan()
     if any(s.root_id not in enabled for s in (*plan.sources, plan.destination) if s):
         raise HTTPException(422, "Choose enabled configured roots.")
     db = config.database.fixture_path if profile == "fixture" else config.database.production_path
     preview = PersonPreview(plan, config, profile)
-    return run(lambda: jobs.start(profile, config, db, None, "", plan.recursive, worker=preview.run))
+    return run(lambda: jobs.start(profile, config, db, None, "", plan.recursive,
+                                  worker=consolidation.preview_worker(preview)))
+
+
+@router.post("/{scan_id}/prepare")
+def prepare(scan_id: str, body: PrepareBody, profile: Profile):
+    def action(context):
+        job, _ = jobs.selected(scan_id, profile, [])
+        with preparation_lock:
+            review = (job.summary or {}).get("consolidation")
+            if (not review or review["digest"] != body.preview_digest
+                    or body.acknowledgement != consolidation.ACKNOWLEDGEMENT):
+                raise ValueError("Review and explicitly approve the exact consolidation preview.")
+            if not job.validate_page:
+                raise RuntimeError("Preview validation unavailable.")
+            job.summary = {k: v for k, v in job.summary.items() if k != "consolidation"}
+        job.validate_page()
+        try:
+            return consolidation.prepare(context, studio_file_operations.operations, body.selection.plan(), review)
+        except ScanInterrupted as exc:
+            raise RuntimeError("Selection changed. Refresh the source preview.") from exc
+
+    return studio_file_operations.run(profile, action)
 
 
 @router.get("/{scan_id}")

@@ -64,6 +64,8 @@ class PersonPreview:
         self.rows = []
         self.destination_names = {}
         self.destination_checks = 0
+        self.review_id = None
+        self.registration_previews = {}
 
     def _clock(self):
         if self.cancelled():
@@ -171,13 +173,18 @@ class PersonPreview:
     def _review(self, db, scope, base, source, volume):
         self.progress({"phase": "Checking registration", "files": self.files})
         rows = []
-        result = ControlledFileRegistrationService(db, self.config, clock=self._clock, entry_guard=self._entry).register(
-            IngestionRegistrationRequest(
-                profile=self.profile, root_id=scope.root_id, folder=scope.folder,
-                recursive=self.plan.recursive, compute_hashes=True, max_files=MAX_FILES,
-                large_scan_threshold=MAX_FILES, apply=False,
-            ), preview_rows=rows,
+        request = IngestionRegistrationRequest(
+            profile=self.profile, root_id=scope.root_id, folder=scope.folder,
+            recursive=self.plan.recursive, compute_hashes=True, max_files=MAX_FILES,
+            large_scan_threshold=MAX_FILES, apply=False,
+            operation_id=f"{self.review_id}-{len(self.registration_previews)}" if self.review_id else None,
+            requested_by="Studio fixture operator" if self.review_id else None,
+            reason="Preserve source membership before reviewed consolidation." if self.review_id else None,
         )
+        result = ControlledFileRegistrationService(db, self.config, clock=self._clock, entry_guard=self._entry).register(
+            request, preview_rows=rows,
+        )
+        self.registration_previews[scope] = (request, result.get("registration_preview_digest"))
         if not result.get("dry_run") or result.get("database_written"):
             raise ScanInterrupted("Registration preview unavailable.")
         self.missing += result.get("missing_count") or 0

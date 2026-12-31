@@ -48,6 +48,19 @@ class GalleryDropdownTests(unittest.TestCase):
                 server.should_exit = True
                 thread.join(10)
 
+    def test_process_person_consolidation(self):
+        self.require_browser()
+        from tools.create_studio_person_fixture import create_person_fixture
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "person"
+            self.run_browser(create_person_fixture(root), "--person-consolidation", {
+                "STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS": "1",
+                "STUDIO_FIXTURE_OPERATIONS_ROOT": str(root),
+            })
+            self.assertTrue((root / "destination_media" / "people" / "example" / "new.jpg").is_file())
+            self.assertTrue((root / "synthetic_media" / "set_1" / "hold.mp4").is_file())
+
     def test_process_person_preview(self):
         self.require_browser()
         from tests.test_ingestion_registration import IngestionRegistrationTests

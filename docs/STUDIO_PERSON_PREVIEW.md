@@ -14,6 +14,21 @@ Use the standard Studio workspace with a registration-compatible catalog. The is
 - The preview is read-only. It does not move or register files, update the catalog, or run model inference. A person label is not identity confirmation.
 - Results are provisional. Conflicts, incomplete checks, unsupported cases, duplicate content, and cross-volume destinations may be blocked or deferred. Recheck registration after any later managed move.
 
+## Guarded consolidation in a disposable fixture
+
+The preparation controls appear only for a complete consolidation preview in an explicitly enabled, marked checkpoint-v2 fixture with source history. Production continues to offer read-only preview. No model or identity assignment runs.
+
+1. Choose **Preview consolidation**. Review the name, source folders, destination, proposed paths and holds. The selection must be complete and current. Blocked or missing entries, unresolved duplicate candidates and unsupported sidecars require review.
+2. Check the backup and registration acknowledgement and select **Prepare move review**. Studio repeats the preview under the fixture writer lease and verifies a database backup before writing. The approval is single-use. Studio registers eligible files in their original folders so the managed mover can use a verified UUID for every file. Existing files keep their IDs. Original groups include deferred companions.
+3. Review the exact paths in **Managed file operations**. Nested paths below each selected source folder are preserved. Deferred files stay at the source. Preparation alone leaves photos in place. Closing this panel keeps any completed registrations and the saved move preview.
+4. Confirm the move separately. The managed mover checks source membership, current content and destinations again. Its own verified backup, checkpoint, cancellation and recovery rules still apply. A normal run therefore creates two backups, one before catalog preparation and one before moving. The move updates existing locations and needs no second registration.
+
+Registration commits per source folder. If a later folder fails, previously committed registrations remain available. Refresh the preview to continue. If the service stops after a move begins, reopen the saved operation and resume that operation using its existing checkpoint. Never start another move to recover a partial one.
+
+For testing, run `python -m tools.create_studio_person_fixture --output <new-empty-fixture-path>` from the repository root with the core environment and `src` on the Python import path. Use the generated configuration as `LIBRARY_MANAGER_CONFIG`, the fixture directory as `STUDIO_FIXTURE_OPERATIONS_ROOT` and `STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS=1`. No fixture flag grants access to a production catalog.
+
+The loopback action `POST /studio/person-previews/{scan_id}/prepare?profile=fixture` requires the exact selection, preview digest and registration acknowledgement. It returns the saved operation ID for the existing managed file API. Previewing alone never creates an operation, backup or catalog record.
+
 ## Source history
 
 The preview shows each file's position and count within its immediate folder, including deferred files. These numbers describe inventory order. They don't establish when a file was downloaded or who appears in it.
@@ -29,7 +44,7 @@ Open a photo's right-hand inspector and choose **Origin & History → Show origi
 
 The [guarded registration writer](CONTROLLED_FILE_REGISTRATION.md#source-history-during-guarded-registration) saves source links alongside file IDs and UUIDs. With the history tables installed, in-place registration automatically captures the full reviewed inventory when it adds files. Only disposable fixtures currently install those tables. There is no startup migration or production backfill.
 
-Consolidation still needs a separate approved execution step. Before any physical change the owner of that step must revalidate the inventory with `PersonPreview.source_inventory()` and persist it with `capture`. After the move, preview registration again at the destination and supply the original `source_history_job_id` on preview and apply. The writer checks exact destination and content evidence and links the original item keys automatically. The Studio preview itself never saves records or moves photos. External download metadata extraction remains future work.
+The fixture workflow registers in place and preserves history before moves. For independently captured inventories that already moved, the guarded registration writer also supports explicit reconciliation by source job ID. External download metadata extraction remains future work.
 
 ## Checks
 
@@ -38,7 +53,7 @@ Run from the repository root in the core Python environment.
 ```powershell
 $env:PYTHONPATH = (Resolve-Path src).Path
 $env:LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE = "1"
-python -m unittest tests.test_studio_person_preview tests.test_studio_source_history tests.test_studio_file_operations tests.test_studio_gallery_ui
+python -m unittest tests.test_studio_person_preview tests.test_studio_source_history tests.test_studio_consolidation tests.test_studio_file_operations tests.test_studio_gallery_ui
 node --check src/library_manager/studio_web/studio_person_preview.js
 git diff --check
 ```

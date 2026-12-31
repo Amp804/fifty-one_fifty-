@@ -132,7 +132,7 @@ const StudioPersonPreview = (() => {
     const text = element('div');
     text.append(element('strong',item.root_id + ' / ' + item.relative_path));
     text.append(element('small','Source folder · file '+item.source_sequence+' of '+item.source_count+' in this inventory'));
-    if (item.destination) text.append(element('p','→ ' + item.destination));
+    if (item.destination && item.classification !== 'deferred') text.append(element('p','→ ' + item.destination));
     text.append(element('small',labels[item.classification] + (item.duplicate ? ' · Duplicate' : '')),
       element('p',explanations.get(item.reason) || item.reason));
     if (item.asset_id) text.append(item.location_uri ? safeLink(item.asset_id,item.location_uri) : element('small',item.asset_id));
@@ -162,9 +162,60 @@ const StudioPersonPreview = (() => {
     }
   }
 
-  function review(job) {
+  function preparation(job, selection) {
+    const area = $('#pp-prepare');
+    const plan = job.summary.consolidation;
+    area.replaceChildren();
+    if (job.summary.preparation_issue) area.append(element('p',job.summary.preparation_issue,'warning'));
+    if (!plan || job.status !== 'complete' || profile !== 'fixture') return;
+    const label = element('label',undefined,'inline-check');
+    const check = element('input');
+    check.type = 'checkbox';
+    check.id = 'pp-approve';
+    label.append(check,'Back up the fixture, save source history and register '+plan.register+' new files in place.');
+    const button = element('button','Prepare move review','primary');
+    button.type = 'button';
+    button.id = 'pp-prepare-moves';
+    button.disabled = true;
+    check.onchange = () => { button.disabled = !check.checked; };
+    const status = element('p');
+    status.setAttribute('role','status');
+    area.append(element('p',plan.moves+' files to review for moving · '+plan.held+' held in place. Moving requires separate confirmation.'),
+      label,button,status);
+    button.onclick = async () => {
+      if (active || !check.checked || scanId !== job.scan_id) return;
+      if (!StudioMoves.canPrepare()) {
+        status.textContent = 'Finish the active managed operation before preparing another.';
+        return;
+      }
+      active = true;
+      ++version;
+      check.disabled = button.disabled = $('#pp-fields').disabled = true;
+      for (const node of document.querySelectorAll('#pp-review button')) node.disabled = true;
+      status.textContent = 'Checking the selection, backing up the fixture and preparing registered files…';
+      report('Preparing consolidation…');
+      try {
+        const result = await request('/'+scanId+'/prepare',{},{
+          selection,preview_digest:plan.digest,acknowledgement:'REGISTER_NEW_FILES'
+        });
+        report(result.registered+' registered · '+result.planned_moves+' ready for move review. No files moved.');
+        await StudioMoves.reviewPrepared(result.operation_id);
+      } catch (error) {
+        report(error.message+' Check saved operations and preview again before retrying.',true);
+        $('#pp-status').scrollIntoView({block:'center'});
+      } finally {
+        scanId = null;
+        active = false;
+        $('#pp-edit').disabled = $('#pp-fields').disabled = false;
+        $('#pp-review').hidden = true;
+      }
+    };
+  }
+
+  function review(job, selection) {
     const summary = job.summary;
     $('#pp-review').hidden = false;
+    $('#pp-edit').disabled = false;
     $('#pp-title').textContent = summary.label + ' · ' + job.result_count + (job.result_count === 1 ? ' file' : ' files');
     const counts = $('#pp-counts');
     counts.replaceChildren();
@@ -185,13 +236,14 @@ const StudioPersonPreview = (() => {
     }
     const notes = $('#pp-notes');
     notes.replaceChildren();
-    if (summary.provisional) notes.append(element('p',
+    if (summary.provisional && !summary.consolidation) notes.append(element('p',
       'Provisional · '+summary.proposed_moves+' paths compared. '+(summary.create_folder ? 'Would create ' : 'Destination ')+
       summary.destination+'. Recheck registration at the destination.', 'warning'));
     if (summary.missing) notes.append(element('p',summary.missing+' catalog paths missing from disk.', 'warning'));
     for (const issue of summary.issues) notes.append(element('p',issue,'warning'));
     if (summary.issue_count > summary.issues.length) notes.append(element('p',summary.issue_count+' issues in total.', 'warning'));
     notes.append(element('small','Duplicates are included in the counts. Analysis coverage has not been checked.'));
+    preparation(job, selection);
     filter = '';
     const drawer = $('#library-management');
     if (!drawer.hidden && $('#person-preview').open && drawer.contains(document.activeElement)) {
@@ -227,7 +279,7 @@ const StudioPersonPreview = (() => {
       const outcome = blocked ? blocked + ' blocked. No changes made.' : 'Preview complete. No changes made.';
       report(job.error || (complete ? outcome :
         job.status === 'cancelled' ? 'Preview cancelled.' : 'Incomplete preview. Review the issues below.'), !complete || blocked > 0);
-      if (job.summary && !job.error && job.status !== 'cancelled') review(job);
+      if (job.summary && !job.error && job.status !== 'cancelled') review(job, body);
     } catch (error) {
       report(error.message,true);
     } finally {
