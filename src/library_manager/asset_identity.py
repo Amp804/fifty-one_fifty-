@@ -9,7 +9,7 @@ decoded-pixel, derivative-family, person, or dataset-membership identity.
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import json
 from pathlib import Path
@@ -4015,6 +4015,41 @@ def _files_index_write_collation_facts(
     return facts, errors
 
 
+def _files_index_probe_schema(
+    conn: sqlite3.Connection,
+    signature: list[tuple[Any, ...]],
+) -> bytes:
+    """Build only the files table and its indexes from the pinned snapshot."""
+
+    with closing(sqlite3.connect(":memory:")) as builder:
+        collations: list[str] = []
+        functions: list[str] = []
+        seen_collations: set[str] = set()
+        seen_functions: set[str] = set()
+        # The signature sorts indexes first. Create the table (including
+        # its implicit autoindexes) before replaying explicit index DDL.
+        for kind, _name, _table, sql in sorted(signature, key=lambda row: row[0] != "table"):
+            if kind == "index" and sql is None:
+                continue
+            prefixes = ("CREATE TABLE ",) if kind == "table" else (
+                "CREATE INDEX ", "CREATE UNIQUE INDEX ",
+            )
+            if not isinstance(sql, str) or not sql.startswith(prefixes):
+                raise sqlite3.OperationalError("unexpected files schema DDL")
+            _execute_probe_schema_ddl(
+                builder,
+                sql,
+                deadline_conn=conn,
+                registered_collations=collations,
+                registered_functions=functions,
+                seen_collations=seen_collations,
+                seen_functions=seen_functions,
+            )
+        # Reopen without any setup callbacks so EXPLAIN still detects every
+        # missing function and collation. No source rows are serialized.
+        return builder.serialize(name="main")
+
+
 def _fresh_main_schema_probe_connection(
     conn: sqlite3.Connection,
 ) -> sqlite3.Connection:
@@ -4031,7 +4066,21 @@ def _fresh_main_schema_probe_connection(
     filename = str(main_rows[0][2]) if main_rows else ""
     probe: sqlite3.Connection | None = None
     try:
-        if filename:
+        if (
+            filename
+            and conn.in_transaction
+            and conn.execute("PRAGMA query_only").fetchone()[0]
+        ):
+            # A pending rollback-journal commit excludes new readers while
+            # waiting for this snapshot to end. Never open a second file
+            # reader here, even briefly, or mix schema versions under WAL.
+            schema = _files_index_probe_schema(conn, source_signature)
+            probe = sqlite3.connect(":memory:")
+            probe.deserialize(schema, name="main")
+            probe.execute("PRAGMA query_only=ON")
+            if _files_parent_schema_signature(probe) != source_signature:
+                raise sqlite3.OperationalError("files index probe schema mismatch")
+        elif filename:
             uri = f"{Path(filename).resolve().as_uri()}?mode=ro"
             probe = sqlite3.connect(uri, uri=True, timeout=0.0)
             probe.execute("PRAGMA query_only=ON")
