@@ -20,12 +20,13 @@ from library_manager.studio_consolidation import ACKNOWLEDGEMENT
 from library_manager.studio_file_operations import FixtureOperationRegistry
 from library_manager.studio_managed_move import StudioManagedMoveExecutor
 from library_manager.studio_scan_jobs import ScanJobRegistry
+from tests.studio_fixture_paths import STUDIO_TEMP_ROOT
 from tools.create_studio_person_fixture import create_person_fixture
 
 
 class ConsolidationTests(unittest.TestCase):
     def setUp(self):
-        temp = self.enterContext(tempfile.TemporaryDirectory())
+        temp = self.enterContext(tempfile.TemporaryDirectory(dir=STUDIO_TEMP_ROOT))
         self.root = Path(temp) / "sample"
         config = create_person_fixture(self.root)
         self.db = load_config(config).database.fixture_path
@@ -64,6 +65,10 @@ class ConsolidationTests(unittest.TestCase):
         path = "person-previews/" + scan["scan_id"]
         job = self.wait(path)
         self.assertEqual(job["status"], "complete", job)
+        if "consolidation" not in job["summary"]:
+            blocked = [item for item in self.api(path + "/results")["items"]
+                       if item["classification"] == "blocked"]
+            self.fail(f"Consolidation unavailable. Job: {job!r}. Blocked items: {blocked!r}")
         review = job["summary"]["consolidation"]
         return path + "/prepare", {"selection": self.selection, "preview_digest": review["digest"],
                                     "acknowledgement": ACKNOWLEDGEMENT}
@@ -83,6 +88,15 @@ class ConsolidationTests(unittest.TestCase):
                 "SELECT * FROM source_items ORDER BY id",
                 "SELECT * FROM source_links ORDER BY item_id",
             ))
+
+    def test_preview_reports_fixture_context_block(self):
+        with patch.dict(os.environ, {"STUDIO_FIXTURE_OPERATIONS_ROOT": ""}):
+            scan = self.api("person-previews", self.selection)
+            job = self.wait("person-previews/" + scan["scan_id"])
+        self.assertEqual(job["status"], "complete", job)
+        self.assertNotIn("consolidation", job["summary"])
+        self.assertEqual(job["summary"]["preparation_issue"],
+                         "Fixture file operations blocked: Missing fixture sandbox.")
 
     def test_source_only_capture_then_read_only_restart(self):
         self.selection["sources"][0]["folder"] = "setX1"

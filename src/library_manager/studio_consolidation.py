@@ -20,7 +20,7 @@ from library_manager.managed_file_move import _digest, _open_readonly
 from library_manager.source_history import capture, inventory_manifest, inventory_positions
 from library_manager.source_registration import _installed
 from library_manager.studio_file_operations import (
-    FixtureOperationsUnavailable, _regular, _writer_lease, fixture_context,
+    _regular, _writer_lease, fixture_context,
 )
 from library_manager.studio_managed_move import detect_move_sidecars
 from library_manager.studio_person_preview import PersonPreview
@@ -73,8 +73,6 @@ def preview_worker(worker):
             try:
                 context = fixture_context("fixture")
                 result["summary"]["consolidation"] = _review(context, worker, result)
-            except FixtureOperationsUnavailable:
-                pass
             except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
                 result["summary"]["preparation_issue"] = str(exc)
         return result
