@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import hashlib
@@ -802,14 +803,26 @@ class LegacyPathReadBoundaryGuardTests(unittest.TestCase):
                 self.assertIn(marker, source)
 
         reviewed_non_legacy_expressions = {
-            ("src/library_manager/config.py", 'Path(str(item["path"]))'),
-            ("src/library_manager/ingestion_preflight.py", 'Path(row["path"])'),
-            ("src/library_manager/ingestion_preflight.py", 'Path(str(row["path"]))'),
-            ("src/library_manager/ingestion_registration.py", 'Path(str(row.get("path") or ""))'),
-            ("src/library_manager/llm_search_preview.py", 'Path(str(thumbnail["path"]))'),
+            ("src/library_manager/config.py", 'Path(str(item["path"]))'): 1,
+            ("src/library_manager/ingestion_preflight.py", 'Path(row["path"])'): 1,
+            ("src/library_manager/ingestion_preflight.py", 'Path(str(row["path"]))'): 1,
+            ("src/library_manager/ingestion_registration.py", 'Path(str(row.get("path") or ""))'): 3,
+            ("src/library_manager/llm_search_preview.py", 'Path(str(thumbnail["path"]))'): 1,
+            # Registration dry-run preview_rows come from preflight's scandir
+            # under the configured root. Catalog matches only annotate those
+            # rows. _review reports or drops incomplete rows. The other uses
+            # build a location URI, count observed objects, project a target,
+            # batch metadata reads bracketed by stat checks, and look up claims.
+            ("src/library_manager/studio_person_preview.py", 'Path(r["path"])'): 6,
+            # SourceItem takes the relative path and stat evidence from the
+            # same discovery rows, with registered identity linked separately.
+            ("src/library_manager/studio_person_preview.py", 'Path(raw["path"])'): 1,
+            # Consolidation receives those same rows after source_inventory()
+            # revalidates them, then checks regular-file status and sidecars.
+            ("src/library_manager/studio_consolidation.py", 'Path(raw["path"])'): 1,
         }
         violations: list[str] = []
-        observed_reviewed: set[tuple[str, str]] = set()
+        observed_reviewed: Counter[tuple[str, str]] = Counter()
         source_roots = (repo / "src" / "library_manager", repo / "tools")
         for source_root in source_roots:
             for path in sorted(source_root.rglob("*.py")):
@@ -822,7 +835,7 @@ class LegacyPathReadBoundaryGuardTests(unittest.TestCase):
                     expression = ast.get_source_segment(source, node) or ""
                     reviewed = (relative, expression)
                     if reviewed in reviewed_non_legacy_expressions:
-                        observed_reviewed.add(reviewed)
+                        observed_reviewed[reviewed] += 1
                     else:
                         violations.append(f"{relative}:{node.lineno}: {expression}")
         self.assertEqual(

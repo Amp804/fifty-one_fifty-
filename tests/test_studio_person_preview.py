@@ -1,6 +1,8 @@
 """Synthetic Process Person integration tests. No production roots or model calls."""
 from contextlib import closing
 import hashlib
+import json
+import os
 import sqlite3
 import threading
 import time
@@ -173,6 +175,40 @@ class PersonPreviewTests(unittest.TestCase):
         res = self.client.get(url + "/results?profile=fixture")
         self.assertEqual(res.status_code, 409)
         self.assertIn("Refresh", res.json()["detail"])
+
+    def test_relocated_root_preview_reads_discovery_path_and_rejects_replacement(self):
+        legacy = self.add("source/item.jpg", b"original")
+        self.seed(["source/item.jpg"], 10000)
+        current_root = self.root.with_name("relocated")
+        self.root.rename(current_root)
+        current = current_root / "source" / legacy.name
+        legacy.parent.mkdir(parents=True)
+        legacy.write_bytes(b"decoy at the stored catalog path")
+        config = json.loads(self.library.config_path.read_text(encoding="utf-8"))
+        config["library_roots"][0].update(root_id="relocated_library", path=str(current_root))
+        self.library.config_path.write_text(json.dumps(config), encoding="utf-8")
+        selection = request("source")
+        selection["sources"][0]["root_id"] = "relocated_library"
+
+        before = self.snapshot()
+        with patch.object(preview, "_metadata_read", side_effect=absent) as metadata:
+            url = self.start(selection)
+            job = self.wait(url)
+            self.assertEqual(job["summary"]["counts"], {"registered": 1}, job)
+            metadata.assert_called_once_with([current])
+        item = self.page(url)["items"][0]
+        self.assertEqual(item["file_id"], 10000)
+        self.assertEqual(item["root_id"], "relocated_library")
+        self.assertEqual(item["location_uri"], current.as_uri())
+        self.assertEqual(self.snapshot(), before)
+
+        details = current.stat()
+        replacement = current_root / "replacement.jpg"
+        replacement.write_bytes(current.read_bytes())
+        os.utime(replacement, ns=(details.st_atime_ns, details.st_mtime_ns))
+        replacement.replace(current)
+        response = self.client.get(url + "/results?profile=fixture")
+        self.assertEqual(response.status_code, 409, response.text)
 
     def test_cross_volume_and_inaccessible_file(self):
         self.add("source/item.jpg", b"one")
