@@ -19,7 +19,7 @@ import time
 from typing import Any
 from uuid import uuid4
 
-from library_manager.studio_move_v2 import fixture_checkpoint_module, v2_guards, v2
+from library_manager.studio_move_v2 import ApprovedInventory, fixture_checkpoint_module, v2_guards, v2
 from library_manager.asset_identity import inspect_asset_identity_schema_connection, validate_asset_id
 from library_manager.config import AppConfig, load_config
 from library_manager.db.readonly import ReadOnlySQLite
@@ -694,7 +694,13 @@ class FixtureOperationRegistry:
                 if (fresh.config_sha256 != context.config_sha256 or fresh.catalog_identity != context.catalog_identity
                         or fresh.marker_evidence != context.marker_evidence):
                     raise ValueError("Fixture changed while awaiting execution.")
-                engine = StudioManagedMoveExecutor(fixture_root=context.root, cancelled=running.cancellation.is_set, progress=progress)
+                person = plan["request"].get("person_manifest")
+                inventory = None
+                if person is not None:
+                    seals = plan["request"].get("person_history")
+                    inventory = ApprovedInventory(person, (seals,) if isinstance(seals, dict) else tuple(seals or ()))
+                engine = StudioManagedMoveExecutor(fixture_root=context.root, cancelled=running.cancellation.is_set,
+                                                   progress=progress, inventory=inventory)
                 operation_id = plan["operation_id"]
                 ledger = _ledger(context, operation_id)
                 engine_path = directory / "engine_preview.json"

@@ -113,14 +113,14 @@ def read_inventory_evidence(conn, evidence):
     if policy not in (LEGACY_POLICY, INVENTORY_POLICY):
         raise ValueError("Source inventory policy is unsupported.")
     header = conn.execute(
-        "SELECT policy,manifest_sha256,recorded_at FROM source_inventories WHERE job_id=?", (evidence["job_id"],)
+        "SELECT policy,manifest_sha256,recorded_at FROM main.source_inventories WHERE job_id=?", (evidence["job_id"],)
     ).fetchone()
     if header is None:
         return None
     rows = [tuple(row) for row in conn.execute(
         "SELECT i.item_key,i.root_id,i.parent,i.relative_path,i.sequence,i.size_bytes,i.mtime_ns,i.sha256,"
         "i.download_event,i.downloaded_at,i.registration_root,i.registration_path,l.file_id,l.asset_id,"
-        "i.id,l.linked_at FROM source_items i LEFT JOIN source_links l ON i.id=l.item_id "
+        "i.id,l.linked_at FROM main.source_items i LEFT JOIN main.source_links l ON i.id=l.item_id "
         "WHERE i.job_id=? ORDER BY i.item_key LIMIT ?", (evidence["job_id"], evidence["count"] + 1)
     )]
     observations = [row[:-2] for row in rows]

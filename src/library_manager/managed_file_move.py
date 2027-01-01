@@ -1325,11 +1325,16 @@ class ManagedFileMoveExecutor:
             for binding in bindings
         )
 
+    def _verify_operation_evidence(self, conn: Any) -> None:
+        """Check any executor-specific evidence inside the checkpoint writer transaction."""
+
     def _apply_database_location(self, conn: sqlite3.Connection, operation_id: str, batch: int, move: Mapping[str, Any], *, deadline: float) -> int:
         payload = encode_prepared_move(move)
         effect_hash = move_effect_sha256(move)
         physical = {"moved": 0}
         def effect(effect_conn: Any) -> int:
+            self._verify_operation_evidence(effect_conn)
+            self._check_deadline(deadline, "mapping evidence verification")
             if self._database_state(effect_conn, move) != "source":
                 raise ManagedFileMoveError("recovery_database_location_mismatch")
             if self._destination_conflicts(
@@ -1429,6 +1434,7 @@ class ManagedFileMoveExecutor:
             if head in {"initialized", "committed"}:
                 if head == "committed" and batch == expected:
                     def terminal(read_conn: Any) -> bool:
+                        self._verify_operation_evidence(read_conn)
                         try:
                             if _database_fact_digests(read_conn) != descriptor["database_facts"]:
                                 return False

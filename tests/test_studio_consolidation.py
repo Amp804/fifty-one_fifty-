@@ -1,4 +1,5 @@
 """Exercise marked v2 Process Person preparation and real managed move recovery."""
+from base64 import urlsafe_b64encode
 from contextlib import closing
 import hashlib
 import json
@@ -15,7 +16,8 @@ from library_manager import studio_consolidation as consolidation, studio_move_v
 from library_manager.api.app import create_app
 from library_manager.api import studio_file_operations as files, studio_person_preview as previews
 from library_manager.config import load_config
-from library_manager.managed_file_move import MOVE_ACKNOWLEDGEMENT
+from library_manager.managed_file_move import MOVE_ACKNOWLEDGEMENT, _digest
+from library_manager.source_history import read_inventory_evidence
 from library_manager.studio_consolidation import ACKNOWLEDGEMENT
 from library_manager.studio_file_operations import FixtureOperationRegistry
 from library_manager.studio_managed_move import StudioManagedMoveExecutor
@@ -208,8 +210,11 @@ class ConsolidationTests(unittest.TestCase):
             receipt = json.loads(conn.execute("SELECT provenance FROM guarded_operations WHERE operation_id=?",
                                               (retry["operation_id"],)).fetchone()[0])
         data = backup.read_bytes()
+        request = self.saved_plan(retry["operation_id"])["request"]
+        inventory_sha = _digest({"manifest": request["person_manifest"], "seals": request["person_history"]})
         self.assertEqual(receipt, {"backup_name": backup.name, "sha256": hashlib.sha256(data).hexdigest(),
-                                   "generation": generation})
+                                   "generation": generation,
+                                   "inventory_sha256": urlsafe_b64encode(bytes.fromhex(inventory_sha)).decode().rstrip("=")})
         backup.write_bytes(data + b"damaged")
         with patch.object(files, "operations", FixtureOperationRegistry()):
             self.api(op+"/resume", approval)
@@ -309,6 +314,181 @@ class ConsolidationTests(unittest.TestCase):
         self.assertEqual(stopped["status"], "blocked", stopped["message"])
         self.assertIn("Source inventory", stopped["message"])
         self.assertFalse(list(self.destination.iterdir()))
+
+    def saved_plan_path(self, operation_id):
+        context = consolidation.fixture_context("fixture")
+        return context.control / operation_id / "plan.json"
+
+    def saved_plan(self, operation_id):
+        return json.loads(self.saved_plan_path(operation_id).read_bytes())
+
+    def media(self):
+        return {path.relative_to(self.root): path.read_bytes()
+                for name in ("synthetic_media", "destination_media")
+                for path in (self.root / name).rglob("*") if path.is_file()}
+
+    def test_inventory_change_between_studio_validation_and_initialization(self):
+        (self.destination / "child").mkdir()
+        result = self.api(*self.preview())
+        op = "file-operations/" + result["operation_id"]
+        approval = {"acknowledgement": MOVE_ACKNOWLEDGEMENT, "preview_digest": self.api(op)["preview_digest"]}
+        before, media, backups = self.rows(), self.media(), self.backups()
+        initialize = studio_move_v2.initialize_v2
+
+        def intervene(*args, **kwargs):
+            # A second connection commits before the backup watcher can see the original state.
+            with closing(sqlite3.connect(self.db, timeout=0)) as writer, writer:
+                self.assertEqual(writer.execute(
+                    "DELETE FROM source_items WHERE job_id LIKE 'registration:%' "
+                    "AND relative_path LIKE '%hold.mp4'"
+                ).rowcount, 1)
+            return initialize(*args, **kwargs)
+
+        with patch.object(studio_move_v2, "initialize_v2", side_effect=intervene) as boundary:
+            self.api(op + "/apply", approval)
+            stopped = self.wait(op)
+        boundary.assert_called_once()
+        self.assertEqual((stopped["status"], stopped["message"]), ("blocked", "source_inventory_changed"))
+        self.assertEqual(self.rows(), before)
+        self.assertEqual(self.media(), media)
+        self.assertEqual(self.backups(), backups)
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.assertIsNone(conn.execute("SELECT 1 FROM guarded_operations WHERE operation_id=?",
+                                           (result["operation_id"],)).fetchone())
+
+    def test_initialization_checks_inventory_under_writer_exclusion(self):
+        result = self.api(*self.preview())
+        op = "file-operations/" + result["operation_id"]
+        approval = {"acknowledgement": MOVE_ACKNOWLEDGEMENT, "preview_digest": self.api(op)["preview_digest"]}
+        verify = studio_move_v2.ApprovedInventory.verify
+        locked = []
+
+        def check(inventory, conn):
+            if isinstance(conn, studio_move_v2.v2.GuardedReadConnection) and not locked:
+                self.assertTrue(conn.in_transaction)
+                with closing(sqlite3.connect(self.db, timeout=0)) as writer:
+                    with self.assertRaises(sqlite3.OperationalError) as error:
+                        writer.execute("BEGIN IMMEDIATE")
+                    self.assertEqual(error.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+                locked.append(True)
+            return verify(inventory, conn)
+
+        with (patch.object(studio_move_v2.ApprovedInventory, "verify", check),
+              patch.object(StudioManagedMoveExecutor, "_perform_physical_rename", side_effect=OSError("pause"))):
+            self.api(op + "/apply", approval)
+            stopped = self.wait(op)
+        self.assertEqual(locked, [True])
+        self.assertEqual((stopped["status"], stopped["progress"]["phase"]), ("paused", "prepared"))
+
+    def test_inventory_changes_at_recovery_mapping_boundary(self):
+        result = self.api(*self.preview())
+        op = "file-operations/" + result["operation_id"]
+        approval = {"acknowledgement": MOVE_ACKNOWLEDGEMENT, "preview_digest": self.api(op)["preview_digest"]}
+        apply_location = StudioManagedMoveExecutor._apply_database_location
+
+        def pause_after_first_mapping(engine, conn, operation_id, batch, move, **kwargs):
+            if batch == 2:
+                raise OSError("Pause before the second physical move")
+            return apply_location(engine, conn, operation_id, batch, move, **kwargs)
+
+        with patch.object(StudioManagedMoveExecutor, "_apply_database_location", pause_after_first_mapping):
+            self.api(op + "/apply", approval)
+            self.assertEqual(self.wait(op)["progress"]["completed"], 1)
+        before, media, backups, history = self.rows(), self.media(), self.backups(), self.history()
+        mutations = [
+            ("source_items", "sequence", 999, "relative_path LIKE '%hold.mp4'"),
+            ("source_items", "download_event", "changed", "relative_path LIKE '%hold.mp4'"),
+            ("source_links", "(file_id,asset_id)",
+             (3, before[3][0]), "relative_path LIKE '%demo_landscape_001.jpg'"),
+        ]
+        for table, column, value, predicate in mutations:
+            with self.subTest(column=column):
+                values = value if isinstance(value, tuple) else (value,)
+                item = "SELECT id FROM source_items WHERE job_id LIKE 'registration:%' AND " + predicate
+                key = "item_id" if table == "source_links" else "id"
+                placeholders = "(?,?)" if len(values) == 2 else "?"
+                update = f"UPDATE {table} SET {column}={placeholders} WHERE {key}=({item})"
+                select = f"SELECT {column.strip('()')} FROM {table} WHERE {key}=({item})"
+
+                def intervene(engine, conn, operation_id, batch, move, **kwargs):
+                    # The controller and engine have already accepted resume.
+                    if not previous:
+                        with closing(sqlite3.connect(self.db, timeout=0)) as writer, writer:
+                            previous.append(writer.execute(select).fetchone())
+                            self.assertEqual(writer.execute(update, values).rowcount, 1)
+                    return apply_location(engine, conn, operation_id, batch, move, **kwargs)
+
+                previous = []
+                with (patch.object(files, "operations", FixtureOperationRegistry()),
+                      patch.object(StudioManagedMoveExecutor, "_apply_database_location", intervene)):
+                    self.api(op + "/resume", approval)
+                    stopped = self.wait(op)
+                self.assertEqual(len(previous), 1)
+                self.assertEqual(stopped["status"], "paused", stopped)
+                self.assertTrue(stopped["recovery_required"])
+                self.assertEqual(stopped["message"], "source_inventory_changed")
+                self.assertEqual(stopped["progress"]["completed"], 1)
+                self.assertEqual(self.rows(), before)
+                self.assertEqual(self.media(), media)
+                self.assertEqual(self.backups(), backups)
+                with closing(sqlite3.connect(self.db)) as writer, writer:
+                    self.assertEqual(writer.execute(select).fetchone(), values)
+                    writer.execute(update, previous[0])
+                self.assertEqual(self.history(), history)
+
+        with patch.object(files, "operations", FixtureOperationRegistry()):
+            self.api(op + "/resume", approval)
+            self.assertEqual(self.wait(op)["status"], "complete")
+        self.assertEqual(self.history(), history)
+        self.assertEqual(self.backups(), backups)
+
+    def test_resume_rejects_resealed_plan_even_if_it_matches_live_inventory(self):
+        operation_id = self.api(*self.preview())["operation_id"]
+        op = "file-operations/" + operation_id
+        plan_path = self.saved_plan_path(operation_id)
+        plan = self.saved_plan(operation_id)
+        approval = {"acknowledgement": MOVE_ACKNOWLEDGEMENT, "preview_digest": _digest(plan)}
+        with patch.object(StudioManagedMoveExecutor, "_perform_physical_rename", side_effect=OSError("pause")):
+            self.api(op + "/apply", approval)
+            self.assertEqual(self.wait(op)["status"], "paused")
+        before, media, backups = self.rows(), self.media(), self.backups()
+
+        seal, = plan["request"]["person_history"]
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE source_inventories SET recorded_at='changed' WHERE job_id=?", (seal["job_id"],))
+            del seal["records"]
+            seal["records"], _ = read_inventory_evidence(conn, seal)
+        plan_path.write_text(json.dumps(plan), encoding="utf-8")
+        with patch.object(files, "operations", FixtureOperationRegistry()):
+            self.api(op + "/resume", approval | {"preview_digest": _digest(plan)})
+            stopped = self.wait(op)
+        self.assertEqual((stopped["status"], stopped["message"]), ("paused", "source_inventory_authorization_mismatch"))
+        self.assertEqual(self.rows(), before)
+        self.assertEqual(self.media(), media)
+        self.assertEqual(self.backups(), backups)
+
+    def test_resume_preexisting_operation_with_unbound_receipt(self):
+        operation_id = self.api(*self.preview())["operation_id"]
+        op = "file-operations/" + operation_id
+        approval = {"acknowledgement": MOVE_ACKNOWLEDGEMENT, "preview_digest": self.api(op)["preview_digest"]}
+        initialize = studio_move_v2.v2.initialize_guarded_operation
+
+        def initialize_legacy(conn, *, provenance, **kwargs):
+            receipt = json.loads(provenance)
+            del receipt["inventory_sha256"]
+            return initialize(conn, provenance=json.dumps(receipt), **kwargs)
+
+        with (patch.object(studio_move_v2.v2, "initialize_guarded_operation", initialize_legacy),
+              patch.object(StudioManagedMoveExecutor, "_perform_physical_rename", side_effect=OSError("pause"))):
+            self.api(op + "/apply", approval)
+            paused = self.wait(op)
+            self.assertEqual((paused["status"], paused["progress"]["phase"]), ("paused", "prepared"), paused["message"])
+        backups = self.backups()
+        with patch.object(files, "operations", FixtureOperationRegistry()):
+            self.api(op + "/resume", approval)
+            resumed = self.wait(op)
+            self.assertEqual(resumed["status"], "complete", resumed["message"])
+        self.assertEqual(self.backups(), backups)
 
     def test_registration_inventory_is_rechecked_after_restart(self):
         self.selection["sources"].append({"root_id": "demo", "folder": "setX1"})
