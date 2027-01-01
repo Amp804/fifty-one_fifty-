@@ -31,6 +31,11 @@ class RelativePathIdentity:
     canonical_path: str
     identity_key: str
 
+    @property
+    def filesystem_path(self) -> str:
+        """Use Windows separators while retaining the validated Unicode spelling."""
+        return str(PureWindowsPath(self.supplied_path))
+
     def to_dict(self) -> dict[str, str]:
         return {
             "supplied_path": self.supplied_path,
@@ -120,10 +125,20 @@ def canonical_absolute_path_key(value: str | os.PathLike[str]) -> str:
     return os.path.normcase(absolute).casefold()
 
 
+def filesystem_absolute_path_key(value: str | os.PathLike[str]) -> str:
+    """Compare physical paths without substituting canonically equivalent Unicode."""
+    return os.path.normcase(os.path.abspath(os.fspath(value)))
+
+
 def join_root_relative(root: str | os.PathLike[str], relative_path: Any) -> Path:
     identity = canonicalize_relative_path(relative_path)
     relative_parts = PureWindowsPath(identity.canonical_path).parts
     return Path(root).joinpath(*relative_parts)
+
+
+def join_root_relative_exact(root: str | os.PathLike[str], relative_path: Any) -> Path:
+    identity = canonicalize_relative_path(relative_path)
+    return Path(root).joinpath(*PureWindowsPath(identity.filesystem_path).parts)
 
 
 def path_is_equal_or_beneath(

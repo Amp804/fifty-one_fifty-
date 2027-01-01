@@ -28,12 +28,13 @@ from library_manager.db.controlled_writer import (
     REGISTRATION_MAX_APPLY_BYTES,
     REGISTRATION_MAX_APPLY_CANDIDATES,
     RegistrationDeadlineExceededError,
+    RegistrationGuardedRecoveryActiveError,
     ControlledSQLiteWriter,
     capture_registration_database_identity,
 )
 from library_manager.db.readonly import QueryTimeoutError, ReadOnlySQLite
 from library_manager.db.repositories import display_path
-from library_manager.image_io.formats import is_image_extension
+from library_manager.image_io.formats import is_image_extension, known_image_signature_extensions
 from library_manager.ingestion_preflight import (
     ALLOWED_SOURCE_TYPES,
     DEFAULT_LARGE_SCAN_THRESHOLD,
@@ -59,7 +60,8 @@ from library_manager.path_identity import (
     PathIdentityError,
     canonical_absolute_path_key,
     canonicalize_relative_path,
-    join_root_relative,
+    filesystem_absolute_path_key,
+    join_root_relative_exact,
     path_is_equal_or_beneath,
 )
 from library_manager.workflow_policy import (
@@ -425,6 +427,9 @@ class ControlledFileRegistrationService:
                 preview["registration_sha256_failure_count"] = len(
                     hash_failures
                 )
+            preview["registration_content_review"] = self._registration_content_review(
+                retained_rows, sample_limit=normalized.sample_limit
+            )
         confirmation_valid = normalized.confirmation_token == REGISTRATION_CONFIRMATION_TOKEN
         provenance_blocked_reasons = self._apply_provenance_blocked_reasons(normalized)
         path_identity_assessment = self._registration_path_identity_assessment(
@@ -567,6 +572,8 @@ class ControlledFileRegistrationService:
         preflight_complete = self._preflight_complete(preview)
         warnings = list(preview.get("warnings") or [])
         blocked_reasons = list(preview.get("blocked_reasons") or [])
+        if (schema_guard.get("asset_identity_plan") or {}).get("guarded_recovery_active"):
+            blocked_reasons.append("An active guarded operation must finish recovery before registration.")
         if apply_requested and not workflow_assessment["explicit_registration_allowed"]:
             blocked_reasons.extend(workflow_assessment["blocked_reasons"])
         if apply_requested:
@@ -941,6 +948,7 @@ class ControlledFileRegistrationService:
             AssetIdentityMigrationRequiredError,
             DatabaseIdentityChangedError,
             RegistrationDeadlineExceededError,
+            RegistrationGuardedRecoveryActiveError,
         ) as exc:
             caller_local_trigger_conflict = isinstance(
                 exc,
@@ -953,6 +961,7 @@ class ControlledFileRegistrationService:
             deadline_exceeded = isinstance(
                 exc, RegistrationDeadlineExceededError
             )
+            guarded_recovery_active = isinstance(exc, RegistrationGuardedRecoveryActiveError)
             blocked_reasons.append(str(exc))
             blocked_result = self._result_payload(
                 request=normalized,
@@ -991,6 +1000,8 @@ class ControlledFileRegistrationService:
                     if deadline_exceeded
                     else "database identity revalidation blocked registration writes"
                     if database_identity_changed
+                    else "active guarded recovery blocked registration writes"
+                    if guarded_recovery_active
                     else "asset identity migration guard blocked registration writes"
                 ),
                 schema_guard=(
@@ -1000,7 +1011,7 @@ class ControlledFileRegistrationService:
                     }
                     if caller_local_trigger_conflict
                     else schema_guard
-                    if database_identity_changed or deadline_exceeded
+                    if database_identity_changed or deadline_exceeded or guarded_recovery_active
                     else {
                         **schema_guard,
                         "schema_compatible": False,
@@ -1333,6 +1344,7 @@ class ControlledFileRegistrationService:
                     if _registration_stat_evidence(opened) != before_evidence:
                         raise ValueError("candidate changed before content read")
                     hasher = hashlib.sha256()
+                    signature = b""
                     while True:
                         self._assert_apply_deadline(
                             deadline, "preview_hash_read"
@@ -1340,6 +1352,8 @@ class ControlledFileRegistrationService:
                         chunk = os.read(descriptor, 1024 * 1024)
                         if not chunk:
                             break
+                        if not signature:
+                            signature = chunk[:16]
                         hasher.update(chunk)
                     if (
                         _registration_stat_evidence(os.fstat(descriptor))
@@ -1351,6 +1365,7 @@ class ControlledFileRegistrationService:
                 if _registration_stat_evidence(os.lstat(path)) != before_evidence:
                     raise ValueError("candidate changed after content read")
                 row["_registration_sha256"] = hasher.hexdigest()
+                row["_known_image_signature_extensions"] = known_image_signature_extensions(signature)
             except RegistrationDeadlineExceededError:
                 raise
             except (KeyError, OSError, RuntimeError, ValueError) as exc:
@@ -1361,6 +1376,37 @@ class ControlledFileRegistrationService:
                     }
                 )
         return failures
+
+    @staticmethod
+    def _registration_content_review(rows: list[dict[str, Any]], *, sample_limit: int) -> dict[str, Any]:
+        """Hold byte-identical peers and known extension mismatches without renaming."""
+        by_digest: dict[str, list[dict[str, Any]]] = {}
+        mismatches = []
+        for row in rows:
+            if row.get("supported") and (digest := row.get("_registration_sha256")):
+                by_digest.setdefault(digest, []).append(row)
+            allowed = row.get("_known_image_signature_extensions")
+            extension = Path(str(row.get("path") or "")).suffix.lower()
+            if row.get("classification") == "new" and allowed and extension not in allowed:
+                row["classification"] = "unsupported"
+                row["reason"] = "Recognized image signature does not match the filename extension."
+                mismatches.append(row["relative_path"])
+        groups = [group for group in by_digest.values() if len(group)>1]
+        held = []
+        for group in groups:
+            for row in group:
+                if row.get("classification") == "new":
+                    row["classification"] = "exact_duplicate_in_scope"
+                    row["reason"] = "Exact SHA-256 matches another file in the reviewed scope."
+                    held.append(row["relative_path"])
+        return {
+            "known_signature_mismatch_count": len(mismatches),
+            "known_signature_mismatch_sample": mismatches[:sample_limit],
+            "same_scope_duplicate_group_count": len(groups),
+            "same_scope_duplicate_file_count": sum(map(len, groups)),
+            "same_scope_new_duplicate_hold_count": len(held),
+            "same_scope_new_duplicate_hold_sample": held[:sample_limit],
+        }
 
     def _registration_preview_descriptor(
         self,
@@ -1835,7 +1881,6 @@ class ControlledFileRegistrationService:
             row
             for row in rows
             if row.get("relative_path")
-            and row.get("classification") != "unsupported"
         ]
         row_numbers = {id(row): index for index, row in enumerate(assessed_rows, start=1)}
         conflicts_by_row: dict[int, dict[str, Any]] = {}
@@ -1880,18 +1925,27 @@ class ControlledFileRegistrationService:
                     f"Root-relative path has no safe canonical Windows identity: {exc}",
                 )
                 continue
-            supplied_windows = str(
-                PureWindowsPath(relative_path.replace("/", "\\"))
-            )
-            if supplied_windows != identity.canonical_path:
+            if relative_path != identity.filesystem_path:
                 add_conflict(
                     row,
-                    "Root-relative path spelling is not canonical NFC Windows form.",
+                    "Discovered root-relative path is not in literal Windows form.",
                 )
                 continue
             row["_registration_relative_identity_key"] = identity.identity_key
-            row["_registration_canonical_relative_path"] = identity.canonical_path
             relative_groups.setdefault(identity.identity_key, []).append(row)
+
+            if row.get("classification") == "unsupported":
+                continue
+            if (
+                relative_path != identity.canonical_path
+                and row.get("classification") == "new"
+                and not row.get("_registration_sha256")
+            ):
+                add_conflict(
+                    row,
+                    "Registration of this Unicode spelling requires exact SHA-256 evidence.",
+                )
+                continue
 
             absolute_path = str(row.get("path") or "")
             if not absolute_path or not Path(absolute_path).is_absolute():
@@ -1903,18 +1957,18 @@ class ControlledFileRegistrationService:
             absolute_key = canonical_absolute_path_key(absolute_path)
             row["_registration_absolute_identity_key"] = absolute_key
             if root is not None and root_path is not None:
-                configured_expected_path = join_root_relative(
+                configured_expected_path = join_root_relative_exact(
                     root.path,
-                    identity.canonical_path,
+                    relative_path,
                 )
                 if (
-                    canonical_absolute_path_key(configured_expected_path)
-                    != absolute_key
+                    filesystem_absolute_path_key(configured_expected_path)
+                    != filesystem_absolute_path_key(absolute_path)
                 ):
                     add_conflict(
                         row,
                         "Discovered absolute path does not match the configured "
-                        "root spelling plus canonical root-relative path.",
+                        "root spelling plus literal root-relative path.",
                     )
                     continue
                 retained_root = str(
@@ -1932,9 +1986,9 @@ class ControlledFileRegistrationService:
                     )
                     continue
                 absolute_key = canonical_absolute_path_key(
-                    join_root_relative(
+                    join_root_relative_exact(
                         root_path,
-                        identity.canonical_path,
+                        relative_path,
                     )
                 )
                 row["_registration_absolute_identity_key"] = absolute_key
@@ -2208,7 +2262,7 @@ class ControlledFileRegistrationService:
 
     def _schema_guard_snapshot(self) -> dict[str, Any]:
         if not self.db.table_exists("files"):
-            identity_plan = plan_asset_identity_backfill(self.db)
+            identity_plan = plan_asset_identity_backfill(self.db, allow_checkpoint_v2=True)
             return {
                 "schema_compatible": False,
                 "files_schema_compatible": False,
@@ -2259,7 +2313,7 @@ class ControlledFileRegistrationService:
                 }
             )
         files_schema_compatible = not missing_required_columns and not incompatible_columns
-        identity_plan = plan_asset_identity_backfill(self.db)
+        identity_plan = plan_asset_identity_backfill(self.db, allow_checkpoint_v2=True)
         asset_identity_migration_required = bool(identity_plan.get("backfill_required"))
         schema_compatible = files_schema_compatible and not asset_identity_migration_required
         return {
@@ -2460,17 +2514,14 @@ class ControlledFileRegistrationService:
         root_defaults: dict[str, Any],
         resolved_root_name: str,
     ) -> dict[str, Any]:
-        relative_identity = canonicalize_relative_path(
-            str(row.get("relative_path") or "")
-        )
-        relative_path = relative_identity.canonical_path
-        relative_windows = PureWindowsPath(relative_path.replace("/", "\\"))
+        relative_path = str(row.get("relative_path") or "")
+        relative_windows = PureWindowsPath(relative_path)
         parent_folder = str(relative_windows.parent)
         if parent_folder in {".", ""}:
             parent_folder = resolved_root_name
         top_folder = str(relative_windows.parts[0]) if len(relative_windows.parts) > 1 else "_root"
         absolute_path = str(
-            join_root_relative(root_path, relative_identity.canonical_path)
+            join_root_relative_exact(root_path, relative_path)
         )
         now = _utc_now()
         return {
@@ -2594,6 +2645,7 @@ class ControlledFileRegistrationService:
         identities = read_asset_identities(
             self.db,
             [int(row["existing_file_id"]) for row in existing_rows],
+            allow_checkpoint_v2=True,
         )
         result: list[dict[str, Any]] = []
         for row in sorted(existing_rows, key=lambda item: int(item["existing_file_id"])):
@@ -3474,6 +3526,8 @@ def _descriptor_readiness_facts(
             "asset_identity_migration_required"
         ),
         "asset_identity_schema_version": plan.get("schema_version"),
+        "checkpoint_validation_version": (plan.get("schema") or {}).get("checkpoint_validation_version"),
+        "guarded_recovery_active": bool(plan.get("guarded_recovery_active")),
         "asset_identity_total_files": plan.get("total_files"),
         "asset_identity_mapped_files": plan.get("mapped_files"),
         "asset_identity_missing_files": plan.get("missing_files"),

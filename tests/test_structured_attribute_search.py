@@ -1,6 +1,5 @@
-from contextlib import closing
+from contextlib import ExitStack, closing
 import json
-import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -18,7 +17,7 @@ from library_manager.structured_attribute_search import Search, compile_person, 
 from library_manager.db.readonly import ReadOnlySQLite
 from tools.create_studio_move_fixture import create_move_fixture
 
-AREA = Path(r'G:\Programs\fifty_one_fifty\logs\runs\studio_people_phase1')
+from tests.studio_fixture_paths import PEOPLE_FIXTURE_AREA as AREA, people_fixture_environment
 
 
 def predicate(field, op, *values, unit=None):
@@ -31,14 +30,15 @@ def group(op, *children):
 
 class StructuredSearchTests(unittest.TestCase):
     def setUp(self):
+        AREA.mkdir(exist_ok=True)
         self.temp = tempfile.TemporaryDirectory(dir=AREA)
         self.root = Path(self.temp.name) / 'fixture'
         config = create_move_fixture(self.root, 120 if self._testMethodName == 'test_scalable_indexed_predicates' else 6)
         self.path = self.root / 'studio_demo.sqlite'
-        self.env = patch.dict(os.environ, dict(LIBRARY_MANAGER_CONFIG=str(config),
+        self.env = ExitStack()
+        self.env.enter_context(people_fixture_environment(dict(LIBRARY_MANAGER_CONFIG=str(config),
             LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE='1', STUDIO_FIXTURE_OPERATIONS_ROOT=str(self.root),
-            STUDIO_ENABLE_FIXTURE_PEOPLE='1', STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS='0'))
-        self.env.start()
+            STUDIO_ENABLE_FIXTURE_PEOPLE='1', STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS='0')))
         migrate('fixture'); attributes('fixture'); classification('fixture'); associations('fixture')
         with closing(sqlite3.connect(self.path)) as conn:
             self.people = dict(conn.execute('SELECT identity_id,person_uuid FROM identities'))
@@ -60,10 +60,10 @@ class StructuredSearchTests(unittest.TestCase):
             dict(key='race', state='known', value=['Example C'], source='manual'),
             dict(key='sex', state='known', value=['Example Y'], source='manual'),
             dict(key='height', state='known', value=1.9, unit='m', source='manual')])
-        self.client = TestClient(create_app())
+        self.client = TestClient(create_app(studio_fixture=True))
 
     def tearDown(self):
-        self.client.close(); self.env.stop(); self.temp.cleanup()
+        self.client.close(); self.env.close(); self.temp.cleanup()
 
     def search(self, person=None, target='people', **kwargs):
         body = dict(target=target, person=person, **kwargs)
@@ -126,7 +126,7 @@ class StructuredSearchTests(unittest.TestCase):
         self.assertEqual(Search.model_validate(restored.model_dump()), restored)
         self.assertEqual(self.ids(expr), [1])
         # New client restores the serialized contract without an in-memory session.
-        with TestClient(create_app()) as client:
+        with TestClient(create_app(studio_fixture=True)) as client:
             response = client.post('/studio/search/attributes?profile=fixture',json=restored.model_dump())
             self.assertEqual(response.json()['data']['items'], result['items'])
         self.assertEqual(self.path.read_bytes(), before)
@@ -212,7 +212,7 @@ class StructuredSearchTests(unittest.TestCase):
                     self.assertEqual(len(result['items']),limit)
                 counts[f'{target}_{limit}']=len(calls)
             self.assertLessEqual(counts[f'{target}_60']-counts[f'{target}_1'],5,counts)
-        (AREA/'structured-search-query-plan.json').write_text(json.dumps({'people':plan,'numeric':number_plan,'gallery':gallery_plan,'query_counts':counts},indent=2))
+        (Path(self.temp.name)/'structured-search-query-plan.json').write_text(json.dumps({'people':plan,'numeric':number_plan,'gallery':gallery_plan,'query_counts':counts},indent=2))
 
 
 if __name__ == '__main__':

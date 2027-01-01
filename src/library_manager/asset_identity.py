@@ -9,7 +9,7 @@ decoded-pixel, derivative-family, person, or dataset-membership identity.
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import json
 from pathlib import Path
@@ -2056,21 +2056,35 @@ def _inspect_asset_identity_schema_connection(
     }
 
 
-def inspect_asset_identity_schema(db: ReadOnlySQLite) -> dict[str, Any]:
+def inspect_asset_identity_schema(
+    db: ReadOnlySQLite, *, allow_checkpoint_v2: bool = False
+) -> dict[str, Any]:
     with db.read_snapshot() as conn:
         db.check_snapshot_deadline(conn)
         result = inspect_asset_identity_schema_connection(conn)
+        if allow_checkpoint_v2 and not result["schema_ready"]:
+            db.check_snapshot_deadline(conn)
+            result = inspect_asset_identity_schema_connection(conn, checkpoint_version=2)
         db.check_snapshot_deadline(conn)
         return result
 
 
 def inspect_asset_identity_coverage_connection(
     conn: sqlite3.Connection,
+    *,
+    allow_checkpoint_v2: bool = False,
 ) -> dict[str, Any]:
     """Inspect schema and coverage using the caller's current snapshot."""
 
     schema_internal = _inspect_asset_identity_schema_connection(conn)
+    checkpoint_validation_version = 1
+    if allow_checkpoint_v2 and not schema_internal["schema_ready"]:
+        candidate = _inspect_asset_identity_schema_connection(conn, checkpoint_version=2)
+        if candidate["schema_ready"]:
+            schema_internal = candidate
+            checkpoint_validation_version = 2
     schema = _public_schema_facts(schema_internal)
+    schema["checkpoint_validation_version"] = checkpoint_validation_version
     coverage_unavailable_reasons: list[str] = []
     if schema_internal["inspection_errors"]:
         coverage_unavailable_reasons.append(
@@ -2410,12 +2424,23 @@ def inspect_asset_identity_coverage(db: ReadOnlySQLite) -> dict[str, Any]:
         return result
 
 
-def plan_asset_identity_backfill(db: ReadOnlySQLite) -> dict[str, Any]:
+def asset_identity_guarded_recovery_active(conn: sqlite3.Connection) -> bool:
+    """Observe active recovery only after exact v2 schema validation."""
+    return conn.execute(
+        "SELECT 1 FROM main.guarded_operations WHERE lifecycle='active' OR terminal_at IS NULL LIMIT 1"
+    ).fetchone() is not None
+
+
+def plan_asset_identity_backfill(db: ReadOnlySQLite, *, allow_checkpoint_v2: bool = False) -> dict[str, Any]:
     """Return one snapshot-consistent read-only migration/backfill plan."""
 
     with db.read_snapshot() as conn:
         db.check_snapshot_deadline(conn)
-        coverage = inspect_asset_identity_coverage_connection(conn)
+        coverage = inspect_asset_identity_coverage_connection(conn, allow_checkpoint_v2=allow_checkpoint_v2)
+        recovery_active = (
+            coverage["schema"]["checkpoint_validation_version"] == 2
+            and asset_identity_guarded_recovery_active(conn)
+        )
         db.check_snapshot_deadline(conn)
         query_only = int(conn.execute("PRAGMA query_only").fetchone()[0]) == 1
         db.check_snapshot_deadline(conn)
@@ -2429,6 +2454,7 @@ def plan_asset_identity_backfill(db: ReadOnlySQLite) -> dict[str, Any]:
         "expected_schema_version": ASSET_IDENTITY_SCHEMA_VERSION,
         "schema_status": schema["schema_status"],
         "schema_ready": schema["schema_ready"],
+        "guarded_recovery_active": recovery_active,
         "coverage_ready": coverage["coverage_ready"],
         "write_ready": bool(
             schema["schema_ready"] and coverage["coverage_ready"]
@@ -2487,9 +2513,14 @@ def read_asset_identities(
     file_ids: Sequence[int],
     *,
     lookup_only: bool = False,
+    allow_checkpoint_v2: bool = False,
 ) -> dict[int, str]:
-    """Read mappings, optionally allowing schemas with extra mutation triggers."""
-    schema = inspect_asset_identity_schema(db)
+    """Read mappings using either display lookup or strict identity validation.
+
+    Strict readers can opt into the maintained v2 foundation without changing
+    the readiness contract for existing callers or the registration writer.
+    """
+    schema = inspect_asset_identity_schema(db, allow_checkpoint_v2=allow_checkpoint_v2 and not lookup_only)
     readiness_key = "lookup_ready" if lookup_only else "schema_ready"
     if not schema[readiness_key]:
         return {}
@@ -2838,11 +2869,13 @@ def require_asset_identity_schema(conn: sqlite3.Connection) -> dict[str, Any]:
 
 def require_asset_identity_write_ready(
     conn: sqlite3.Connection,
+    *,
+    allow_checkpoint_v2: bool = False,
 ) -> dict[str, Any]:
     """Fail closed unless the active transaction has complete identity coverage."""
 
     _require_identity_mutation_context(conn)
-    coverage = inspect_asset_identity_coverage_connection(conn)
+    coverage = inspect_asset_identity_coverage_connection(conn, allow_checkpoint_v2=allow_checkpoint_v2)
     if not coverage["schema_ready"]:
         reasons = [
             *coverage["schema"]["missing_objects"],
@@ -3982,6 +4015,41 @@ def _files_index_write_collation_facts(
     return facts, errors
 
 
+def _files_index_probe_schema(
+    conn: sqlite3.Connection,
+    signature: list[tuple[Any, ...]],
+) -> bytes:
+    """Build only the files table and its indexes from the pinned snapshot."""
+
+    with closing(sqlite3.connect(":memory:")) as builder:
+        collations: list[str] = []
+        functions: list[str] = []
+        seen_collations: set[str] = set()
+        seen_functions: set[str] = set()
+        # The signature sorts indexes first. Create the table (including
+        # its implicit autoindexes) before replaying explicit index DDL.
+        for kind, _name, _table, sql in sorted(signature, key=lambda row: row[0] != "table"):
+            if kind == "index" and sql is None:
+                continue
+            prefixes = ("CREATE TABLE ",) if kind == "table" else (
+                "CREATE INDEX ", "CREATE UNIQUE INDEX ",
+            )
+            if not isinstance(sql, str) or not sql.startswith(prefixes):
+                raise sqlite3.OperationalError("unexpected files schema DDL")
+            _execute_probe_schema_ddl(
+                builder,
+                sql,
+                deadline_conn=conn,
+                registered_collations=collations,
+                registered_functions=functions,
+                seen_collations=seen_collations,
+                seen_functions=seen_functions,
+            )
+        # Reopen without any setup callbacks so EXPLAIN still detects every
+        # missing function and collation. No source rows are serialized.
+        return builder.serialize(name="main")
+
+
 def _fresh_main_schema_probe_connection(
     conn: sqlite3.Connection,
 ) -> sqlite3.Connection:
@@ -3998,7 +4066,21 @@ def _fresh_main_schema_probe_connection(
     filename = str(main_rows[0][2]) if main_rows else ""
     probe: sqlite3.Connection | None = None
     try:
-        if filename:
+        if (
+            filename
+            and conn.in_transaction
+            and conn.execute("PRAGMA query_only").fetchone()[0]
+        ):
+            # A pending rollback-journal commit excludes new readers while
+            # waiting for this snapshot to end. Never open a second file
+            # reader here, even briefly, or mix schema versions under WAL.
+            schema = _files_index_probe_schema(conn, source_signature)
+            probe = sqlite3.connect(":memory:")
+            probe.deserialize(schema, name="main")
+            probe.execute("PRAGMA query_only=ON")
+            if _files_parent_schema_signature(probe) != source_signature:
+                raise sqlite3.OperationalError("files index probe schema mismatch")
+        elif filename:
             uri = f"{Path(filename).resolve().as_uri()}?mode=ro"
             probe = sqlite3.connect(uri, uri=True, timeout=0.0)
             probe.execute("PRAGMA query_only=ON")

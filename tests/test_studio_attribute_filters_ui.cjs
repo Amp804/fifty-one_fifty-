@@ -18,10 +18,10 @@ const assert=require('node:assert/strict'),path=require('node:path'),{chromium}=
    const response=p.waitForResponse(r=>r.request().method()==='POST'&&r.url().includes(target==='people'?'/search/attributes':'/search/query'));
    await root.getByRole('button',{name:'Apply attribute filters',exact:true}).click();const r=await response;assert.equal(r.status(),200,await r.text());
    const result=(await r.json()).data;assert.deepEqual(result.items.map(x=>target==='people'?x.canonical_label:x.file_id),expected);
-   await p.waitForFunction(()=>document.querySelector('#grid').getAttribute('aria-busy')==='false');
+   await p.locator('#grid[aria-busy="false"]').waitFor({state:'attached'});
    if(target==='gallery')assert.deepEqual(await p.locator('#grid .photo-card').evaluateAll(cards=>cards.map(c=>Number(c.dataset.fileId))),expected);
  }
- async function reset(){await open();await root.getByRole('button',{name:'Reset attribute filters',exact:true}).click();await p.waitForFunction(()=>document.querySelector('#grid').getAttribute('aria-busy')==='false');}
+ async function reset(){await open();await root.getByRole('button',{name:'Reset attribute filters',exact:true}).click();await p.locator('#grid[aria-busy="false"]').waitFor({state:'attached'});}
  const first=[1,2,...Array.from({length:46},(_,i)=>i+6)];
  try{
   await p.goto(base+'/studio?profile=fixture');await p.locator('#grid[aria-busy=false] .photo-card').first().waitFor();
@@ -39,7 +39,7 @@ const assert=require('node:assert/strict'),path=require('node:path'),{chromium}=
   await reset();await add('Physical characteristics','Complexion','missing');await apply([1,3]);
   await reset();let c=await section('Image classification');await c.getByLabel('SFW',{exact:true}).check();await apply([2]);await c.getByLabel('SFW',{exact:true}).uncheck();await c.getByLabel('NSFW',{exact:true}).check();await apply([1]);
   await reset();await add('Additional attributes','Favorite sport','exact',['Hiking']);await apply(first);
-  await p.locator('#active-filters').getByRole('button',{name:/Favorite sport/}).click();await p.waitForFunction(()=>document.querySelector('#grid').getAttribute('aria-busy')==='false');
+  await p.locator('#active-filters').getByRole('button',{name:/Favorite sport/}).click();await p.locator('#grid[aria-busy="false"]').waitFor({state:'attached'});
   await p.locator('nav [data-view=people]').click();await p.getByRole('heading',{name:'People',exact:true}).waitFor();
   await add('Demographics','Race','any',['example a','example c']);await apply(['Demo Alex','Demo Sam'],'people');
   await p.screenshot({path:path.join(process.env.STUDIO_TEST_SCREENSHOTS,'attribute-people-filters.png'),animations:'disabled'});
@@ -53,11 +53,11 @@ const assert=require('node:assert/strict'),path=require('node:path'),{chromium}=
   await p.keyboard.press('Escape');assert.equal(await p.locator('#filter-toggle').getAttribute('aria-expanded'),'false');assert.equal(await p.locator('#filter-toggle').evaluate(e=>e===document.activeElement),true);await open();assert.equal(await group.locator('.attribute-condition').count(),2);
   await reset();await p.locator('nav [data-view=photos]').click();await p.locator('#grid[aria-busy=false] .photo-card').first().waitFor();await add('Demographics','Race','exact',['example a']);await apply(first);
   await p.locator('#q').fill('002');await apply([2]);await p.locator('#q').fill('');await apply(first);
-  await p.locator('#within-results').click();await p.waitForFunction(()=>document.querySelector('#grid').getAttribute('aria-busy')==='false');await open();c=await section('Image classification');await c.getByLabel('SFW',{exact:true}).check();await apply([2]);
-  await p.locator('#back-results').click();await p.waitForFunction(()=>document.querySelector('#grid').getAttribute('aria-busy')==='false');assert.equal(await p.locator('#grid .photo-card').count(),48);
+  await p.locator('#within-results').click();await p.locator('#grid[aria-busy="false"]').waitFor({state:'attached'});await open();c=await section('Image classification');await c.getByLabel('SFW',{exact:true}).check();await apply([2]);
+  await p.locator('#back-results').click();await p.locator('#grid[aria-busy="false"]').waitFor({state:'attached'});assert.equal(await p.locator('#grid .photo-card').count(),48);
   await p.locator('#grid .photo-open').first().click();await p.locator('#inspector').waitFor({state:'visible'});await p.locator('#close-inspector').click();assert.match(await p.locator('#active-filters').innerText(),/Race/);
   await p.setViewportSize({width:520,height:850});await open();assert.ok(await root.getByRole('button',{name:'Apply attribute filters',exact:true}).isVisible());
-  await p.locator('#clear').click();await p.waitForFunction(()=>document.querySelector('#grid').getAttribute('aria-busy')==='false');assert.equal(await p.locator('#active-filters').isHidden(),true);
+  await p.locator('#clear').click();await p.locator('#grid[aria-busy="false"]').waitFor({state:'attached'});assert.equal(await p.locator('#active-filters').isHidden(),true);
   assert.deepEqual(errors,[]);console.log('Attribute filters: single, grouped, multi-value, exclusion, height, state, classification, reload, pagination, within-results, keyboard and compact layout passed.');
  }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exit(1);});

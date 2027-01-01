@@ -955,9 +955,11 @@ class AssetIdentitySchemaInstallationTests(unittest.TestCase):
             "failed_cleanup_unproven",
         )
         self.assertTrue(journal.exists())
-        self.assertEqual(
-            installation_module._artifact_stat_evidence(os.lstat(journal)),
-            replacement_evidence,
+        self.assertTrue(
+            backup_module._artifact_evidence_matches(
+                replacement_evidence,
+                installation_module._artifact_stat_evidence(os.lstat(journal)),
+            )
         )
         self.assertEqual(journal.read_bytes(), replacement)
         self.assertIn(
@@ -1009,9 +1011,11 @@ class AssetIdentitySchemaInstallationTests(unittest.TestCase):
             "failed_cleanup_unproven",
         )
         self.assertTrue(journal.exists())
-        self.assertEqual(
-            installation_module._artifact_stat_evidence(os.lstat(journal)),
-            replacement_evidence,
+        self.assertTrue(
+            backup_module._artifact_evidence_matches(
+                replacement_evidence,
+                installation_module._artifact_stat_evidence(os.lstat(journal)),
+            )
         )
         self.assertEqual(journal.read_bytes(), replacement)
 
@@ -1027,11 +1031,22 @@ class AssetIdentitySchemaInstallationTests(unittest.TestCase):
         current = os.lstat(journal)
         self.assertIn("atime_ns", sealed.stat_evidence)
         self.assertIsInstance(sealed.stat_evidence["atime_ns"], int)
-        # This proves capture/equality without assuming that the filesystem has
-        # enabled access-time updates for ordinary reads.
-        self.assertEqual(
-            installation_module._artifact_stat_evidence(current),
-            sealed.stat_evidence,
+        # SQLite and the observer can read the sidecar after its seal is
+        # captured. Last-access time is diagnostic, not a cleanup identity.
+        self.assertTrue(
+            backup_module._artifact_evidence_matches(
+                sealed.stat_evidence,
+                installation_module._artifact_stat_evidence(current),
+            )
+        )
+        os.utime(
+            journal,
+            ns=(current.st_atime_ns + 2_000_000_000, current.st_mtime_ns),
+        )
+        changed = installation_module._artifact_stat_evidence(os.lstat(journal))
+        self.assertNotEqual(changed["atime_ns"], sealed.stat_evidence["atime_ns"])
+        self.assertTrue(
+            backup_module._artifact_evidence_matches(sealed.stat_evidence, changed)
         )
         self.assertEqual(
             service._cleanup_backup_temporary(reservation),

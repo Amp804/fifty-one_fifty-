@@ -2,15 +2,18 @@ from __future__ import annotations
 
 from contextlib import closing
 import hashlib
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
 
-from library_manager.asset_identity import insert_asset_identity, install_asset_identity_schema
+from library_manager.asset_identity import insert_asset_identity, install_asset_identity_schema, read_asset_identities
 from library_manager.config import AppConfig, DatabaseConfig, LibraryRootConfig, PathsConfig
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.file_location import CurrentFileLocationResolver
+from library_manager.file_location_generation import install_file_location_namespace_generation_in_transaction
+from library_manager.guarded_operation_checkpoint_v2 import install_guarded_operation_checkpoint_schema
 from library_manager.model_input import (
     CurrentModelInputAdapter,
     ModelInputBinding,
@@ -138,7 +141,9 @@ class CurrentModelInputAdapterTests(unittest.TestCase):
             self.assertEqual(verified.handle.read(), self.payload)
 
     def test_content_replacement_at_same_path_is_stale(self) -> None:
-        self.current_file.write_bytes(b"replacement")
+        before = self.current_file.stat()
+        self.current_file.write_bytes(b"x" * len(self.payload))
+        os.utime(self.current_file, ns=(before.st_atime_ns, before.st_mtime_ns))
         with self.assertRaises(ModelInputError) as caught:
             self.adapter.open(self.binding())
         self.assertEqual(caught.exception.code, "stale_model_input")
@@ -276,6 +281,32 @@ class CurrentModelInputAdapterTests(unittest.TestCase):
         with self.assertRaises(ModelInputError) as caught:
             CurrentModelInputAdapter(self.db, config).open(self.binding())
         self.assertEqual(caught.exception.code, "unresolved_database_root")
+
+
+class CheckpointV2ModelInputTests(CurrentModelInputAdapterTests):
+    """Exercise the same input and drift checks with the exact v2 foundation."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            install_guarded_operation_checkpoint_schema(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            install_file_location_namespace_generation_in_transaction(
+                conn, installed_at="2026-12-19T00:00:00.000Z", checkpoint_version=2
+            )
+            conn.commit()
+
+    def test_v2_support_requires_explicit_opt_in(self) -> None:
+        self.assertEqual(read_asset_identities(self.db, [1]), {})
+        self.assertEqual(read_asset_identities(self.db, [1], allow_checkpoint_v2=True), {1: self.asset_id})
+
+    def test_invalid_v2_foundation_fails_closed_even_with_matching_identity_and_bytes(self) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute("DROP INDEX ux_guarded_operations_active_scope")
+            conn.commit()
+        with self.assertRaises(ModelInputError) as caught:
+            self.adapter.open(self.binding())
+        self.assertEqual(caught.exception.code, "missing_asset_id")
 
 
 if __name__ == "__main__":

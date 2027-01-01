@@ -17,7 +17,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 import uvicorn
 
 from library_manager import studio_organization as org
-from library_manager.api.studio import local_request, repository, router
+from library_manager.api.studio import editing_router, local_request, repository, router
 from library_manager.api.studio_people import run
 from library_manager import studio_backup as backups
 from library_manager.config import load_config
@@ -68,6 +68,7 @@ def app_for(profile, *, automatic_backups=False):
 
     app.include_router(router)
     if profile == org.PROFILE:
+        app.include_router(editing_router)
         maintenance = APIRouter(prefix='/studio/backup', dependencies=[Depends(local_request)])
 
         @maintenance.get('')

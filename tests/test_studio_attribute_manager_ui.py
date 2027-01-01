@@ -1,5 +1,12 @@
-import os, socket, subprocess, threading, unittest, hashlib
+from contextlib import closing
+import hashlib
+import os
 from pathlib import Path
+import socket
+import sqlite3
+import subprocess
+import threading
+import unittest
 import uvicorn
 from tests import test_studio_organization as fixtures
 from library_manager import studio_organization as org
@@ -10,6 +17,21 @@ class ManagerBrowser(unittest.TestCase):
   fixture=fixtures.WorkspaceTests()
   fixture.setUp()
   self.addCleanup(fixture.doCleanups)
+  from library_manager.studio_organization import current, open_local
+  with closing(open_local(current(),'rw')) as conn:
+   conn.execute('PRAGMA foreign_keys=ON')
+   with conn:
+    columns = {row['name'] for row in conn.execute('PRAGMA table_info(identities)')}
+    for name, definition in (
+     ('person_uuid', 'TEXT'),
+     ('notes', 'TEXT'),
+     ('person_favorite', 'INTEGER NOT NULL DEFAULT 0'),
+     ('person_pinned', 'INTEGER NOT NULL DEFAULT 0'),
+     ('created_at', 'TEXT'),
+     ('updated_at', 'TEXT'),
+    ):
+     if name not in columns:
+      conn.execute(f'ALTER TABLE identities ADD COLUMN {name} {definition}')
   org.migrate_attributes(fixture.config)
   with socket.socket() as sock:
    sock.bind(('127.0.0.1',0))
@@ -21,8 +43,11 @@ class ManagerBrowser(unittest.TestCase):
      if server.started: break
      threading.Event().wait(.05)
     self.assertTrue(server.started)
-    command=['node',str(Path('tests/studio_attribute_manager_ui.cjs')),f'http://127.0.0.1:{sock.getsockname()[1]}']
-    result=subprocess.run(command,capture_output=True,text=True,timeout=90)
+    script=Path(__file__).with_name('studio_attribute_manager_ui.cjs')
+    command=['node',str(script.resolve()),f'http://127.0.0.1:{sock.getsockname()[1]}']
+    test_environment=os.environ.copy()
+    test_environment['NODE_PATH']=str(Path(__file__).with_name('node_modules').resolve())
+    result=subprocess.run(command,capture_output=True,text=True,timeout=90,env=test_environment)
     self.assertEqual(result.returncode,0,result.stdout+result.stderr)
     import json
     key=json.loads(result.stdout)['key']

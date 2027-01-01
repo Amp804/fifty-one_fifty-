@@ -21,7 +21,7 @@ from library_manager.path_identity import (
     RelativePathIdentity,
     canonical_absolute_path_key,
     canonicalize_relative_path,
-    join_root_relative,
+    join_root_relative_exact,
     path_is_equal_or_beneath,
     relative_path_query_variants,
 )
@@ -761,16 +761,16 @@ class AssetLocationReconciliationService:
                 "status": "unsafe",
                 "reason": root_safety.get("blocked_reason")
                 or "Physical root safety could not be proven.",
-                "absolute_path": str(join_root_relative(physical_root, relative.canonical_path)),
+                "absolute_path": str(join_root_relative_exact(physical_root, relative.filesystem_path)),
                 "absolute_path_key": canonical_absolute_path_key(
-                    join_root_relative(physical_root, relative.canonical_path)
+                    join_root_relative_exact(physical_root, relative.filesystem_path)
                 ),
                 "root_safety": root_safety,
                 "sha256": None,
                 "sha256_computed": False,
             }
         root = Path(str(root_safety["lexical_path"]))
-        candidate = join_root_relative(root, relative.canonical_path)
+        candidate = join_root_relative_exact(root, relative.filesystem_path)
         base = {
             "absolute_path": str(candidate),
             "absolute_path_key": canonical_absolute_path_key(candidate),

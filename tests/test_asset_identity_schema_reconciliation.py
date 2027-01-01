@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing, redirect_stdout
 import hashlib
 import importlib.util
@@ -11,10 +12,10 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-import threading
-import time
 import unittest
+from unittest import mock
 
+import library_manager.asset_identity as asset_identity
 from library_manager.asset_identity import (
     ASSET_IDENTITY_INSERT_AUTHORIZATION_TRIGGER,
     ASSET_IDENTITY_INSERT_AUTHORIZATION_TRIGGER_SQL,
@@ -38,6 +39,7 @@ from library_manager.asset_identity_schema_reconciliation import (
     recognized_source_definition_fingerprint,
 )
 from library_manager.config import AppConfig
+from library_manager.db.readonly import ReadOnlySQLite
 
 
 UUID_ONE = "12345678-1234-4234-9234-1234567890ab"
@@ -393,34 +395,171 @@ class AssetIdentitySchemaReconciliationTests(unittest.TestCase):
 
     def test_concurrent_writer_cannot_commit_inside_protected_boundary(self) -> None:
         path = self.path
-        attempting = threading.Event()
-        committed = threading.Event()
-        thread_holder: list[threading.Thread] = []
-        observed = {"committed_before_release": None}
+        attempted: Future[int] = Future()
+
+        def writer() -> None:
+            with closing(sqlite3.connect(path, timeout=0)) as conn:
+                # Prove lock exclusion directly, then let this same writer
+                # issue its one update across the reconciliation commit.
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                except sqlite3.OperationalError as busy:
+                    attempted.set_result(busy.sqlite_errorcode)
+                else:
+                    attempted.set_result(sqlite3.SQLITE_OK)
+                conn.execute("PRAGMA busy_timeout=5000")
+                conn.execute("UPDATE unrelated SET value='concurrent'")
+                conn.commit()
 
         class ConcurrentReconciler(AssetIdentityInsertAuthorizationReconciler):
             def _after_writer_revalidation(self) -> None:
-                def writer() -> None:
-                    with closing(sqlite3.connect(path, timeout=5.0)) as conn:
-                        attempting.set()
-                        conn.execute("UPDATE unrelated SET value='concurrent'")
-                        conn.commit()
-                        committed.set()
+                self.competitor = worker.submit(writer)
+                self.lock_result = attempted.result(timeout=5)
 
-                thread = threading.Thread(target=writer)
-                thread_holder.append(thread)
-                thread.start()
-                self.assertion_attempted = attempting.wait(1.0)
-                observed["committed_before_release"] = committed.wait(0.1)
+            def _commit_writer(self, conn) -> None:
+                super()._commit_writer(conn)
+                self.competitor.result(timeout=5)
 
         service = ConcurrentReconciler(self.config)
-        _preview, result = self._apply(service)
-        for thread in thread_holder:
-            thread.join(5.0)
-        self.assertTrue(service.assertion_attempted)
-        self.assertFalse(observed["committed_before_release"])
-        self.assertTrue(committed.is_set())
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            _preview, result = self._apply(service)
+        service.competitor.result()
+        self.assertEqual(service.lock_result, sqlite3.SQLITE_BUSY)
         self.assertEqual(result["status"], "reconciled")
+        self.assertEqual(result["durable_state"], "applied_exact")
+        self.assertTrue(result["backup_verified"])
+        with closing(sqlite3.connect(path)) as conn:
+            self.assertEqual(
+                conn.execute("SELECT value FROM unrelated").fetchone(), ("concurrent",)
+            )
+            self.assertTrue(inspect_asset_identity_schema_connection(conn)["schema_ready"])
+
+    def test_pending_writer_cannot_split_postcommit_verification_snapshot(self) -> None:
+        inspect_indexes = asset_identity._files_index_write_collation_facts
+        observations = []
+
+        def inspect_with_pending_writer(snapshot, indexes):
+            # A failed lock upgrade in rollback-journal mode leaves a PENDING
+            # lock. Existing readers can continue, but new readers cannot start.
+            writer.execute("UPDATE unrelated SET value='pending'")
+            with self.assertRaises(sqlite3.OperationalError) as busy:
+                writer.commit()
+            with closing(sqlite3.connect(self.path, timeout=0)) as newcomer:
+                with self.assertRaises(sqlite3.OperationalError) as locked:
+                    newcomer.execute("SELECT value FROM unrelated")
+            observations.append(
+                (
+                    busy.exception.sqlite_errorcode,
+                    locked.exception.sqlite_errorcode,
+                    snapshot.execute("SELECT value FROM unrelated").fetchone()[0],
+                )
+            )
+            return inspect_indexes(snapshot, indexes)
+
+        class PendingWriter(AssetIdentityInsertAuthorizationReconciler):
+            @staticmethod
+            def _open_fresh_facts(source):
+                with mock.patch.object(
+                    asset_identity,
+                    "_files_index_write_collation_facts",
+                    inspect_with_pending_writer,
+                ):
+                    return AssetIdentityInsertAuthorizationReconciler._open_fresh_facts(source)
+
+        with closing(sqlite3.connect(self.path, timeout=0)) as writer:
+            self.assertEqual(
+                writer.execute("PRAGMA journal_mode=DELETE").fetchone(), ("delete",)
+            )
+            _preview, result = self._apply(PendingWriter(self.config))
+            self.assertTrue(writer.in_transaction)
+            writer.rollback()
+        self.assertEqual(
+            observations, [(sqlite3.SQLITE_BUSY, sqlite3.SQLITE_BUSY, "original")]
+        )
+        self.assertEqual(result["status"], "reconciled")
+        self.assertEqual(result["durable_state"], "applied_exact")
+        self.assertTrue(result["backup_verified"])
+
+    def test_wal_index_probe_uses_pinned_schema_and_rejects_new_dependency(self) -> None:
+        self._apply()
+        reader = ReadOnlySQLite(self.path)
+        with closing(sqlite3.connect(self.path)) as writer:
+            self.assertEqual(writer.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+            with reader.read_snapshot() as snapshot:
+                snapshot.execute("SELECT COUNT(*) FROM files").fetchone()
+                writer.create_collation("custom", lambda a, b: (a > b) - (a < b))
+                writer.execute(
+                    "CREATE INDEX idx_hidden ON files(path COLLATE BINARY) "
+                    "WHERE path COLLATE custom <> ''"
+                )
+                writer.commit()
+                pinned = inspect_asset_identity_schema_connection(snapshot)
+                self.assertTrue(pinned["schema_ready"])
+            with reader.read_snapshot() as snapshot:
+                current = inspect_asset_identity_schema_connection(snapshot)
+                self.assertFalse(current["schema_ready"])
+                self.assertFalse(current["files_index_collations_ready"])
+                self.assertEqual(current["files_unsupported_index_collation_count"], 1)
+
+    def test_postcommit_identity_count_drift_requires_recovery(self) -> None:
+        path = self.path
+
+        class ChangedCounts(AssetIdentityInsertAuthorizationReconciler):
+            @staticmethod
+            def _commit_writer(conn) -> None:
+                conn.commit()
+                with closing(sqlite3.connect(path)) as other:
+                    other.execute("PRAGMA foreign_keys=ON")
+                    other.execute("BEGIN IMMEDIATE")
+                    insert_asset_identity(
+                        other,
+                        1,
+                        asset_id_factory=lambda: UUID_ONE,
+                        assignment_source="reconciliation.test",
+                    )
+                    other.commit()
+
+        _preview, result = self._apply(ChangedCounts(self.config))
+        self.assertEqual(result["status"], "recovery_required")
+        self.assertEqual(result["durable_state"], "contradictory")
+        self.assertTrue(result["backup_verified"])
+        with closing(sqlite3.connect(path)) as conn:
+            self.assertEqual(
+                conn.execute(f"SELECT asset_id FROM {ASSET_IDENTITY_TABLE}").fetchone(),
+                (UUID_ONE,),
+            )
+
+    def test_postcommit_schema_drift_requires_recovery(self) -> None:
+        path = self.path
+
+        class ChangedSchema(AssetIdentityInsertAuthorizationReconciler):
+            @staticmethod
+            def _commit_writer(conn) -> None:
+                conn.commit()
+                with closing(sqlite3.connect(path)) as other:
+                    other.execute(f"DROP TRIGGER {ASSET_IDENTITY_UPDATE_TRIGGER}")
+
+        _preview, result = self._apply(ChangedSchema(self.config))
+        self.assertEqual(result["status"], "recovery_required")
+        self.assertEqual(result["durable_state"], "contradictory")
+        self.assertEqual(result["failure_classification"], "commit_outcome_contradictory")
+        self.assertTrue(result["backup_verified"])
+        self.assertTrue((self.backups / result["backup"]["name"]).is_file())
+
+    def test_unreadable_postcommit_snapshot_requires_recovery(self) -> None:
+        class Unreadable(AssetIdentityInsertAuthorizationReconciler):
+            @staticmethod
+            def _open_fresh_facts(source):
+                raise sqlite3.OperationalError("database is locked")
+
+        _preview, result = self._apply(Unreadable(self.config))
+        self.assertEqual(result["status"], "recovery_required")
+        self.assertEqual(result["durable_state"], "indeterminate")
+        self.assertEqual(result["failure_classification"], "commit_outcome_indeterminate")
+        self.assertIsNone(result["database_written"])
+        self.assertIsNone(result["trigger_created"])
+        self.assertTrue(result["backup_verified"])
+        self.assertTrue((self.backups / result["backup"]["name"]).is_file())
 
     def test_trigger_creation_or_postcreate_failure_rolls_back_exactly(self) -> None:
         class CreationFailure(AssetIdentityInsertAuthorizationReconciler):

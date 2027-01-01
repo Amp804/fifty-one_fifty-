@@ -17,6 +17,11 @@ database `root_name + relative_path` through the current configured root and
 uses the existing containment, reparse, regular-file, collision, and
 descriptor checks.
 
+The model adapter uses strict asset identity validation with either the legacy
+contract or the maintained checkpoint v2 foundation, including its exact
+location generation schema when present. The read-only display lookup and the
+controlled registration writer keep their existing schema policies.
+
 ## Execution
 
 Queue or binding facts are represented by immutable `ModelInputBinding`:

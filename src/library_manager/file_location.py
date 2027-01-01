@@ -13,7 +13,8 @@ from library_manager.path_identity import (
     RelativePathIdentity,
     canonical_absolute_path_key,
     canonicalize_relative_path,
-    join_root_relative,
+    filesystem_absolute_path_key,
+    join_root_relative_exact,
     path_is_equal_or_beneath,
 )
 from library_manager.relocation_compare import (
@@ -332,7 +333,7 @@ class CurrentFileLocationResolver:
         database_root_name = str(row.get("root_name") or "").strip()
         stored_relative_path = str(row.get("relative_path") or "")
         filesystem_root = self._safe_filesystem_root(root)
-        candidate = join_root_relative(filesystem_root, relative.canonical_path)
+        candidate = join_root_relative_exact(filesystem_root, relative.filesystem_path)
         if not path_is_equal_or_beneath(candidate, filesystem_root):
             raise CurrentFileLocationError(
                 "containment_escape",
@@ -472,7 +473,7 @@ class CurrentFileLocationResolver:
                     "containment_escape",
                     f"Registered file_id {file_id} resolves outside its configured root.",
                 )
-            if canonical_absolute_path_key(resolved_candidate) != canonical_absolute_path_key(candidate):
+            if filesystem_absolute_path_key(resolved_candidate) != filesystem_absolute_path_key(candidate):
                 raise CurrentFileLocationError(
                     "filesystem_path_alias",
                     f"Registered file_id {file_id} resolves through an alternate filesystem alias.",
@@ -623,7 +624,7 @@ def open_verified_root_relative(
             "unsafe_relative_path",
             f"Registered file_id {file_id} has an unsafe relative path: {exc}",
         ) from exc
-    candidate = join_root_relative(root, relative.canonical_path)
+    candidate = join_root_relative_exact(root, relative.filesystem_path)
     chain = _capture_path_chain(root, candidate, file_id=file_id)
     target = chain[-1][1]
     location = ResolvedCurrentFileLocation(
@@ -700,7 +701,7 @@ def _capture_path_chain(
         resolved_candidate = _resolve_io_path(candidate)
         if (
             not path_is_equal_or_beneath(resolved_candidate, root)
-            or canonical_absolute_path_key(resolved_candidate) != canonical_absolute_path_key(candidate)
+            or filesystem_absolute_path_key(resolved_candidate) != filesystem_absolute_path_key(candidate)
         ):
             raise CurrentFileLocationError(
                 "filesystem_path_alias",

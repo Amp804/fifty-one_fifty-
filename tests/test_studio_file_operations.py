@@ -19,6 +19,7 @@ from library_manager.config import load_config
 from library_manager.studio_file_operations import FixtureOperationRegistry
 from library_manager.managed_file_move import MOVE_ACKNOWLEDGEMENT
 from library_manager.studio_managed_move import StudioManagedMoveExecutor
+from tests.studio_fixture_paths import STUDIO_TEMP_ROOT
 from tools.create_studio_move_fixture import create_move_fixture
 
 
@@ -29,7 +30,7 @@ class ManagedOperationApiTests(unittest.TestCase):
     checkpoint_version = 1
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(dir=STUDIO_TEMP_ROOT)
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name) / "fixture"
         self.config_path = create_move_fixture(self.root, count=12, checkpoint_version=self.checkpoint_version)
@@ -47,7 +48,7 @@ class ManagedOperationApiTests(unittest.TestCase):
         self.registry = patch.object(studio_file_operations, "operations", FixtureOperationRegistry())
         self.registry.start()
         self.addCleanup(self.registry.stop)
-        self.client = TestClient(create_app())
+        self.client = TestClient(create_app(studio_fixture=True))
         self.addCleanup(self.client.close)
 
     def row(self, fid):
@@ -99,6 +100,22 @@ class ManagedOperationApiTests(unittest.TestCase):
         with patch.dict(os.environ, {"STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS": "0"}):
             self.assertFalse(self.data("GET", "/capabilities")["enabled"])
             self.data("POST", "/preview", request, code=403)
+
+    def test_apply_rechecks_fixture_authorization_after_preview(self):
+        plan = self.preview(file_ids=[5], action="rename", rename_mode="uuid")
+        route = f"/{plan['operation_id']}/apply"
+        body = {"preview_digest": plan["preview_digest"], "acknowledgement": MOVE_ACKNOWLEDGEMENT}
+        before = self.db.read_bytes()
+        source = Path(self.row(5)["path"])
+        source_bytes = source.read_bytes()
+        with patch.dict(os.environ, {"STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS": "0"}):
+            self.data("POST", route, body, code=403)
+        with patch.dict(os.environ, {"STUDIO_FIXTURE_OPERATIONS_ROOT": ""}):
+            self.data("POST", route, body, code=403)
+        response = self.client.post("/studio/file-operations" + route, params={"profile": "production"}, json=body)
+        self.assertEqual(response.status_code, 403, response.text)
+        self.assertEqual(self.db.read_bytes(), before)
+        self.assertEqual(source.read_bytes(), source_bytes)
 
     def test_batch_preview_retains_valid_entries_and_blocks_unknown_file(self):
         plan = self.preview(file_ids=[5, 999999], action="move",
@@ -326,7 +343,10 @@ class ManagedOperationApiTests(unittest.TestCase):
     def test_long_unicode_rename_remains_available_in_studio(self):
         old = self.row(5)
         content = Path(old["path"]).read_bytes()
-        filename = "長" * 160 + ".jpg"
+        # Keep this above MAX_PATH even when the canonical temp parent is short.
+        path_without_stem = Path(old["path"]).with_name(".jpg")
+        stem_length = max(160, 261 - len(str(path_without_stem)))
+        filename = "長" * stem_length + ".jpg"
         plan = self.preview(file_ids=[5], action="rename", rename_mode="name", new_name=filename)
         self.assertEqual(plan["status"], "ready", plan)
         self.apply(plan)
@@ -360,6 +380,61 @@ class ManagedOperationApiTests(unittest.TestCase):
 
 class ManagedOperationV2ApiTests(ManagedOperationApiTests):
     checkpoint_version = 2
+
+    @unittest.skipUnless(os.name == "nt", "Windows fixture cross-volume protocol")
+    def test_v2_cross_volume_collision_restart_reuses_backup_and_receipt(self):
+        from library_manager.guarded_operation_checkpoint_v2 import inspect_guarded_operation
+
+        before = self.protected()
+        source = Path(self.row(5)["path"])
+        destination = self.root / "destination_media" / "people" / "example" / source.name
+        original = source.read_bytes()
+        init = StudioManagedMoveExecutor.__init__
+
+        def collide(phase, _source, target):
+            if phase == "transfer_copied":
+                with target.open("xb") as competitor:
+                    competitor.write(b"synthetic competitor")
+
+        def forced(engine, *args, **kwargs):
+            init(engine, *args, volume_check=lambda *_: False, transfer_hook=collide, **kwargs)
+
+        with patch.object(StudioManagedMoveExecutor, "__init__", autospec=True, side_effect=forced):
+            plan = self.preview(file_ids=[5], action="move", destination_root_id="demo_destination",
+                                folder="people/example")
+            self.assertEqual(plan["status"], "ready", plan)
+            self.apply(plan)
+            stopped = self.wait(plan["operation_id"])
+        self.assertEqual(stopped["status"], "paused", stopped)
+        self.assertTrue(stopped["recovery_required"])
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual(destination.read_bytes(), b"synthetic competitor")
+        self.assertEqual(self.row(5)["path"], str(source))
+        backup, = (self.root / "studio_move_backups").glob("*.sqlite")
+        receipt, = (self.root / "studio_move_receipts").glob("*.json")
+        evidence = backup.read_bytes(), receipt.read_bytes()
+        with closing(sqlite3.connect(self.db)) as conn:
+            operation = inspect_guarded_operation(conn, plan["operation_id"])
+            self.assertTrue(operation["chain_valid"])
+            self.assertEqual(operation["head_checkpoint_type"], "prepared")
+
+        destination.unlink()  # Only the competitor created by this fixture.
+        with patch.object(studio_file_operations, "operations", FixtureOperationRegistry()):
+            self.apply(self.data("GET", f"/{plan['operation_id']}"), resume=True)
+            result = self.wait(plan["operation_id"])
+        self.assertEqual(result["status"], "complete", result)
+        self.assertFalse(result["engine_result"]["backup_created"])
+        self.assertEqual(list(backup.parent.glob("*.sqlite")), [backup])
+        self.assertEqual((backup.read_bytes(), receipt.read_bytes()), evidence)
+        self.assertFalse(source.exists())
+        self.assertEqual(destination.read_bytes(), original)
+        self.assertEqual(self.row(5)["path"], str(destination))
+        self.assertEqual(self.protected(), before)
+        with closing(sqlite3.connect(self.db)) as conn:
+            final = inspect_guarded_operation(conn, plan["operation_id"])
+            self.assertTrue(final["chain_valid"])
+            self.assertEqual(final["lifecycle"], "complete")
+            self.assertEqual(final["provenance"], operation["provenance"])
 
     def test_v2_generation_stale_preview_and_verified_backup(self):
         from library_manager.guarded_operation_checkpoint_v2 import inspect_guarded_operation

@@ -40,6 +40,15 @@ The apply sequence is:
 5. Verify exact current `asset_identity.v1` and unchanged zero row counts.
 6. Commit, then classify the durable state from a fresh read-only connection.
 
+The writer lock ends at commit. A later unrelated write may commit before
+verification starts. Verification checks the schema and counts in one fresh
+snapshot. Its isolated index probe uses a data-free copy of that snapshot's
+`files` table and index definitions and verifies their exact signature.
+Opening another file reader here could block behind a writer waiting for the
+snapshot to close, or observe newer schema in WAL mode. A failed snapshot,
+schema mismatch, or changed identity or file count after a successful commit
+still requires recovery.
+
 Any pre-commit failure rolls back and verifies the exact historical source
 state. A commit error is classified as applied, not applied, contradictory, or
 indeterminate; the verified backup is retained as recovery evidence.

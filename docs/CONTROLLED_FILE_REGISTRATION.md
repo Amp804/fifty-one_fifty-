@@ -1,5 +1,61 @@
 # Controlled File Registration
 
+## Checkpoint v2 compatibility
+
+The asset identity schema remains v1. Registration's read-only readiness plan
+and writer-held check also accept the maintained exact checkpoint v2 and its
+location generation foundation. Only the strict validator can grant write
+readiness. The default v1 contract remains supported. Unexpected triggers,
+damaged schemas and missing identity coverage continue to block. Existing UUID
+lookup in a repeated registration uses the same strict supported contracts.
+
+An active guarded v2 operation protects its recovery namespace. Registration
+reports the conflict at preview and checks it again after acquiring the SQLite
+writer lock, before allocating any file ID or UUID. A completed or properly
+terminal historical operation is not rewritten. Registration still uses one
+withheld SQLite transaction for both parent rows and UUIDs. Restart after a
+failed transaction by re-observing the live database and generating a fresh
+preview. After an ambiguous or already committed outcome, reconcile live paths,
+IDs and UUIDs first. Registration does not create a durable checkpoint receipt
+or a catalog backup for each batch. Existing verified backups and operation
+recovery procedures remain separate.
+
+When SHA-256 is requested, the reviewed bytes also support a bounded known
+signature/extension check and exact duplicate grouping within the review scope.
+New files with a recognized signature and mismatched extension are held.
+New members of a same-scope exact-content group are held as a group, including
+when another member is already registered. No duplicate is deleted and no
+winner is picked by filename order. These checks do not authorize an image
+rename, claim all image formats were decoded, or change existing identities.
+The preview preserves the original discovery counts and reports content-review
+holds separately from eligible proposed rows.
+
+For future folder intake, record the recognized content format separately from
+the filename extension in the review evidence. A file named .png can decode as
+JPEG, but the supported registration policy still holds the mismatch. A
+future content-aware intake policy would need to preserve the suffix and
+record the verified format separately for consumers that route by type.
+
+For exact duplicates, keep all physical copies and preserve any existing UUID.
+If there is already a verified catalog copy, keep it linked to its current
+file record. An explicit review may select one new representative for a
+separate supported scope, leaving the other copies on disk. Registering
+multiple physical copies as distinct catalog records would require a
+separately reviewed duplicate policy. Their individual UUIDs would remain
+distinct even when their content digests match.
+
+Prior audit hashes can narrow a review and serve as comparison evidence.
+Archived hashes, timestamps and file identity cannot establish that the bytes
+still match. The fresh preview, apply and final writer-held hash checks remain
+required where hashing is enabled. Verified SHA-256 persistence for already
+registered records remains a separate controlled operation.
+
+Carry unresolved historical digest changes forward as explicit review holds.
+Matching decoded pixels or a verified metadata-only change does not make the
+current file`s SHA-256 interchangeable with its earlier digest. The standard
+folder preview has no exclusion list. A separate hold manifest is review
+evidence and does not change the folder preview digest or its candidate set.
+
 Registration resolves the requested durable logical `root_id` through the shared read-only resolver before preview or apply. Filesystem evidence comes from the configured current location; inserted and rechecked `files.root_name` values use the separately proven `database_root_name`. A display name or drive letter is never treated as identity. Unknown, ambiguous, disabled, or unproven mappings block before the controlled writer is reached.
 
 This document describes the first controlled write path for newly arrived files.
@@ -35,11 +91,20 @@ The descriptor format is `registration-preview.v1`. Canonical UTF-8 JSON with so
 
 An apply request with an empty scope is blocked even if the preflight layer would have allowed a whole-root inspection. Apply results distinguish true preview requests from apply no-ops: `dry_run=true` only when `apply=false`, `dry_run=false` when apply was requested, and `applied_noop=true` only when a fully valid apply finds no new rows. A blocked or rolled-back apply is not an applied no-op. The response also reports whether a write transaction was actually executed.
 
-Scopes are literal root-relative paths. `_`, `%`, and the SQL escape character are ordinary filename characters, not wildcard controls. Recursive inspection includes the exact scope and separator-qualified descendants only, so `120901_` cannot expand to `120901A` or `1209011`. Registration requires the supplied scope itself to be canonical NFC Windows spelling; it does not trim whitespace, collapse dot components or repeated separators, or convert forward slashes before deciding what the operator requested. The shared comparison identity remains separator-insensitive and case-folded. Invalid Windows names, noncanonical Unicode spellings, canonical aliases, and duplicate canonical identities fail closed rather than being silently rewritten.
+Scopes are literal root-relative paths. `_`, `%`, and the SQL escape character are ordinary filename characters, not wildcard controls. Recursive inspection includes the exact scope and separator-qualified descendants only, so `120901_` cannot expand to `120901A` or `1209011`. The supplied scope itself must use canonical NFC Windows spelling. Choose a canonical containing folder to discover names with decomposed Unicode. Registration does not trim whitespace, collapse dot components or repeated separators, or convert forward slashes in a supplied scope.
+
+Discovered paths retain their validated on-disk Unicode spelling in the file
+row and when reopened. New paths whose Unicode spelling differs from NFC
+require exact SHA-256 evidence and a verified registration root. The NFC,
+separator-insensitive, case-folded key is still used for collision checks
+against discovered rows and catalog records. Multiple spellings with the same
+comparison identity are conflicts, including when a discovered peer has a
+recognized extension mismatch. Unsafe Windows names, traversal, namespace
+aliases and reparses remain blocked.
 
 ## Data Contract
 
-The service only inserts rows that are classified as `new` by the preflight layer. A complete apply batch is rejected if any retained row remains `path_conflict`, `unreadable`, `requires_hash_for_classification`, `changed_at_existing_path`, or `possible_replacement`. Resolved unchanged, exact-duplicate, unsupported, and missing-row observations remain non-mutating. It preserves canonical logical-root naming, canonical root-relative paths, and full private filesystem evidence already available from the inspected scope. It does not invent identity, NSFW, race/ethnicity, age, or watermark metadata.
+The service only inserts rows that are classified as `new` by the preflight layer. A complete apply batch is rejected if any retained row remains `path_conflict`, `unreadable`, `requires_hash_for_classification`, `changed_at_existing_path`, or `possible_replacement`. Resolved unchanged, exact-duplicate, unsupported, and missing-row observations remain non-mutating. It preserves canonical logical-root naming, the validated filesystem spelling in root-relative paths, and full private filesystem evidence already available from the inspected scope. It does not invent identity, NSFW, race/ethnicity, age, or watermark metadata.
 
 Fixture-target apply may deliberately exercise the documented no-hash guarantee, but every apply targeting the configured production database requires exact hashes, regardless of the caller label. This is a permanent production-use guard, not an operator-bypassable option. Candidate counts and aggregate bytes are enforced before avoidable content hashing. No-hash previews remain useful for discovery and for explicitly synthetic tests.
 
@@ -138,7 +203,7 @@ registration path but does not authorize any future automatic discovery.
 
 ## Safety And Idempotency
 
-The writer is separate from the normal read-only SQLite adapter. Preview and apply are separate service calls, and each receives its own absolute monotonic 15-minute execution deadline before that call's initial scope inspection. No in-memory deadline spans the human review interval between preview and apply. Within either call the deadline covers directory discovery and per-entry enumeration/stat work, workload estimation, registration-owned SQLite scans and batches, workflow resolution, bounded hash chunks, descriptor generation, and filesystem revalidation. During apply the same unchanged absolute deadline also bounds writer connection and lock waits, transaction-wide schema/readiness/identity/allocation/collision/complete-file queries, inserts, final filesystem/hash revalidation, and the last enforceable check immediately before commit; it has no environment, API, or CLI bypass. Candidate and aggregate-byte limits are decided before avoidable hashing. The writer uses the remaining deadline as SQLite's busy bound and a transaction-wide progress handler to interrupt real SQL work after expiry. The handler is removed during cleanup. Timeout in the transaction rolls back, and a secondary rollback failure cannot replace the timeout as the primary error. Before allocation, the writer independently rechecks canonical absolute and root-relative identities against both the complete proposed batch and current database rows. The no-schema implementation performs one streaming pass over current `main.files`, rather than materializing case/Unicode query-variant explosions or repeatedly scanning with `lower(...)`. A malformed stored absolute identity anywhere, or malformed root-relative identity in the approved root, fails closed because conflict freedom cannot be proven. When called by the supported registration service, it reconstructs every candidate from the proven resolved root and canonical relative path, checks every lexical ancestor through the file for reparses, and compares device, inode/file index, type, size, modification time, file attributes, and `creation_time_ns` on Windows (`st_ctime_ns` is not called NTFS content-change time). Stat equality is replacement evidence, not proof of byte equality. With `compute_hashes=true`, every candidate SHA-256 is bound and recomputed during apply and again at the final transaction-time filesystem check. With hashing disabled in fixture mode, a same-object, same-size mutation whose modification time is restored can remain undetected. Every future production-target apply requires `compute_hashes=true`, and production registration execution remains unauthorized. A second check immediately before commit rolls back parent and identity inserts when a detectable filesystem change occurs.
+The writer is separate from the normal read-only SQLite adapter. Preview and apply are separate service calls, and each receives its own absolute monotonic 15-minute execution deadline before that call's initial scope inspection. No in-memory deadline spans the human review interval between preview and apply. Within either call the deadline covers directory discovery and per-entry enumeration/stat work, workload estimation, registration-owned SQLite scans and batches, workflow resolution, bounded hash chunks, descriptor generation, and filesystem revalidation. During apply the same unchanged absolute deadline also bounds writer connection and lock waits, transaction-wide schema/readiness/identity/allocation/collision/complete-file queries, inserts, final filesystem/hash revalidation, and the last enforceable check immediately before commit; it has no environment, API, or CLI bypass. Candidate and aggregate-byte limits are decided before avoidable hashing. The writer uses the remaining deadline as SQLite's busy bound and a transaction-wide progress handler to interrupt real SQL work after expiry. The handler is removed during cleanup. Timeout in the transaction rolls back, and a secondary rollback failure cannot replace the timeout as the primary error. Before allocation, the writer independently rechecks canonical absolute and root-relative identities against both the complete proposed batch and current database rows. The no-schema implementation performs one streaming pass over current `main.files`, rather than materializing case/Unicode query-variant explosions or repeatedly scanning with `lower(...)`. A malformed stored absolute identity anywhere, or malformed root-relative identity in the approved root, fails closed because conflict freedom cannot be proven. When called by the supported registration service, it reconstructs every candidate from the proven resolved root and validated literal relative path, checks every lexical ancestor through the file for reparses, and compares device, inode/file index, type, size, modification time, file attributes, and `creation_time_ns` on Windows (`st_ctime_ns` is not called NTFS content-change time). Stat equality is replacement evidence, not proof of byte equality. With `compute_hashes=true`, every candidate SHA-256 is bound and recomputed during apply and again at the final transaction-time filesystem check. With hashing disabled in fixture mode, a same-object, same-size mutation whose modification time is restored can remain undetected. Every future production-target apply requires `compute_hashes=true`, and production registration execution remains unauthorized. A second check immediately before commit rolls back parent and identity inserts when a detectable filesystem change occurs.
 
 SQLite cannot lock the external Windows filesystem. A file can still change after the final filesystem/hash check and before SQLite commit; the implementation narrows and tests that interval but does not eliminate it. Keep the reviewed scope quiescent.
 

@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from library_manager.api.app import create_app as create_read_only_app
 import library_manager.api.writer_app as writer_app
 import library_manager.llm_tool_app as llm_tool_app
+from library_manager.tools import service
 
 
 KNOWN_MUTATION_PATHS = {
@@ -24,6 +25,11 @@ KNOWN_MUTATION_PATHS = {
     "/processing/queue-missing-embeddings",
     "/tombstones",
     "/files/move-apply",
+}
+
+STUDIO_APPLY_ROUTES = {
+    ("POST", "/studio/file-operations/{operation_id}/apply"),
+    ("POST", "/studio/people-associations/apply"),
 }
 
 
@@ -71,6 +77,35 @@ class ApiWriteBoundaryTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {writer_app.ACKNOWLEDGEMENT_ENV_VAR: "incorrect"}):
             response = client.post("/ingestion/preflight?profile=fixture", json={})
         self.assertEqual(response.status_code, 422)
+
+    def test_default_app_does_not_mount_studio_fixture_routers_with_flags_set(self) -> None:
+        with mock.patch.dict(os.environ, {
+            "STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS": "1",
+            "STUDIO_ENABLE_FIXTURE_PEOPLE": "1",
+        }):
+            app = create_read_only_app()
+            studio_families = {path.split("/")[2] for _, path in route_inventory(app)
+                               if path.startswith("/studio/")}
+            self.assertFalse(studio_families & {
+                "file-operations", "people-associations", "people-edit",
+                "image-classification", "person-attributes", "saved-searches",
+            })
+            with TestClient(app) as client:
+                for _, path in sorted(STUDIO_APPLY_ROUTES):
+                    url = path.replace("{operation_id}", "reviewed-operation")
+                    with self.subTest(url=url):
+                        self.assertEqual(client.post(url, params={"profile": "fixture"}, json={}).status_code, 404)
+
+    def test_fixture_service_explicitly_mounts_studio_apply_routes_on_loopback(self) -> None:
+        with mock.patch.object(service.uvicorn, "run") as run, mock.patch.object(service, "_watch_fixture_launcher"):
+            self.assertEqual(service.main(["--studio-fixture"]), 0)
+            args, kwargs = run.call_args
+            self.assertEqual(kwargs["host"], "127.0.0.1")
+            self.assertTrue(STUDIO_APPLY_ROUTES <= route_inventory(args[0]))
+            run.reset_mock()
+            with self.assertRaisesRegex(SystemExit, "loopback"):
+                service.main(["--studio-fixture", "--host", "0.0.0.0"])
+            run.assert_not_called()
 
     def test_writer_app_exposes_only_controlled_ingestion_routes(self) -> None:
         self.assertEqual(

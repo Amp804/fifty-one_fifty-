@@ -27,7 +27,10 @@ const {chromium}=require('playwright-core'),path=require('node:path'),assert=req
  const defs=(await call('person-attributes/definitions')).items;
  const custom=defs.find(d=>d.label==='Test rating');assert(custom);
  await page.locator('[data-view=people]').click();
+ await page.getByRole('button',{name:'Create person'}).waitFor({state:'visible'});
  await page.getByRole('button',{name:'Create person'}).click();
+ await page.locator('#people-editor-form:not([inert])').waitFor();
+ await page.locator('#people-save:not([disabled])').waitFor();
  await page.locator('#people-name').fill('Synthetic user');
  const personPanel=page.locator('#people-editor');
  await personPanel.locator('summary:text-is("Other attributes")').click();

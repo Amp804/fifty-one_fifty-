@@ -1,4 +1,4 @@
-from contextlib import closing
+from contextlib import ExitStack, closing
 import os
 from pathlib import Path
 import sqlite3
@@ -7,22 +7,24 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
 from uuid import uuid4
 from fastapi.testclient import TestClient
 from library_manager.api.app import create_app
 from library_manager.studio_people import migrate as migrate_people
 from library_manager.studio_image_classification import migrate as migrate_classification
+from library_manager.studio_saved_searches import migrate as migrate_saved_searches
 from tools.create_studio_move_fixture import create_move_fixture
 
-AREA=Path(r'G:\Programs\fifty_one_fifty\logs\runs\studio_people_phase1')
+from tests.studio_fixture_paths import PEOPLE_FIXTURE_AREA as AREA, people_fixture_environment
 class PersonAttributeTests(unittest.TestCase):
     def setUp(self):
+        AREA.mkdir(exist_ok=True)
         self.temp=tempfile.TemporaryDirectory(dir=AREA);self.root=Path(self.temp.name)/'fixture'
         config=create_move_fixture(self.root,6);self.db=self.root/'studio_demo.sqlite'
-        self.env=patch.dict(os.environ,{'LIBRARY_MANAGER_CONFIG':str(config),'LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE':'1',
-            'STUDIO_FIXTURE_OPERATIONS_ROOT':str(self.root),'STUDIO_ENABLE_FIXTURE_PEOPLE':'1','STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS':'0'})
-        self.env.start();migrate_people('fixture');migrate_classification('fixture');self.client=TestClient(create_app())
+        self.env = ExitStack()
+        self.env.enter_context(people_fixture_environment({'LIBRARY_MANAGER_CONFIG':str(config),'LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE':'1',
+            'STUDIO_FIXTURE_OPERATIONS_ROOT':str(self.root),'STUDIO_ENABLE_FIXTURE_PEOPLE':'1','STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS':'0'}))
+        migrate_people('fixture');migrate_classification('fixture');self.client=TestClient(create_app(studio_fixture=True))
         self.base='/studio/person-attributes';self.people=self.client.get('/studio/people-edit?profile=fixture').json()['data']['items']
         self.person=self.people[0]['person_uuid']
         with closing(sqlite3.connect(self.db)) as conn:
@@ -34,7 +36,8 @@ class PersonAttributeTests(unittest.TestCase):
             self.links=conn.execute('SELECT * FROM file_identity_links ORDER BY rowid').fetchall()
             self.classifications=conn.execute('SELECT * FROM studio_image_classifications ORDER BY file_id').fetchall()
         self.assertEqual(self.client.post(self.base+'/migrate?profile=fixture').status_code,200)
-    def tearDown(self):self.client.close();self.env.stop();self.temp.cleanup()
+        migrate_saved_searches('fixture')
+    def tearDown(self):self.client.close();self.env.close();self.temp.cleanup()
     def update(self,changes,profile='fixture',person=None):
         return self.client.put(self.base+'/people/'+(person or self.person)+'?profile='+profile,json={'changes':changes})
     def values(self):return {r['key']:r for r in self.client.get(self.base+'/people/'+self.person+'?profile=fixture').json()['data']['items']}
@@ -56,9 +59,9 @@ class PersonAttributeTests(unittest.TestCase):
         self.assertEqual(self.update([{'key':'height','state':'known','value':1.8,'unit':'m'},{'key':'sex','state':'missing'}]).status_code,200)
         self.assertNotIn('sex',self.values());history=self.client.get(self.base+'/people/'+self.person+'/history?profile=fixture').json()['data']['items']
         self.assertEqual(len(history),6);self.assertTrue(any(h['key']=='height' and h['before']['normalized']==177.8 for h in history))
-        self.client.close();self.client=TestClient(create_app());self.assertAlmostEqual(self.values()['height']['normalized'],180)
+        self.client.close();self.client=TestClient(create_app(studio_fixture=True));self.assertAlmostEqual(self.values()['height']['normalized'],180)
         code=('from fastapi.testclient import TestClient; from library_manager.api.app import create_app; '
-              'import json,sys; c=TestClient(create_app()); '
+              'import json,sys; c=TestClient(create_app(studio_fixture=True)); '
               'print(json.dumps(c.get("/studio/person-attributes/people/"+sys.argv[1]+"?profile=fixture").json()["data"]))')
         reopened=json.loads(subprocess.check_output([sys.executable,'-c',code,self.person],text=True,env=os.environ.copy()))
         self.assertAlmostEqual(next(x['normalized'] for x in reopened['items'] if x['key']=='height'),180)

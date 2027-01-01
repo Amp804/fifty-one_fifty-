@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -133,9 +134,18 @@ class DistributionPackagingTests(unittest.TestCase):
             )
 
     def test_tracked_repository_passes_safety_scan(self) -> None:
+        # The host injects Git config as COUNT/KEY/VALUE environment triples.
+        # A restored empty VALUE can disappear in a Windows child process,
+        # leaving Git with a malformed triple unrelated to repository safety.
+        git_env = {
+            key: value for key, value in os.environ.items()
+            if key != "GIT_CONFIG_COUNT"
+            and not key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+        }
         result = subprocess.run(
             [sys.executable, str(REPO_ROOT / "tools" / "check_repo_safety.py"), "--tracked"],
             cwd=REPO_ROOT,
+            env=git_env,
             text=True,
             capture_output=True,
             check=False,

@@ -64,7 +64,7 @@ FIXTURE = Path(__file__).resolve().parent / "fixtures" / "synthetic_library_fixt
 class IngestionRegistrationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.repo_root = Path(self.tmp.name)
+        self.repo_root = Path(self.tmp.name).resolve()
         self.root = self.repo_root / "ingest_root"
         self.confirmation = REGISTRATION_CONFIRMATION_TOKEN
         self.tok = self.confirmation
