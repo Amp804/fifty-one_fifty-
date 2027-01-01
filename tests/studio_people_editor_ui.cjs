@@ -5,13 +5,19 @@ const {chromium} = require('playwright-core');
 (async()=>{
   const browser=await chromium.launch({headless:true,executablePath:process.env.STUDIO_TEST_CHROMIUM});
   const page=await browser.newPage({viewport:{width:1280,height:850},reducedMotion:'reduce'});
+  async function waitForEditor(expectedName) {
+    await page.locator('#people-editor-form:not([inert])').waitFor({state:'visible'});
+    if (expectedName !== undefined) {
+      assert.equal(await page.locator('#people-name').inputValue(), expectedName);
+    }
+  }
   const errors=[];page.on('pageerror',e=>errors.push(e.message));
   try {
     await page.goto(process.argv[2]+'/studio?profile=fixture');
     await page.locator('[data-view="people"]').click();
     await page.locator('#people-create').waitFor({state:'visible'});
     await page.locator('#people-create').click();
-    await page.waitForFunction(() => !document.querySelector('#people-editor-form').inert);
+    await waitForEditor();
     await page.locator('#people-name').fill('Fixture Editor Person');
     await page.locator('#people-notes').fill('Saved in the fixture');
     await page.locator('#people-favorite').check();
@@ -27,7 +33,7 @@ const {chromium} = require('playwright-core');
     await page.locator('#filters button[type=submit]').click();
     const card=page.locator('.people-card').filter({hasText:'Fixture Editor Person'});
     await card.waitFor();await card.locator('.person-actions summary').click();await card.getByRole('button',{name:'Edit profile'}).click();
-    await page.waitForFunction(() => document.querySelector('#people-name').value === 'Fixture Editor Person' && !document.querySelector('#people-editor-form').inert);
+    await waitForEditor('Fixture Editor Person');
     assert.equal(await page.locator('#people-name').inputValue(),'Fixture Editor Person');
     assert.equal(await page.locator('#people-notes').inputValue(),'Saved in the fixture');
     assert.equal(await page.locator('#people-favorite').isChecked(),true);
@@ -43,7 +49,7 @@ const {chromium} = require('playwright-core');
     const updated=page.locator('.people-card').filter({hasText:'Fixture Editor Updated'});
     const editButton=updated.getByRole('button',{name:'Edit profile'});
     await updated.locator('.person-actions summary').click();await editButton.click();
-    await page.waitForFunction(() => document.querySelector('#people-name').value === 'Fixture Editor Updated' && !document.querySelector('#people-editor-form').inert);
+    await waitForEditor('Fixture Editor Updated');
     await page.getByRole('button',{name:'Remove alias Editor Alias'}).click();
     page.once('dialog',dialog=>dialog.accept());await page.keyboard.press('Escape');
     assert.equal(await updated.locator('.person-actions summary').evaluate(el=>el===document.activeElement),true);
@@ -55,7 +61,7 @@ const {chromium} = require('playwright-core');
     await page.getByRole('heading',{name:'Fixture Editor Updated'}).waitFor();
     await page.reload();
     const reopened=page.locator('.people-card').filter({hasText:'Fixture Editor Updated'});await reopened.locator('.person-actions summary').click();await reopened.getByRole('button',{name:'Edit profile'}).click();
-    await page.waitForFunction(() => document.querySelector('#people-name').value === 'Fixture Editor Updated' && !document.querySelector('#people-editor-form').inert);
+    await waitForEditor('Fixture Editor Updated');
     assert.equal(await page.locator('#people-alias-list').innerText(),'No aliases yet.');
     assert.deepEqual(errors,[]);
   } finally {await browser.close();}

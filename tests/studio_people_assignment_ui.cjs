@@ -23,7 +23,7 @@ const assert=require('node:assert/strict');const path=require('node:path');const
   await page.locator('#assignment-confirm').click();await page.getByText(/Preview is stale/).waitFor();assert.equal(await page.locator('#assignment-confirm').isHidden(),true);
   await page.request.post(process.argv[2]+`/studio/people-associations/operations/${changed}/reverse?profile=fixture`);await close();
   await page.locator('#assign-people').click();await page.locator('#assignment-create').click();
-    await page.waitForFunction(() => !document.querySelector('#people-editor-form').inert);
+    await page.locator('#people-editor-form:not([inert])').waitFor({state:'visible'});
     await page.locator('#people-name').fill('New Person');await page.locator('#people-alias-input').fill('Friendly Alias');await page.locator('#people-alias-add').click();await page.locator('#people-save').click();
   await page.locator('#people-editor').waitFor({state:'hidden'});await page.getByText('1 person selected · New Person').waitFor();
   await page.locator('#assignment-search').fill('Friendly Alias');await page.locator('#assignment-search-button').click();await page.getByRole('checkbox',{name:/^Select New Person \(person /}).waitFor();
