@@ -15,6 +15,7 @@ from PIL import Image
 import uvicorn
 
 from library_manager.api.app import create_app
+from tests.studio_fixture_paths import STUDIO_TEMP_ROOT
 from tests.studio_reference_fixture import create_reference_fixture
 
 
@@ -60,7 +61,7 @@ class GalleryDropdownTests(unittest.TestCase):
         self.require_browser()
         from tools.create_studio_move_fixture import create_move_fixture
 
-        with tempfile.TemporaryDirectory() as temp:
+        with tempfile.TemporaryDirectory(dir=STUDIO_TEMP_ROOT) as temp:
             root = Path(temp) / "managed"
             config = create_move_fixture(root, checkpoint_version=checkpoint_version)
             self.run_browser(config, "--live-managed", {

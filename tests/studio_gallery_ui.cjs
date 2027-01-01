@@ -545,7 +545,7 @@ async function checkLiveManagedFiles(browser) {
   await page.goto(base+'/studio?profile=fixture');
   await loc('#grid[aria-busy=false] .photo-card[data-file-id]').first().waitFor();
   const capabilities = await request('file-operations/capabilities');
-  assert.equal(capabilities.enabled,true);
+  assert.equal(capabilities.enabled, true, capabilities.reason);
   const cards = loc('#grid .photo-card[data-file-id]');
   const selected = await cards.evaluateAll(nodes => nodes.slice(0,2).map(node => Number(node.dataset.fileId)));
   const before = await Promise.all(selected.map(id=>request('files/'+id)));
