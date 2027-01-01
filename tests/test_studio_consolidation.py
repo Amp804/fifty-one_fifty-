@@ -333,25 +333,29 @@ class ConsolidationTests(unittest.TestCase):
         op = "file-operations/" + result["operation_id"]
         approval = {"acknowledgement": MOVE_ACKNOWLEDGEMENT, "preview_digest": self.api(op)["preview_digest"]}
         before, media, backups = self.rows(), self.media(), self.backups()
+        inventories, items, links = self.history()
         initialize = studio_move_v2.initialize_v2
+        removed = []
 
         def intervene(*args, **kwargs):
             # A second connection commits before the backup watcher can see the original state.
             with closing(sqlite3.connect(self.db, timeout=0)) as writer, writer:
-                self.assertEqual(writer.execute(
+                removed.extend(writer.execute(
                     "DELETE FROM source_items WHERE job_id LIKE 'registration:%' "
-                    "AND relative_path LIKE '%hold.mp4'"
-                ).rowcount, 1)
+                    "AND relative_path LIKE '%hold.mp4' RETURNING id"
+                ).fetchall())
             return initialize(*args, **kwargs)
 
         with patch.object(studio_move_v2, "initialize_v2", side_effect=intervene) as boundary:
             self.api(op + "/apply", approval)
             stopped = self.wait(op)
         boundary.assert_called_once()
+        self.assertEqual(len(removed), 1)
         self.assertEqual((stopped["status"], stopped["message"]), ("blocked", "source_inventory_changed"))
         self.assertEqual(self.rows(), before)
         self.assertEqual(self.media(), media)
         self.assertEqual(self.backups(), backups)
+        self.assertEqual(self.history(), (inventories, [row for row in items if row[0] != removed[0][0]], links))
         with closing(sqlite3.connect(self.db)) as conn:
             self.assertIsNone(conn.execute("SELECT 1 FROM guarded_operations WHERE operation_id=?",
                                            (result["operation_id"],)).fetchone())
@@ -436,9 +440,22 @@ class ConsolidationTests(unittest.TestCase):
                     writer.execute(update, previous[0])
                 self.assertEqual(self.history(), history)
 
-        with patch.object(files, "operations", FixtureOperationRegistry()):
+        rename = StudioManagedMoveExecutor._perform_physical_rename
+
+        def require_writer_exclusion(engine, move):
+            with closing(sqlite3.connect(self.db, timeout=0)) as writer:
+                with self.assertRaises(sqlite3.OperationalError) as error:
+                    writer.execute("BEGIN IMMEDIATE")
+                self.assertEqual(error.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+            return rename(engine, move)
+
+        with (patch.object(files, "operations", FixtureOperationRegistry()),
+              patch.object(StudioManagedMoveExecutor, "_perform_physical_rename",
+                           autospec=True, side_effect=require_writer_exclusion) as physical_move):
             self.api(op + "/resume", approval)
-            self.assertEqual(self.wait(op)["status"], "complete")
+            resumed = self.wait(op)
+            self.assertEqual(resumed["status"], "complete")
+        self.assertEqual(physical_move.call_count, resumed["progress"]["total"] - 1)
         self.assertEqual(self.history(), history)
         self.assertEqual(self.backups(), backups)
 
