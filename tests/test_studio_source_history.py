@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.source_history import SourceItem, bind_registered_item, capture, install_fixture_schema
+from library_manager.source_registration import SourceHistoryConflict, _reject_pending_targets
 from library_manager.studio_person_preview import PersonPreview, Plan, Scope
 from tests import test_studio_person_preview as preview_tests
 
@@ -334,6 +335,9 @@ class SourceHistoryTests(unittest.TestCase):
                 capture(conn, "registration:legacy", [planned(first)], root_names=self.roots)
             capture(conn, "registration:current", [planned(second)], root_names=self.roots)
             conn.commit()
+            conn.row_factory = sqlite3.Row
+            with self.assertRaisesRegex(SourceHistoryConflict, "ambiguous intent"):
+                _reject_pending_targets(conn, "ingest_root", self.roots["ingest_root"], [r"LEGACY\PHOTO.JPG"])
         self.assertIn("ambiguous intent", str(self.register(folder="legacy")["blocked_reasons"]))
         ambiguous = self.register(folder="legacy", source_history_job_id="registration:legacy")
         self.assertIn("does not establish", str(ambiguous["blocked_reasons"]))
@@ -501,6 +505,44 @@ class SourceHistoryTests(unittest.TestCase):
         self.assertEqual(self.register(source_history_job_id="old-folder")["status"], "blocked")
         with closing(sqlite3.connect(self.db)) as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM source_links").fetchone()[0], 0)
+
+    def test_case_alias_cannot_claim_explicit_reservation(self):
+        self.install_history()
+        target = self.preview.add("photos/reserved.jpg", b"reserved")
+        destination = r"Photos\Reserved.jpg"
+        item = SourceItem("ingest_root", r"incoming\original.jpg", target.stat().st_size,
+                          target.stat().st_mtime_ns, sha256(target.read_bytes()).hexdigest(),
+                          target_root_id="ingest_root", target_relative_path=destination)
+        job_id = "registration:reserved"
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            capture(conn, job_id, [item], root_names=self.roots)
+        original = self.inventory_rows("reserved")
+
+        review = self.register(folder="photos")
+        self.assertIn("pending source evidence", str(review["blocked_reasons"]))
+        reconcile = self.register(folder="photos", source_history_job_id=job_id)
+        self.assertIn("differs from its pending source entry", str(reconcile["blocked_reasons"]))
+        self.assertEqual(self.inventory_rows("reserved"), original)
+
+    def test_pending_reservation_compares_canonical_path_within_destination_root(self):
+        self.install_history()
+        roots = {**self.roots, "archive": "Archived Photos"}
+        destination = "Photos//./Album\\Cafe\u0301.jpg"
+        item = SourceItem("ingest_root", r"incoming\original.jpg", 4, 1, sha256(b"held").hexdigest(),
+                          target_root_id="archive", target_relative_path=destination)
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            capture(conn, "reserved", [item], root_names=roots)
+            for path in (destination, "Photos/Album/Cafe\u0301.jpg", "Photos\\Album\\Café.jpg",
+                         "PHOTOS\\album/café.JPG"):
+                with self.subTest(path=path), self.assertRaisesRegex(SourceHistoryConflict, "pending source evidence"):
+                    _reject_pending_targets(conn, "archive", roots["archive"], [path])
+
+            equivalent = "Photos\\Album\\Café.jpg"
+            _reject_pending_targets(conn, "ingest_root", roots["ingest_root"], [equivalent])
+            _reject_pending_targets(conn, "archive", roots["archive"],
+                                    [r"Photos\Album\Cafe.jpg", "Photos\\Other\\Café.jpg"])
 
     def test_companion_change_after_link_rolls_back_capture(self):
         from unittest.mock import patch

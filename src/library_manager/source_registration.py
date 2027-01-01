@@ -7,6 +7,7 @@ import json
 import sqlite3
 
 from library_manager import source_history as history
+from library_manager.path_identity import PathIdentityError, canonicalize_relative_path
 
 
 class SourceHistoryConflict(RuntimeError):
@@ -119,26 +120,37 @@ def _legacy_observation_inventory(conn, job_id, manifest, root_id, root_name):
 
 
 def _reject_pending_targets(conn, root_id, root_name, paths):
-    # A new in-place import must never steal a pending pre-move destination.
+    if not paths:
+        return
+    try:
+        proposed_keys = {canonicalize_relative_path(path).identity_key for path in paths}
+    except PathIdentityError as exc:
+        raise SourceHistoryConflict("A proposed destination has invalid path evidence.") from exc
+
+    # Read pending destinations once per batch. The root and nonempty path range
+    # can use source_destination and exclude inventory.v2 observations.
     observations = set()
-    for offset in range(0, len(paths), 300):
-        batch = paths[offset:offset + 300]
-        marks = ",".join("?" for _ in batch)
-        for job_id, policy, manifest, source_path, destination in conn.execute(
-            "SELECT i.job_id,j.policy,j.manifest_sha256,i.relative_path,i.registration_path FROM source_items i "
-            "LEFT JOIN source_links l ON l.item_id=i.id LEFT JOIN source_inventories j ON j.job_id=i.job_id "
-            f"WHERE i.registration_root=? AND i.registration_path IN ({marks}) AND l.item_id IS NULL",
-            (root_name, *batch),
-        ):
-            if job_id in observations:
-                continue
-            if (policy == history.LEGACY_POLICY and source_path == destination
-                    and _legacy_observation_inventory(conn, job_id, manifest, root_id, root_name)):
+    for job_id, policy, manifest, source_path, destination in conn.execute(
+        "SELECT i.job_id,j.policy,j.manifest_sha256,i.relative_path,i.registration_path FROM source_items i "
+        "LEFT JOIN source_links l ON l.item_id=i.id LEFT JOIN source_inventories j ON j.job_id=i.job_id "
+        "WHERE i.registration_root=? AND i.registration_path>'' AND l.item_id IS NULL",
+        (root_name,),
+    ):
+        if job_id in observations:
+            continue
+        try:
+            destination_key = canonicalize_relative_path(destination).identity_key
+        except PathIdentityError as exc:
+            raise SourceHistoryConflict("A pending destination has invalid path evidence.") from exc
+        if destination_key not in proposed_keys:
+            continue
+        # Legacy intent is proven from the original, literal inventory evidence.
+        if policy == history.LEGACY_POLICY and source_path == destination:
+            if _legacy_observation_inventory(conn, job_id, manifest, root_id, root_name):
                 observations.add(job_id)
                 continue
-            if policy == history.LEGACY_POLICY and source_path == destination:
-                raise SourceHistoryConflict("The destination has legacy source evidence with ambiguous intent.")
-            raise SourceHistoryConflict("A destination has pending source evidence. Supply its source_history_job_id.")
+            raise SourceHistoryConflict("The destination has legacy source evidence with ambiguous intent.")
+        raise SourceHistoryConflict("A destination has pending source evidence. Supply its source_history_job_id.")
 
 
 def registration_job_id(operation_id: str) -> str:
