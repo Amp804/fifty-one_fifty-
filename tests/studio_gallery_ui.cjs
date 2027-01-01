@@ -68,8 +68,7 @@ async function checkPersonConsolidation(browser) {
     assert.doesNotMatch(await loc('#managed-preview-output').innerText(),/hold\.mp4/);
     await loc('#managed-confirm').check();
     await loc('#managed-apply').click();
-    await page.waitForFunction(()=>document.querySelector('#managed-status-name').textContent==='Complete',
-      null,{timeout:30000});
+    await loc('#managed-status-name').filter({hasText: /^Complete$/}).waitFor({timeout:30000});
   } catch(error) {
     console.error(await loc('#pp-status').textContent(),await loc('#pp-notes').textContent(),
       await loc('#pp-prepare').textContent(),await loc('#managed-message').textContent());
@@ -109,9 +108,9 @@ async function checkPersonPreview(browser, width) {
   assert.equal(await loc('#pp-items article').count(), 24);
   assert.match(await loc('#pp-items article').first().innerText(), /of 26 in this inventory/);
   await loc('#pp-next').click();
-  await page.waitForFunction(() => document.querySelectorAll('#pp-items article').length === 2);
+  await loc('#pp-items > article:nth-child(2):last-child').waitFor();
   await loc('#pp-counts button').filter({hasText:'Deferred'}).click();
-  await page.waitForFunction(() => document.querySelectorAll('#pp-items article').length === 1);
+  await loc('#pp-items > article:only-child').waitFor();
   assert.match(await loc('#pp-items').innerText(), /hold\.mp4/);
   assert.ok(await loc('#library-management').evaluate(panel => panel.scrollWidth <= panel.clientWidth + 1));
   await loc('#pp-edit').waitFor({state:'visible'});
