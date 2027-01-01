@@ -37,6 +37,8 @@ jobs:
       - name: Configure browser tests
         shell: pwsh
         run: |
+          $screenshots = Join-Path $env:RUNNER_TEMP 'studio-browser-screenshots'
+          New-Item -ItemType Directory -Path $screenshots -Force | Out-Null
           $browserRoot = (python -m playwright install --dry-run chromium |
             Select-String -Pattern '^\s+Install location:' |
             Select-Object -First 1).Line -replace '^\s+Install location:\s*', ''
@@ -46,6 +48,7 @@ jobs:
           }
           "STUDIO_TEST_CHROMIUM=$chromium" >> $env:GITHUB_ENV
           "NODE_PATH=$env:GITHUB_WORKSPACE/tests/node_modules" >> $env:GITHUB_ENV
+          "STUDIO_TEST_SCREENSHOTS=$screenshots" >> $env:GITHUB_ENV
           "LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE=1" >> $env:GITHUB_ENV
           "HF_HUB_OFFLINE=1" >> $env:GITHUB_ENV
 
