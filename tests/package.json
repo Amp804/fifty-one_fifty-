@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "description": "Pinned browser test tooling for FiftyOneFifty",
+  "devDependencies": {
+    "playwright-core": "1.51.0"
+  }
+}
