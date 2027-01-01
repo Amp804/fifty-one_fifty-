@@ -213,10 +213,13 @@ class ControlledFileRegistrationService:
     def register(
         self, request: IngestionRegistrationRequest, *,
         preview_rows: list[dict[str, Any]] | None = None,
+        writer_precondition: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
-        """Optional in-process dry-run evidence stays outside sampled API responses."""
+        """Optional in-process hooks supply dry-run evidence or guard the apply transaction."""
         if request.apply and (preview_rows is not None or self._entry_guard is not None):
             raise ValueError("Preview evidence hooks are read-only.")
+        if writer_precondition is not None and not request.apply:
+            raise ValueError("A writer precondition requires apply.")
         started = self._clock()
         normalized = request.normalized()
         apply_requested = bool(normalized.apply)
@@ -982,6 +985,7 @@ class ControlledFileRegistrationService:
                 expected_database_identity=database_identity,
                 deadline=apply_deadline,
                 source_plan=source_plan,
+                writer_precondition=writer_precondition,
             )
         except (
             SourceHistoryConflict,

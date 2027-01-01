@@ -538,6 +538,7 @@ class ControlledSQLiteWriter:
         expected_database_identity: dict[str, Any] | None = None,
         deadline: float | None = None,
         source_plan: SourceRegistration | None = None,
+        writer_precondition: Callable[[], None] | None = None,
     ) -> ControlledWriteResult:
         if not rows:
             return ControlledWriteResult([], [], 0, 0, [], 0, [], 0, 0, 0.0, [], [])
@@ -582,6 +583,8 @@ class ControlledSQLiteWriter:
                 conn.execute("BEGIN IMMEDIATE")
                 self._assert_apply_deadline(deadline, "after_begin_immediate")
                 sqlite_stage = "after_begin_immediate"
+                if writer_precondition is not None:
+                    writer_precondition()
                 if expected_database_identity is not None:
                     self._assert_database_identity(
                         expected_database_identity,

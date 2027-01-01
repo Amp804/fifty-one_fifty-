@@ -156,14 +156,14 @@ class ConsolidationTests(unittest.TestCase):
         prepare = self.preview()
         capture = consolidation._capture_registered
 
-        def replace_before_capture(context, items, root_names, job_id):
+        def replace_before_capture(context, items, root_names, job_id, *, check_backup):
             item = items[0]
             path = context.roots[item.root_id] / item.relative_path
             stamp = path.stat()
             data = path.read_bytes()
             path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
             os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
-            return capture(context, items, root_names, job_id)
+            return capture(context, items, root_names, job_id, check_backup=check_backup)
 
         with patch.object(consolidation, "_capture_registered", side_effect=replace_before_capture):
             rejected = self.api(*prepare, code=422)
@@ -372,6 +372,56 @@ class ConsolidationTests(unittest.TestCase):
         self.assertEqual(self.history(), before)
         self.assertFalse(list(self.destination.iterdir()))
 
+    def assert_stale_backup_blocks_preparation(self):
+        database = self.db
+        connect = sqlite3.connect
+        with closing(connect(database)) as conn:
+            self.assertEqual(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        path, body = self.preview()
+        before, history = self.rows(), self.history()
+        committed = False
+
+        def embedding_status(database):
+            with closing(connect(database.as_uri() + "?mode=ro", uri=True)) as conn:
+                return conn.execute("SELECT status FROM image_embeddings WHERE file_id=5").fetchall()
+
+        original_status = embedding_status(self.db)
+
+        class InterveningConnection(sqlite3.Connection):
+            def execute(self, sql, parameters=()):
+                nonlocal committed
+                if sql == "BEGIN IMMEDIATE" and not committed:
+                    # A separate writer commits at the exact boundary before SQLite takes the lock.
+                    with closing(connect(database, timeout=0)) as other, other:
+                        other.execute("UPDATE image_embeddings SET status='changed' WHERE file_id=5")
+                    committed = True
+                return super().execute(sql, parameters)
+
+        def connect_with_intervention(target, *args, **kwargs):
+            if target in (database, database.as_uri() + "?mode=rw"):
+                kwargs["factory"] = InterveningConnection
+            return connect(target, *args, **kwargs)
+
+        with patch.object(sqlite3, "connect", connect_with_intervention):
+            rejected = self.api(path, body, code=422)
+        self.assertEqual(rejected["detail"], "Fixture changed during backup. Refresh the preview.")
+        self.assertTrue(committed)
+        self.assertNotEqual(embedding_status(self.db), original_status)
+        self.assertEqual(self.rows(), before)
+        self.assertEqual(self.history(), history)
+        backup, = self.backups()
+        self.assertEqual(embedding_status(backup), original_status)
+        self.assertEqual(self.history(backup), history)
+        self.assertFalse(self.api("file-operations")["items"])
+        self.assertFalse(list(self.destination.iterdir()))
+
+    def test_intervening_commit_at_writer_lock_stops_registration(self):
+        self.assert_stale_backup_blocks_preparation()
+
+    def test_intervening_commit_at_writer_lock_stops_source_only_capture(self):
+        self.selection["sources"][0]["folder"] = "setX1"
+        self.assert_stale_backup_blocks_preparation()
+
     def test_approval_restart_and_nested_move(self):
         before = self.rows()
         path, body = self.preview()
@@ -462,10 +512,10 @@ class ConsolidationTests(unittest.TestCase):
         path, body = self.preview()
         real = studio_consolidation._register
 
-        def stop_second(*args, prior_commit):
+        def stop_second(*args, prior_commit, **kwargs):
             if prior_commit:
                 raise RuntimeError("Simulated interruption between scoped commits")
-            return real(*args, prior_commit=False)
+            return real(*args, prior_commit=False, **kwargs)
 
         with patch.object(studio_consolidation, "_register", stop_second):
             self.api(path, body, 409)
@@ -487,9 +537,13 @@ class ConsolidationTests(unittest.TestCase):
         other = self.source.parent / "setX1"
         Image.new("RGB", (24, 24), "#7788ff").save(other / "other.jpg")
         self.selection["sources"].append({"root_id": "demo", "folder": "setX1"})
+        original_history = self.history()
         path, body = self.preview()
         result = self.api(path, body)
         self.assertEqual(result["registered"], 2)
         self.assertEqual(result["planned_moves"], 14)
+        backup = self.root / "studio_move_backups" / result["backup"]
+        self.assertEqual(self.backups(), {backup})
+        self.assertEqual(self.history(backup), original_history)
         self.assertFalse(list(self.destination.iterdir()))
         self.assertEqual(len(self.api("file-operations")["items"]), 1)

@@ -5,7 +5,7 @@ folder before a second, independent approval of the exact move manifest.
 """
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
 import sqlite3
@@ -88,6 +88,7 @@ def _check_context(context):
         raise ValueError("The reviewed fixture changed.")
 
 
+@contextmanager
 def _backup(context):
     deadline = time.monotonic() + 900
     engine = v2.backup_engine(context.config)
@@ -99,12 +100,16 @@ def _backup(context):
         if v2._active(watcher):
             raise ValueError("Finish guarded recovery before preparing consolidation.")
         backup = v2.verified_fixture_backup(engine, context.database, directory, watcher, facts, deadline)
-        if watcher.execute("PRAGMA data_version").fetchone()[0] != version:
-            raise ValueError("Fixture changed during backup. Refresh the preview.")
-    return backup["name"]
+
+        def check_freshness():
+            if watcher.execute("PRAGMA data_version").fetchone()[0] != version:
+                raise ValueError("Fixture changed during backup. Refresh the preview.")
+
+        check_freshness()
+        yield backup["name"], check_freshness
 
 
-def _register(context, worker, scope, rows, *, prior_commit):
+def _register(context, worker, scope, rows, *, prior_commit, check_backup):
     service = ControlledFileRegistrationService(context.db, context.config)
     request, reviewed_digest = worker.registration_previews[scope]
     observed = []
@@ -123,8 +128,11 @@ def _register(context, worker, scope, rows, *, prior_commit):
             or review.get("source_history", {}).get("planned_links") != expected
             or evidence(observed) != evidence(rows)):
         raise ValueError("Registration evidence changed. Refresh the source preview.")
-    applied = service.register(replace(request, apply=True, confirmation_token=ACKNOWLEDGEMENT,
-                                       preview_digest=review["registration_preview_digest"]))
+    applied = service.register(
+        replace(request, apply=True, confirmation_token=ACKNOWLEDGEMENT,
+                preview_digest=review["registration_preview_digest"]),
+        writer_precondition=check_backup,
+    )
     if (applied["status"] != "ok" or applied.get("commit_status") != "committed"
             or applied.get("source_history", {}).get("committed_links") != expected):
         raise RuntimeError("Registration did not verify. Inspect the catalog and refresh the source preview.")
@@ -137,12 +145,14 @@ def _require_capture_ready(context, conn, *, writing=False):
         raise ValueError("The fixture is no longer ready for source capture.")
 
 
-def _capture_registered(context, items, root_names, job_id):
+def _capture_registered(context, items, root_names, job_id, *, check_backup):
     """Registration is a no-op for an already indexed folder. Preserve that group too."""
     _check_context(context)
     with closing(sqlite3.connect(context.database.as_uri() + "?mode=rw", uri=True)) as conn, conn:
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("BEGIN IMMEDIATE")
+        if check_backup is not None:
+            check_backup()
         _require_capture_ready(context, conn, writing=True)
         for item in items:
             if item.file_id is not None:
@@ -212,21 +222,24 @@ def _prepare_catalog(context, worker, inventory, names, expected):
             worker.source_inventory()  # Recheck catalog and paths after proving membership.
             return None, {}, [], [dict(evidence, records=unchanged[0])]
 
-    backup = _backup(context)
-    worker.source_inventory()  # Revalidate all observed paths after backup.
     added, registration_jobs = {}, []
-    for scope, rows, items in registrations:
-        _check_context(context)
-        allocated = _register(context, worker, scope, rows, prior_commit=bool(added))
-        added.update(allocated)
-        request, _ = worker.registration_previews[scope]
-        registration_jobs.append((registration_job_id(request.operation_id), scope.root_id, items, allocated))
-    if len(added) != expected:
-        raise RuntimeError("Not all reviewed registrations were verified. Refresh the preview.")
-    if evidence:
-        for path in worker.observed:
-            worker._verify(path)
-        _capture_registered(context, recorded, names, evidence["job_id"])
+    with _backup(context) as (backup, check_backup):
+        worker.source_inventory()  # Revalidate all observed paths after backup.
+        for scope, rows, items in registrations:
+            _check_context(context)
+            allocated = _register(context, worker, scope, rows, prior_commit=bool(added), check_backup=check_backup)
+            # The backup covers preparation's starting state. Our first commit
+            # advances data_version, so later scopes use their existing guards.
+            check_backup = None
+            added.update(allocated)
+            request, _ = worker.registration_previews[scope]
+            registration_jobs.append((registration_job_id(request.operation_id), scope.root_id, items, allocated))
+        if len(added) != expected:
+            raise RuntimeError("Not all reviewed registrations were verified. Refresh the preview.")
+        if evidence:
+            for path in worker.observed:
+                worker._verify(path)
+            _capture_registered(context, recorded, names, evidence["job_id"], check_backup=check_backup)
     return backup, added, registration_jobs, [evidence] if evidence else []
 
 
