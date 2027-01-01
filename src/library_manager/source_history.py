@@ -85,6 +85,24 @@ def inventory_manifest(items: list[SourceItem], root_names: dict[str, str]) -> s
     return hashlib.sha256(json.dumps([root_names, [vars(i) for i in items]], sort_keys=True).encode()).hexdigest()
 
 
+def verify_registered_content(conn: sqlite3.Connection, items: list[SourceItem]) -> None:
+    registered = [item for item in items if item.file_id is not None]
+    if not registered:
+        return
+    columns = {row[1] for row in conn.execute("PRAGMA main.table_info(asset_hashes)")}
+    if not {"file_id", "hash_algorithm", "content_hash", "status"} <= columns:
+        raise ValueError("Authoritative catalog SHA-256 evidence is unavailable.")
+    for item in registered:
+        hashes = conn.execute(
+            "SELECT content_hash FROM main.asset_hashes WHERE file_id=? AND hash_algorithm='sha256' COLLATE NOCASE "
+            "AND status IN ('ok','ready','verified')", (item.file_id,),
+        ).fetchall()
+        if not hashes or not item.sha256 or not re.fullmatch("[0-9a-f]{64}", item.sha256):
+            raise ValueError("An existing source has no verifiable authoritative catalog SHA-256.")
+        if any(not isinstance(row[0], str) or row[0].lower() != item.sha256 for row in hashes):
+            raise ValueError("Current source bytes conflict with authoritative catalog SHA-256 evidence.")
+
+
 def capture(conn: sqlite3.Connection, job_id: str, items: list[SourceItem], *, root_names: dict[str, str]):
     """Append a complete source set before any change, with 1-based job-local keys."""
     if not conn.in_transaction or not job_id or not items:
@@ -95,6 +113,7 @@ def capture(conn: sqlite3.Connection, job_id: str, items: list[SourceItem], *, r
         if previous[0] != manifest:
             raise ValueError("A different inventory already uses this job ID.")
         return
+    verify_registered_content(conn, items)
     positions = inventory_positions((i.root_id, i.relative_path) for i in items)
     conn.execute("SAVEPOINT capture_source")
     try:

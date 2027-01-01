@@ -149,6 +149,10 @@ def plan_registration(db, *, operation_id, source_job_id, root_id, root_name,
                     "_filesystem_evidence": dict(row["_filesystem_evidence"]),
                 })
             items.append(history.SourceItem(root_id, path, row["size_bytes"], row["mtime_ns"], sha, fid, uid))
+        try:
+            history.verify_registered_content(conn, items)
+        except ValueError as exc:
+            raise SourceHistoryConflict(str(exc)) from exc
         return SourceRegistration(job_id, root_name, tuple(bindings),
                                   _digest([asdict(item) for item in items]), tuple(items), tuple(companions))
 
@@ -177,6 +181,16 @@ def apply_registration(conn, plan: SourceRegistration, root_name: str, rows, ide
             binding = expected.pop(path, None)
             if not binding or binding[1:] != (row.get("_expected_sha256"), row["size_bytes"]):
                 raise SourceHistoryConflict("Source path or content changed during registration.")
+            # The allocated record and its first exact hash commit together. A retry can
+            # then verify this file as an existing source using the same catalog evidence.
+            inserted = conn.execute(
+                "INSERT INTO main.asset_hashes(file_id,hash_algorithm,content_hash,size_bytes,source_mtime_ns,status) "
+                "SELECT ?,'sha256',?,?,?,'ok' WHERE NOT EXISTS "
+                "(SELECT 1 FROM main.asset_hashes WHERE file_id=?)",
+                (identity["file_id"], binding[1], row["size_bytes"], row["mtime_ns"], identity["file_id"]),
+            )
+            if inserted.rowcount != 1:
+                raise SourceHistoryConflict("The allocated file ID already has catalog hash evidence.")
             history.bind_registered_item(
                 conn, plan.job_id, binding[0], file_id=identity["file_id"], asset_id=identity["asset_id"],
                 database_root_name=root_name, registered_relative_path=path, verified_sha256=binding[1],

@@ -1,6 +1,8 @@
 """Source preservation using generated photos and isolated synthetic catalogs."""
 from contextlib import closing
 from dataclasses import replace
+from hashlib import sha256
+import os
 from pathlib import Path
 import sqlite3
 import unittest
@@ -26,6 +28,14 @@ class SourceHistoryTests(unittest.TestCase):
         self.assertEqual(result.status_code, 200, result.text)
         return result.json()["data"]
 
+    def seed_verified(self, names, first):
+        self.preview.seed(names, first)
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.executemany("INSERT INTO asset_hashes(file_id,hash_algorithm,content_hash,status) "
+                             "VALUES (?,'sha256',?,'ok')",
+                             [(fid, sha256((self.preview.root / name).read_bytes()).hexdigest())
+                              for fid, name in enumerate(names, first)])
+
     def test_preview_capture_register_and_reopen(self):
         from library_manager.config import load_config
 
@@ -33,7 +43,7 @@ class SourceHistoryTests(unittest.TestCase):
         names = ["sample/first.jpg", "sample/unknown.jpg", "sample/nested/separate.jpg"]
         for name in names:
             fixture.add(name, name.encode())
-        fixture.seed(names[:1], 11000)
+        self.seed_verified(names[:1], 11000)
         before = fixture.snapshot()
         worker = PersonPreview(Plan("Example", (Scope("ingest_root", "sample"),), None, True),
                                load_config(), "fixture")
@@ -89,12 +99,13 @@ class SourceHistoryTests(unittest.TestCase):
         names = ["one.jpg", "two.jpg", "three.jpg", "other/four.jpg"]
         for name in names:
             fixture.add(name, b"same bytes")
-        fixture.seed(names, 11000)
+        self.seed_verified(names, 11000)
         with closing(sqlite3.connect(self.db)) as conn:
             conn.execute("BEGIN IMMEDIATE")
             install_fixture_schema(conn)
-            rows = conn.execute("SELECT root_name,relative_path,size_bytes,mtime_ns,NULL,file_id,asset_id "
-                                "FROM files JOIN asset_identities USING(file_id) WHERE file_id>=11000 ORDER BY file_id")
+            rows = conn.execute("SELECT root_name,relative_path,files.size_bytes,mtime_ns,content_hash,file_id,asset_id "
+                                "FROM files JOIN asset_identities USING(file_id) JOIN asset_hashes USING(file_id) "
+                                "WHERE file_id>=11000 ORDER BY file_id")
             items = [SourceItem(*row) for row in rows]
             for index in (0, 2, 3):
                 items[index] = replace(items[index], download_event="event-a",
@@ -191,7 +202,7 @@ class SourceHistoryTests(unittest.TestCase):
         self.preview.add("batch/second.jpg", b"back")
         self.preview.add("batch/third.jpg", b"side")
         self.preview.library._write_bytes("batch/hold.mp4", b"video")
-        self.preview.seed(["batch/first.jpg"], 11000)
+        self.seed_verified(["batch/first.jpg"], 11000)
         before = self.preview.snapshot()
         review = self.register()
         self.assertEqual(review["source_history"]["planned_links"], 2, review["blocked_reasons"])
@@ -199,7 +210,7 @@ class SourceHistoryTests(unittest.TestCase):
         result = self.register(apply=True, preview_digest=review["registration_preview_digest"])
         self.assertEqual(result["inserted_count"], 2, result["blocked_reasons"])
         self.assertEqual(result["source_history"]["committed_links"], 2)
-        self.assertEqual(result["query_counts"]["transaction_insert"], 12)
+        self.assertEqual(result["query_counts"]["transaction_insert"], 14)
         history = self.history(11000)
         self.assertEqual(len(history["items"]), 3)
         self.assertEqual(sorted(i["status"] for i in history["items"]), ["available", "available", "unregistered"])
@@ -210,6 +221,53 @@ class SourceHistoryTests(unittest.TestCase):
         self.assertFalse(retry["database_written"])
         with closing(sqlite3.connect(self.db)) as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM source_inventories").fetchone()[0], 1)
+
+    def test_registration_requires_catalog_hash_for_existing_companion(self):
+        self.install_history()
+        original = self.preview.add("batch/existing.jpg", b"original")
+        self.preview.seed(["batch/existing.jpg"], 11000)
+        self.preview.add("batch/new.jpg", b"new")
+        stamp = original.stat()
+        digest = sha256(original.read_bytes()).hexdigest()
+
+        def snapshot():
+            with closing(sqlite3.connect(self.db)) as conn:
+                return tuple(conn.iterdump())
+
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("CREATE TABLE companion_notes(file_id INTEGER REFERENCES files, note TEXT)")
+            conn.execute("INSERT INTO companion_notes VALUES (11000, 'keep this association')")
+        before = snapshot()
+        with self.subTest(evidence="missing"):
+            self.assertEqual(self.register()["status"], "blocked")
+            self.assertEqual(snapshot(), before)
+
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("INSERT INTO asset_hashes(file_id,hash_algorithm,content_hash,status) "
+                         "VALUES (11000,'sha256',?,'ok')", (digest,))
+        valid = self.register()
+        self.assertEqual(valid["status"], "ok", valid["blocked_reasons"])
+        before = snapshot()
+        current = original.read_bytes()
+        original.write_bytes(current[:-1] + b"X")
+        os.utime(original, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        self.assertEqual((original.stat().st_size, original.stat().st_mtime_ns),
+                         (stamp.st_size, stamp.st_mtime_ns))
+        with self.subTest(evidence="conflicting"):
+            # A fresh preview must reject the replacement even without an earlier review digest.
+            rejected = self.register()
+            self.assertEqual(rejected["status"], "blocked", rejected["blocked_reasons"])
+            self.assertEqual(snapshot(), before)
+        applied = self.register(apply=True, preview_digest=valid["registration_preview_digest"])
+        self.assertFalse(applied["database_written"])
+        self.assertEqual(snapshot(), before)
+
+        original.write_bytes(current)
+        os.utime(original, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        fresh = self.register()
+        result = self.register(apply=True, preview_digest=fresh["registration_preview_digest"])
+        self.assertEqual(result["inserted_count"], 1, result["blocked_reasons"])
+        self.assertIsNotNone(self.history(11000)["origin"])
 
     def test_partial_link_failure_rolls_back_entire_registration(self):
         from unittest.mock import patch
@@ -297,7 +355,7 @@ class SourceHistoryTests(unittest.TestCase):
 
         self.install_history()
         companion = self.preview.add("batch/existing.jpg", b"existing")
-        self.preview.seed(["batch/existing.jpg"], 11000)
+        self.seed_verified(["batch/existing.jpg"], 11000)
         self.preview.add("batch/new.jpg", b"new")
         review = self.register()
 

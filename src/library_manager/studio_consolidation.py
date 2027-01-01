@@ -13,11 +13,12 @@ import time
 from uuid import uuid4
 
 from library_manager import studio_move_v2 as v2
+from library_manager.file_location import open_verified_root_relative
 from library_manager.ingestion_registration import (
     ControlledFileRegistrationService, REGISTRATION_CONFIRMATION_TOKEN,
 )
-from library_manager.managed_file_move import _digest, _open_readonly
-from library_manager.source_history import capture, inventory_manifest, inventory_positions
+from library_manager.managed_file_move import _digest, _open_readonly, _sha256_verified
+from library_manager.source_history import capture, inventory_manifest, inventory_positions, verify_registered_content
 from library_manager.source_registration import _installed
 from library_manager.studio_file_operations import (
     _regular, _writer_lease, fixture_context,
@@ -173,6 +174,15 @@ def _capture_registered(context, items, root_names, job_id):
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("BEGIN IMMEDIATE")
         _require_capture_ready(context, conn, writing=True)
+        for item in items:
+            if item.file_id is not None:
+                with open_verified_root_relative(
+                    context.roots[item.root_id], item.relative_path,
+                    file_id=item.file_id, database_root_name=root_names[item.root_id],
+                ) as verified:
+                    if ((verified.size_bytes, verified.mtime_ns) != (item.size_bytes, item.mtime_ns)
+                            or _sha256_verified(verified) != item.sha256):
+                        raise ValueError("The source changed before capture. Refresh the preview.")
         capture(conn, job_id, items, root_names=root_names)
 
 
@@ -204,6 +214,9 @@ def _prepare_catalog(context, worker, inventory, names, expected):
                             for _, item in group)
 
     evidence = _capture_evidence(recorded, names) if recorded else None
+    if recorded:
+        with context.db.read_snapshot() as conn:
+            verify_registered_content(conn, recorded)
     if not registrations:
         if expected or len(recorded) != len(inventory) or not evidence:
             raise ValueError("Incomplete source membership. Refresh the preview.")

@@ -125,6 +125,53 @@ class ConsolidationTests(unittest.TestCase):
         self.assertEqual(self.rows(), files_before)
         self.assertFalse(list(self.destination.iterdir()))
 
+    def test_source_only_capture_requires_catalog_hash(self):
+        self.selection["sources"][0]["folder"] = "setX1"
+        with closing(sqlite3.connect(self.db)) as conn:
+            fid, path = conn.execute("SELECT file_id,path FROM files WHERE parent_folder='setX1' "
+                                     "ORDER BY file_id LIMIT 1").fetchone()
+        source = Path(path)
+        stamp = source.stat()
+        current = source.read_bytes()
+        source.write_bytes(current[:-1] + bytes([current[-1] ^ 1]))
+        os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        self.assertEqual((source.stat().st_size, source.stat().st_mtime_ns),
+                         (stamp.st_size, stamp.st_mtime_ns))
+        for evidence in ("conflicting", "missing"):
+            with self.subTest(evidence=evidence), closing(sqlite3.connect(self.db)) as conn:
+                if evidence == "missing":
+                    source.write_bytes(current)
+                    os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                    conn.execute("DELETE FROM asset_hashes WHERE file_id=?", (fid,))
+                    conn.commit()
+                before = tuple(conn.iterdump())
+                rejected = self.api(*self.preview(), code=422)
+                self.assertIn("authoritative", rejected["detail"])
+                self.assertEqual(tuple(conn.iterdump()), before)
+                self.assertFalse(self.backups())
+
+    def test_source_only_capture_rehashes_before_linking(self):
+        self.selection["sources"][0]["folder"] = "setX1"
+        before = self.history()
+        prepare = self.preview()
+        capture = consolidation._capture_registered
+
+        def replace_before_capture(context, items, root_names, job_id):
+            item = items[0]
+            path = context.roots[item.root_id] / item.relative_path
+            stamp = path.stat()
+            data = path.read_bytes()
+            path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+            os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            return capture(context, items, root_names, job_id)
+
+        with patch.object(consolidation, "_capture_registered", side_effect=replace_before_capture):
+            rejected = self.api(*prepare, code=422)
+        self.assertIn("source changed before capture", rejected["detail"])
+        self.assertEqual(self.history(), before)
+        backup, = self.backups()
+        self.assertEqual(self.history(backup), before)
+
     def test_retry_move_uses_current_backup_and_recovers_only_with_its_receipt(self):
         first = self.api(*self.preview())
         self.assertEqual(first["registered"], 1)
