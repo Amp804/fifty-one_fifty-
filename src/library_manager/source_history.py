@@ -39,6 +39,8 @@ def inventory_positions(locations):
 
 
 TARGET_INDEX = "CREATE INDEX source_destination ON source_items(registration_root,registration_path)"
+LEGACY_POLICY = "inventory.v1"
+INVENTORY_POLICY = "inventory.v2"
 SOURCE_SCHEMA = (
     """CREATE TABLE source_inventories (
         job_id TEXT PRIMARY KEY, recorded_at TEXT NOT NULL, policy TEXT NOT NULL,
@@ -81,7 +83,7 @@ def _link(conn, item_id, file_id, asset_id):
 
 
 def inventory_manifest(items: list[SourceItem], root_names: dict[str, str]) -> str:
-    """Use the original inventory.v1 serialization for both capture and read-only checks."""
+    """Keep the original serialization for both inventory policies."""
     return hashlib.sha256(json.dumps([root_names, [vars(i) for i in items]], sort_keys=True).encode()).hexdigest()
 
 
@@ -90,23 +92,26 @@ def _evidence_digest(value) -> str:
     return hashlib.sha256(data.encode("utf-8")).hexdigest()
 
 
-def inventory_evidence(job_id, items, root_names, *, bindings=None):
+def inventory_evidence(job_id, items, root_names, *, bindings=None, policy=INVENTORY_POLICY):
     """Project the reviewed inventory and any identities allocated during registration."""
     bindings = bindings or {}
     positions = inventory_positions((item.root_id, item.relative_path) for item in items)
     rows = [
         (key, item.root_id, parent, item.relative_path, sequence, item.size_bytes, item.mtime_ns, item.sha256,
          item.download_event, item.downloaded_at, root_names[item.target_root_id or item.root_id],
-         item.target_relative_path or item.relative_path,
+         _registration_path(item, policy),
          *bindings.get((item.root_id, item.relative_path), (item.file_id, item.asset_id)))
         for key, (item, (parent, sequence, _)) in enumerate(zip(items, positions, strict=True), 1)
     ]
-    return {"job_id": job_id, "manifest": inventory_manifest(items, root_names),
+    return {"job_id": job_id, "policy": policy, "manifest": inventory_manifest(items, root_names),
             "count": len(rows), "rows": _evidence_digest(rows)}
 
 
 def read_inventory_evidence(conn, evidence):
     """Read only the named job, checking ordered observations and links, including NULL links."""
+    policy = evidence.get("policy", LEGACY_POLICY)
+    if policy not in (LEGACY_POLICY, INVENTORY_POLICY):
+        raise ValueError("Source inventory policy is unsupported.")
     header = conn.execute(
         "SELECT policy,manifest_sha256,recorded_at FROM source_inventories WHERE job_id=?", (evidence["job_id"],)
     ).fetchone()
@@ -120,7 +125,7 @@ def read_inventory_evidence(conn, evidence):
     )]
     observations = [row[:-2] for row in rows]
     records = _evidence_digest([tuple(header), rows])
-    if (tuple(header[:2]) != ("inventory.v1", evidence["manifest"]) or len(rows) != evidence["count"]
+    if (tuple(header[:2]) != (policy, evidence["manifest"]) or len(rows) != evidence["count"]
             or _evidence_digest(observations) != evidence["rows"] or evidence.get("records", records) != records):
         raise ValueError("Source inventory or links changed. Review the fixture history.")
     links = [(str(fid), asset_id, root_id, path, sha)
@@ -146,6 +151,13 @@ def verify_registered_content(conn: sqlite3.Connection, items: list[SourceItem])
             raise ValueError("Current source bytes conflict with authoritative catalog SHA-256 evidence.")
 
 
+def _registration_path(item: SourceItem, policy: str) -> str:
+    # The legacy format stored the observed path when the manifest supplied no destination.
+    if item.target_relative_path is not None:
+        return item.target_relative_path
+    return item.relative_path if policy == LEGACY_POLICY else ""
+
+
 def capture(conn: sqlite3.Connection, job_id: str, items: list[SourceItem], *, root_names: dict[str, str]):
     """Append a complete source set before any change, with 1-based job-local keys."""
     if not conn.in_transaction or not job_id or not items:
@@ -160,7 +172,7 @@ def capture(conn: sqlite3.Connection, job_id: str, items: list[SourceItem], *, r
     positions = inventory_positions((i.root_id, i.relative_path) for i in items)
     conn.execute("SAVEPOINT capture_source")
     try:
-        conn.execute("INSERT INTO source_inventories VALUES(?,?,?,?)", (job_id, _now(), "inventory.v1", manifest))
+        conn.execute("INSERT INTO source_inventories VALUES(?,?,?,?)", (job_id, _now(), INVENTORY_POLICY, manifest))
         for key, (item, (parent, sequence, _)) in enumerate(zip(items, positions), 1):
             canonicalize_relative_path(item.relative_path)
             if (not root_names.get(item.root_id) or not item.root_id or any(c in item.root_id for c in "\\/:")
@@ -172,10 +184,11 @@ def capture(conn: sqlite3.Connection, job_id: str, items: list[SourceItem], *, r
             if (item.target_root_id is None) != (item.target_relative_path is None):
                 raise ValueError("A planned destination needs both root and relative path.")
             target_root = root_names.get(item.target_root_id or item.root_id)
-            target_path = item.relative_path if item.target_relative_path is None else item.target_relative_path
+            target_path = _registration_path(item, INVENTORY_POLICY)
             if not target_root or item.target_root_id == "":
                 raise ValueError("Unknown registration root.")
-            canonicalize_relative_path(target_path)
+            if item.target_relative_path is not None:
+                canonicalize_relative_path(target_path)
             row = conn.execute(
                 "INSERT INTO source_items(job_id,item_key,root_id,parent,relative_path,sequence,"
                 "size_bytes,mtime_ns,sha256,download_event,downloaded_at,registration_root,registration_path) "
@@ -200,12 +213,16 @@ def bind_registered_item(conn, job_id, item_key, *, file_id, asset_id, database_
     if not conn.in_transaction:
         raise ValueError("Binding requires the registration transaction.")
     row = conn.execute(
-        "SELECT i.id,i.sha256,l.file_id,l.asset_id,i.registration_root,i.registration_path FROM source_items i "
+        "SELECT i.id,i.sha256,l.file_id,l.asset_id,i.registration_root,i.registration_path,i.relative_path,j.policy "
+        "FROM source_items i JOIN source_inventories j ON j.job_id=i.job_id "
         "LEFT JOIN source_links l ON l.item_id=i.id WHERE i.job_id=? AND i.item_key=?",
         (job_id, item_key)).fetchone()
     if not row or not row[1] or row[1] != verified_sha256:
         raise ValueError("Source item missing or content evidence changed.")
-    if (row[4], row[5]) != (database_root_name, registered_relative_path):
+    destination = row[6] if row[7] == INVENTORY_POLICY and row[5] == "" else row[5]
+    if row[7] not in (LEGACY_POLICY, INVENTORY_POLICY) or (row[4], destination) != (
+        database_root_name, registered_relative_path
+    ):
         raise ValueError("Registration differs from the reviewed destination.")
     if row[2] is not None:
         if (row[2], row[3]) != (file_id, asset_id):

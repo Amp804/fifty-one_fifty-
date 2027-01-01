@@ -18,7 +18,9 @@ from library_manager.ingestion_registration import (
     ControlledFileRegistrationService, REGISTRATION_CONFIRMATION_TOKEN,
 )
 from library_manager.managed_file_move import _digest, _open_readonly, _sha256_verified
-from library_manager.source_history import capture, inventory_evidence, read_inventory_evidence, verify_registered_content
+from library_manager.source_history import (
+    LEGACY_POLICY, capture, inventory_evidence, read_inventory_evidence, verify_registered_content,
+)
 from library_manager.source_registration import _installed, registration_job_id
 from library_manager.studio_file_operations import (
     _regular, _writer_lease, fixture_context,
@@ -217,6 +219,9 @@ def _prepare_catalog(context, worker, inventory, names, expected):
             raise ValueError("Incomplete source membership. Refresh the preview.")
         with context.db.read_snapshot() as conn:
             _require_capture_ready(context, conn)
+            stored = conn.execute("SELECT policy FROM source_inventories WHERE job_id=?", (job_id,)).fetchone()
+            if stored and stored[0] == LEGACY_POLICY:
+                evidence = inventory_evidence(job_id, recorded, names, policy=LEGACY_POLICY)
             unchanged = read_inventory_evidence(conn, evidence)
         if unchanged:
             worker.source_inventory()  # Recheck catalog and paths after proving membership.

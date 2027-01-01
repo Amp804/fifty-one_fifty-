@@ -196,6 +196,155 @@ class SourceHistoryTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()["data"]
 
+    def inventory_rows(self, operation_id):
+        with closing(sqlite3.connect(self.db)) as conn:
+            return conn.execute(
+                "SELECT j.*,i.*,l.* FROM source_inventories j JOIN source_items i USING(job_id) "
+                "LEFT JOIN source_links l ON l.item_id=i.id WHERE j.job_id=? ORDER BY i.item_key",
+                ("registration:" + operation_id,),
+            ).fetchall()
+
+    def capture_batch(self, operation_id):
+        review = self.register(operation_id=operation_id)
+        self.assertEqual(review["status"], "ok", review["blocked_reasons"])
+        return self.register(operation_id=operation_id, apply=True,
+                             preview_digest=review["registration_preview_digest"])
+
+    def test_deferred_observations_do_not_reserve_future_registration(self):
+        self.install_history()
+        deferred = self.preview.add("batch/deferred.jpg", b"held")
+        twin = self.preview.add("batch/twin.jpg", b"held")
+        self.preview.add("batch/first.jpg", b"registered first")
+        self.assertEqual(self.capture_batch("first")["inserted_count"], 1)
+        first = self.inventory_rows("first")
+        self.assertEqual(len(first), 3)
+
+        self.preview.add("batch/second.jpg", b"registered second")
+        self.assertEqual(self.capture_batch("second")["inserted_count"], 1)
+        second = self.inventory_rows("second")
+        self.assertEqual(len(second), 4)
+        twin.unlink()
+        self.assertTrue(deferred.exists())
+
+        review = self.register(operation_id="later")
+        self.assertEqual(review["status"], "ok", review["blocked_reasons"])
+        self.assertEqual(self.register(operation_id="later", source_history_job_id="registration:first")
+                         ["status"], "blocked")
+        result = self.capture_batch("later")
+        self.assertEqual(result["inserted_count"], 1)
+        self.assertEqual(self.inventory_rows("first"), first)
+        self.assertEqual(self.inventory_rows("second"), second)
+        self.assertEqual(self.history(result["inserted_file_ids"][0])["origin"]["relative_path"],
+                         r"batch\deferred.jpg")
+        later = self.inventory_rows("later")
+        self.assertTrue(self.capture_batch("later")["applied_noop"])
+        self.assertEqual(self.inventory_rows("later"), later)
+
+    def test_changed_deferred_content_gets_only_a_new_link_after_retry(self):
+        from unittest.mock import patch
+
+        self.install_history()
+        deferred = self.preview.add("batch/deferred.jpg", b"held")
+        self.preview.add("batch/twin.jpg", b"held")
+        self.preview.add("batch/first.jpg", b"registered first")
+        first = self.capture_batch("first")
+        self.assertEqual(first["inserted_count"], 1)
+        original = self.inventory_rows("first")
+
+        stamp = deferred.stat()
+        self.preview.add("batch/deferred.jpg", b"new!")
+        os.utime(deferred, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        accepted = first["inserted_id_pairs"][0]
+        review = self.register(operation_id="later")
+        self.assertEqual(review["status"], "ok", review["blocked_reasons"])
+        with patch("library_manager.source_history.bind_registered_item", side_effect=ValueError("interrupted")):
+            failure = self.register(operation_id="later", apply=True,
+                                    preview_digest=review["registration_preview_digest"])
+        self.assertTrue(failure["rollback_proven"], failure["blocked_reasons"])
+        self.assertEqual(self.inventory_rows("later"), [])
+        self.assertEqual(self.inventory_rows("first"), original)
+
+        applied = self.capture_batch("later")
+        self.assertEqual(applied["inserted_count"], 2)
+        self.assertNotIn(accepted, applied["inserted_id_pairs"])
+        self.assertEqual(self.inventory_rows("first"), original)
+        with closing(sqlite3.connect(self.db)) as conn:
+            rows = conn.execute(
+                "SELECT i.sha256,l.file_id,l.asset_id FROM source_items i LEFT JOIN source_links l ON i.id=l.item_id "
+                "WHERE i.relative_path=? ORDER BY i.id", (r"batch\deferred.jpg",),
+            ).fetchall()
+            self.assertEqual(conn.execute("SELECT asset_id FROM asset_identities WHERE file_id=?",
+                                          (accepted["file_id"],)).fetchone(), (accepted["asset_id"],))
+        self.assertEqual(rows[0], (sha256(b"\xff\xd8\xffheld").hexdigest(), None, None))
+        self.assertEqual(rows[1][0], sha256(deferred.read_bytes()).hexdigest())
+        self.assertIn(dict(file_id=rows[1][1], asset_id=rows[1][2]), applied["inserted_id_pairs"])
+
+    def test_legacy_in_place_manifest_proves_observations_without_rewriting_them(self):
+        from unittest.mock import patch
+        from library_manager import source_history
+
+        self.install_history()
+        self.preview.add("batch/existing.jpg", b"existing")
+        self.seed_verified(["batch/existing.jpg"], 11000)
+        self.preview.add("batch/new.jpg", b"new")
+        self.preview.add("batch/deferred.jpg", b"duplicate")
+        twin = self.preview.add("batch/twin.jpg", b"duplicate")
+        with patch.object(source_history, "INVENTORY_POLICY", source_history.LEGACY_POLICY):
+            self.assertEqual(self.capture_batch("legacy")["inserted_count"], 1)
+        legacy = self.inventory_rows("legacy")
+        twin.unlink()
+        result = self.capture_batch("later")
+        self.assertEqual(result["inserted_count"], 1)
+        self.assertEqual(self.inventory_rows("legacy"), legacy)
+
+    def test_legacy_inventory_seal_remains_readable(self):
+        from unittest.mock import patch
+        from library_manager import source_history
+
+        self.install_history()
+        item = SourceItem("ingest_root", r"batch\deferred.jpg", 4, 1, sha256(b"held").hexdigest())
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            with patch.object(source_history, "INVENTORY_POLICY", source_history.LEGACY_POLICY):
+                capture(conn, "legacy", [item], root_names=self.roots)
+            evidence = source_history.inventory_evidence("legacy", [item], self.roots,
+                                                        policy=source_history.LEGACY_POLICY)
+            del evidence["policy"]  # Existing prepared moves do not carry the policy key.
+            seal, links = source_history.read_inventory_evidence(conn, evidence)
+            self.assertEqual(links, [])
+            self.assertEqual(source_history.read_inventory_evidence(conn, dict(evidence, records=seal)), (seal, []))
+
+    def test_same_path_explicit_and_ambiguous_legacy_destinations_stay_protected(self):
+        from unittest.mock import patch
+        from library_manager import source_history
+
+        self.install_history()
+        first = self.preview.add("legacy/photo.jpg", b"legacy")
+        second = self.preview.add("current/photo.jpg", b"current")
+
+        def planned(path):
+            relative = str(path.relative_to(self.preview.root))
+            return SourceItem("ingest_root", relative, path.stat().st_size, path.stat().st_mtime_ns,
+                              sha256(path.read_bytes()).hexdigest(), target_root_id="ingest_root",
+                              target_relative_path=relative)
+
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            with patch.object(source_history, "INVENTORY_POLICY", source_history.LEGACY_POLICY):
+                capture(conn, "registration:legacy", [planned(first)], root_names=self.roots)
+            capture(conn, "registration:current", [planned(second)], root_names=self.roots)
+            conn.commit()
+        self.assertIn("ambiguous intent", str(self.register(folder="legacy")["blocked_reasons"]))
+        ambiguous = self.register(folder="legacy", source_history_job_id="registration:legacy")
+        self.assertIn("does not establish", str(ambiguous["blocked_reasons"]))
+        self.assertIn("pending source evidence", str(self.register(folder="current")["blocked_reasons"]))
+        request = dict(folder="current", source_history_job_id="registration:current")
+        review = self.register(**request)
+        self.assertEqual(review["status"], "ok", review["blocked_reasons"])
+        applied = self.register(**request, apply=True, preview_digest=review["registration_preview_digest"])
+        self.assertEqual(applied["source_history"]["committed_links"], 1)
+        self.assertEqual(self.inventory_rows("legacy")[0][-4:], (None, None, None, None))
+
     def test_atomic_capture_existing_new_and_deferred(self):
         self.install_history()
         self.preview.add("batch/first.jpg", b"front")
@@ -327,6 +476,8 @@ class SourceHistoryTests(unittest.TestCase):
 
     def test_pending_source_requires_exact_job_target_and_content(self):
         from hashlib import sha256
+        from unittest.mock import patch
+        from library_manager import source_history
 
         self.install_history()
         target = self.preview.add("batch/new.jpg", b"front")
@@ -335,7 +486,8 @@ class SourceHistoryTests(unittest.TestCase):
                           target_root_id="ingest_root", target_relative_path=r"batch\new.jpg")
         with closing(sqlite3.connect(self.db)) as conn:
             conn.execute("BEGIN IMMEDIATE")
-            capture(conn, "old-folder", [item], root_names=self.roots)
+            with patch.object(source_history, "INVENTORY_POLICY", source_history.LEGACY_POLICY):
+                capture(conn, "old-folder", [item], root_names=self.roots)
             capture(conn, "different-job", [replace(item, relative_path=r"other\old.jpg")], root_names=self.roots)
             conn.commit()
         self.assertEqual(self.register()["status"], "blocked")

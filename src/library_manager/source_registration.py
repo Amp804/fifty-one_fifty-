@@ -1,7 +1,7 @@
 """Bind approved source evidence to guarded file registration without owning a writer."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 import sqlite3
@@ -61,7 +61,7 @@ def _pending(conn, job_id, root_name, candidates):
     job = conn.execute(
         "SELECT policy,manifest_sha256 FROM source_inventories WHERE job_id=?", (job_id,)
     ).fetchone()
-    if not job or job[0] != "inventory.v1":
+    if not job or job[0] not in (history.LEGACY_POLICY, history.INVENTORY_POLICY):
         raise SourceHistoryConflict("The requested source inventory is missing or unsupported.")
     rows = conn.execute(
         "SELECT i.*,l.file_id,l.asset_id FROM source_items i LEFT JOIN source_links l ON l.item_id=i.id "
@@ -71,6 +71,8 @@ def _pending(conn, job_id, root_name, candidates):
         raise SourceHistoryConflict("Source inventory is empty or exceeds the Process Person limit.")
     targets = {}
     for row in rows:
+        if job[0] == history.INVENTORY_POLICY and row["registration_path"] == "":
+            continue
         target = (row["registration_root"], row["registration_path"])
         if target in targets:
             raise SourceHistoryConflict("Source inventory has ambiguous registration destinations.")
@@ -78,6 +80,8 @@ def _pending(conn, job_id, root_name, candidates):
     bindings = []
     for path, sha, size in candidates:
         row = targets.get((root_name, path))
+        if row and job[0] == history.LEGACY_POLICY and row["relative_path"] == path:
+            raise SourceHistoryConflict("The legacy inventory does not establish an explicit destination.")
         if (not row or row["file_id"] is not None or not sha
                 or row["sha256"] != sha or row["size_bytes"] != size):
             raise SourceHistoryConflict("A proposed file differs from its pending source entry.")
@@ -86,16 +90,54 @@ def _pending(conn, job_id, root_name, candidates):
                               _digest([tuple(job), [tuple(row) for row in rows]]))
 
 
-def _reject_pending_targets(conn, root_name, paths):
+def _legacy_observation_inventory(conn, job_id, manifest, root_id, root_name):
+    """Prove a legacy in-place capture against its original, unmodified manifest."""
+    rows = conn.execute(
+        "SELECT i.*,l.file_id,l.asset_id,l.linked_at FROM source_items i "
+        "LEFT JOIN source_links l ON l.item_id=i.id WHERE i.job_id=? ORDER BY i.item_key LIMIT 1001", (job_id,),
+    ).fetchall()
+    if not rows or len(rows) > 1000 or any(
+        (row["root_id"], row["registration_root"], row["registration_path"]) !=
+        (root_id, root_name, row["relative_path"]) for row in rows
+    ):
+        return False
+    items = [history.SourceItem(root_id, row["relative_path"], row["size_bytes"], row["mtime_ns"],
+                                row["sha256"], download_event=row["download_event"],
+                                downloaded_at=row["downloaded_at"]) for row in rows]
+    names = {root_id: root_name}
+    if history.inventory_manifest(items, names) == manifest:
+        return True
+    # Existing companions were linked during capture, before newly allocated files.
+    # Link timestamps only order the candidates. The original manifest must match exactly.
+    linked = sorted((row["linked_at"], index) for index, row in enumerate(rows) if row["file_id"] is not None)
+    for _, index in linked:
+        row = rows[index]
+        items[index] = replace(items[index], file_id=row["file_id"], asset_id=row["asset_id"])
+        if history.inventory_manifest(items, names) == manifest:
+            return True
+    return False
+
+
+def _reject_pending_targets(conn, root_id, root_name, paths):
     # A new in-place import must never steal a pending pre-move destination.
+    observations = set()
     for offset in range(0, len(paths), 300):
         batch = paths[offset:offset + 300]
         marks = ",".join("?" for _ in batch)
-        if conn.execute(
-            "SELECT 1 FROM source_items i LEFT JOIN source_links l ON l.item_id=i.id "
-            f"WHERE i.registration_root=? AND i.registration_path IN ({marks}) AND l.item_id IS NULL LIMIT 1",
+        for job_id, policy, manifest, source_path, destination in conn.execute(
+            "SELECT i.job_id,j.policy,j.manifest_sha256,i.relative_path,i.registration_path FROM source_items i "
+            "LEFT JOIN source_links l ON l.item_id=i.id LEFT JOIN source_inventories j ON j.job_id=i.job_id "
+            f"WHERE i.registration_root=? AND i.registration_path IN ({marks}) AND l.item_id IS NULL",
             (root_name, *batch),
-        ).fetchone():
+        ):
+            if job_id in observations:
+                continue
+            if (policy == history.LEGACY_POLICY and source_path == destination
+                    and _legacy_observation_inventory(conn, job_id, manifest, root_id, root_name)):
+                observations.add(job_id)
+                continue
+            if policy == history.LEGACY_POLICY and source_path == destination:
+                raise SourceHistoryConflict("The destination has legacy source evidence with ambiguous intent.")
             raise SourceHistoryConflict("A destination has pending source evidence. Supply its source_history_job_id.")
 
 
@@ -125,7 +167,7 @@ def plan_registration(db, *, operation_id, source_job_id, root_id, root_name,
             candidates = [(r["relative_path"], r.get("_registration_sha256"), r["size_bytes"]) for r in proposed]
             return _pending(conn, source_job_id, root_name, candidates)
 
-        _reject_pending_targets(conn, root_name, [r["relative_path"] for r in proposed])
+        _reject_pending_targets(conn, root_id, root_name, [r["relative_path"] for r in proposed])
         job_id = registration_job_id(operation_id)
         if conn.execute("SELECT 1 FROM source_inventories WHERE job_id=?", (job_id,)).fetchone():
             raise SourceHistoryConflict("This registration already has a source inventory. Use a new operation ID.")
@@ -171,11 +213,12 @@ def apply_registration(conn, plan: SourceRegistration, root_name: str, rows, ide
     before = conn.total_changes
     try:
         if plan.capture_items:
-            _reject_pending_targets(conn, root_name, list(expected))
+            root_id = plan.capture_items[0].root_id
+            _reject_pending_targets(conn, root_id, root_name, list(expected))
             if conn.execute("SELECT 1 FROM source_inventories WHERE job_id=?", (plan.job_id,)).fetchone():
                 raise SourceHistoryConflict("Source inventory changed after preview.")
             history.capture(conn, plan.job_id, list(plan.capture_items),
-                            root_names={plan.capture_items[0].root_id: root_name})
+                            root_names={root_id: root_name})
         else:
             candidates = [(path, sha, size) for path, _, sha, size in plan.bindings]
             if _pending(conn, plan.job_id, root_name, candidates) != plan:

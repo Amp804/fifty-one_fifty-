@@ -112,6 +112,10 @@ For catalogs with the history schema, enable `compute_hashes` for preview and ap
 | --- | --- |
 | Files already in place | Capturing the complete scoped inventory is automatic when new files will be registered. The job ID is `registration:<operation_id>`. Use a distinct operation ID for each new batch. Existing registered companions keep their IDs. Deferred items retain their source positions without a new file record. |
 | Files moved after an earlier capture | Set `source_history_job_id` in the writer API or `--source-history-job-id` in the CLI on both calls. Use the original inventory job ID. A pending destination blocks in-place capture. Each proposed insert must match an unlinked item in the selected job by database root, literal destination path, byte count and SHA-256. |
+
+A deferred or excluded observation in a new `inventory.v2` capture has no reservation. If the file later qualifies, a fresh registration records current bytes and links the new identity in a new inventory. Original observations and links remain intact. Explicit destinations stay reserved until guarded reconciliation.
+
+The inventory format uses the existing SQLite tables and manifest serialization. It requires no migration or backfill. Older `inventory.v1` records and prepared move seals remain readable. A legacy in-place registration can release a same-path hold when its original manifest proves that it recorded observations. Same-path legacy evidence that cannot establish intent keeps the destination blocked. Use the updated software for reconciliation or recovery of `inventory.v2` captures.
 | No new files | A fresh preview followed by an approved no-op creates no inventory or links. |
 
 Review `source_history.mode`, `job_id` and `planned_links` in the response. Counts refer to new registrations. The preview digest binds the inventory and the full set of proposed links, including rows beyond the report sample. Changing the source job requires a new review.
