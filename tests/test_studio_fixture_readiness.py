@@ -12,7 +12,7 @@ from library_manager.api.app import create_app
 from library_manager.studio_people import migrate
 from tools.create_studio_move_fixture import create_move_fixture
 
-AREA = Path(tempfile.gettempdir()).resolve(strict=True) / 'studio_people_phase1'
+from tests.studio_fixture_paths import PEOPLE_FIXTURE_AREA as AREA, people_fixture_environment
 
 class FixtureReadinessTests(unittest.TestCase):
     def test_probe_requires_marked_enabled_fixture_and_launch_id(self):
@@ -22,7 +22,7 @@ class FixtureReadinessTests(unittest.TestCase):
             env={'LIBRARY_MANAGER_CONFIG':str(config),'LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE':'1',
                  'STUDIO_FIXTURE_OPERATIONS_ROOT':str(root),'STUDIO_ENABLE_FIXTURE_PEOPLE':'1',
                  'STUDIO_FIXTURE_LAUNCH_ID':'fixture-test-id'}
-            with patch.dict(os.environ,env):
+            with people_fixture_environment(env):
                 migrate('fixture')
                 with TestClient(create_app()) as client:
                     response=client.get('/studio/fixture-ready')

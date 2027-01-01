@@ -18,12 +18,13 @@ from library_manager.config import load_config
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.studio_scan_jobs import ScanJobRegistry, catalog_state
 from tests.test_studio_v2_lookup import install_synthetic_v2
+from tests.studio_fixture_paths import STUDIO_TEMP_ROOT
 from tools.create_studio_demo import create_demo
 
 
 class ScanApiTests(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
+        self.temporary = tempfile.TemporaryDirectory(dir=STUDIO_TEMP_ROOT)
         self.addCleanup(self.temporary.cleanup)
         self.config_path = create_demo(Path(self.temporary.name) / "demo", 6)
         self.config = load_config(self.config_path)

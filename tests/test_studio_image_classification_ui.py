@@ -7,14 +7,13 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
 import uvicorn
 from library_manager.api.app import create_app
 from library_manager.studio_people import migrate
 from library_manager.studio_image_classification import migrate as migrate_classification
 from library_manager.studio_people_associations import migrate as migrate_associations
 from tools.create_studio_move_fixture import create_move_fixture
-AREA = Path(tempfile.gettempdir()).resolve(strict=True) / 'studio_people_phase1'
+from tests.studio_fixture_paths import PEOPLE_FIXTURE_AREA as AREA, people_fixture_environment
 class ClassificationBrowserTest(unittest.TestCase):
     def test_manual_image_classification(self):
         if not os.environ.get('STUDIO_TEST_CHROMIUM'): self.skipTest('Set browser path')
@@ -22,7 +21,7 @@ class ClassificationBrowserTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=AREA) as temp:
             root=Path(temp)/'fixture';config=create_move_fixture(root,6)
             env={'LIBRARY_MANAGER_CONFIG':str(config),'LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE':'1','STUDIO_FIXTURE_OPERATIONS_ROOT':str(root),'STUDIO_ENABLE_FIXTURE_PEOPLE':'1','STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS':'0','HF_HUB_OFFLINE':'1'}
-            with patch.dict(os.environ,env):
+            with people_fixture_environment(env):
                 migrate('fixture');migrate_associations('fixture');migrate_classification('fixture')
                 with closing(socket.socket()) as sock:
                     sock.bind(('127.0.0.1',0));port=sock.getsockname()[1];server=uvicorn.Server(uvicorn.Config(create_app(),log_level='error'));thread=threading.Thread(target=server.run,kwargs={'sockets':[sock]},daemon=True);thread.start()

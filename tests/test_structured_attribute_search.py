@@ -1,6 +1,5 @@
-from contextlib import closing
+from contextlib import ExitStack, closing
 import json
-import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -18,7 +17,7 @@ from library_manager.structured_attribute_search import Search, compile_person, 
 from library_manager.db.readonly import ReadOnlySQLite
 from tools.create_studio_move_fixture import create_move_fixture
 
-AREA = Path(tempfile.gettempdir()).resolve(strict=True) / 'studio_people_phase1'
+from tests.studio_fixture_paths import PEOPLE_FIXTURE_AREA as AREA, people_fixture_environment
 
 
 def predicate(field, op, *values, unit=None):
@@ -36,10 +35,10 @@ class StructuredSearchTests(unittest.TestCase):
         self.root = Path(self.temp.name) / 'fixture'
         config = create_move_fixture(self.root, 120 if self._testMethodName == 'test_scalable_indexed_predicates' else 6)
         self.path = self.root / 'studio_demo.sqlite'
-        self.env = patch.dict(os.environ, dict(LIBRARY_MANAGER_CONFIG=str(config),
+        self.env = ExitStack()
+        self.env.enter_context(people_fixture_environment(dict(LIBRARY_MANAGER_CONFIG=str(config),
             LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE='1', STUDIO_FIXTURE_OPERATIONS_ROOT=str(self.root),
-            STUDIO_ENABLE_FIXTURE_PEOPLE='1', STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS='0'))
-        self.env.start()
+            STUDIO_ENABLE_FIXTURE_PEOPLE='1', STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS='0')))
         migrate('fixture'); attributes('fixture'); classification('fixture'); associations('fixture')
         with closing(sqlite3.connect(self.path)) as conn:
             self.people = dict(conn.execute('SELECT identity_id,person_uuid FROM identities'))
@@ -64,7 +63,7 @@ class StructuredSearchTests(unittest.TestCase):
         self.client = TestClient(create_app())
 
     def tearDown(self):
-        self.client.close(); self.env.stop(); self.temp.cleanup()
+        self.client.close(); self.env.close(); self.temp.cleanup()
 
     def search(self, person=None, target='people', **kwargs):
         body = dict(target=target, person=person, **kwargs)

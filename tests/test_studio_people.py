@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import ExitStack, closing
 import json
 import os
 from pathlib import Path
@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from library_manager.api.app import create_app
 from tools.create_studio_move_fixture import create_move_fixture
 
-AREA = Path(tempfile.gettempdir()).resolve(strict=True) / 'studio_people_phase1'
+from tests.studio_fixture_paths import PEOPLE_FIXTURE_AREA as AREA, people_fixture_environment
 
 class FixturePeopleTests(unittest.TestCase):
     def setUp(self):
@@ -34,16 +34,16 @@ class FixturePeopleTests(unittest.TestCase):
             conn.execute("UPDATE identity_aliases SET source_root='original' WHERE identity_id=1")
             self.links = conn.execute('SELECT * FROM file_identity_links ORDER BY rowid').fetchall()
             conn.commit()
-        self.env = patch.dict(os.environ, {'LIBRARY_MANAGER_CONFIG':str(self.config),
+        self.env = ExitStack()
+        self.env.enter_context(people_fixture_environment({'LIBRARY_MANAGER_CONFIG':str(self.config),
             'LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE':'1', 'STUDIO_FIXTURE_OPERATIONS_ROOT':str(self.root),
-            'STUDIO_ENABLE_FIXTURE_PEOPLE':'1', 'STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS':'0'})
-        self.env.start()
+            'STUDIO_ENABLE_FIXTURE_PEOPLE':'1', 'STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS':'0'}))
         self.client = TestClient(create_app())
         self.base = '/studio/people-edit'
 
     def tearDown(self):
         self.client.close()
-        self.env.stop()
+        self.env.close()
         self.temp.cleanup()
 
     def call(self, method, path='', **kwargs):

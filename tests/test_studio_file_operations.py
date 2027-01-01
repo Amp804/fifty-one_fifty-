@@ -19,6 +19,7 @@ from library_manager.config import load_config
 from library_manager.studio_file_operations import FixtureOperationRegistry
 from library_manager.managed_file_move import MOVE_ACKNOWLEDGEMENT
 from library_manager.studio_managed_move import StudioManagedMoveExecutor
+from tests.studio_fixture_paths import STUDIO_TEMP_ROOT
 from tools.create_studio_move_fixture import create_move_fixture
 
 
@@ -29,7 +30,7 @@ class ManagedOperationApiTests(unittest.TestCase):
     checkpoint_version = 1
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(dir=STUDIO_TEMP_ROOT)
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name) / "fixture"
         self.config_path = create_move_fixture(self.root, count=12, checkpoint_version=self.checkpoint_version)
@@ -326,7 +327,10 @@ class ManagedOperationApiTests(unittest.TestCase):
     def test_long_unicode_rename_remains_available_in_studio(self):
         old = self.row(5)
         content = Path(old["path"]).read_bytes()
-        filename = "長" * 160 + ".jpg"
+        # Keep this above MAX_PATH even when the canonical temp parent is short.
+        path_without_stem = Path(old["path"]).with_name(".jpg")
+        stem_length = max(160, 261 - len(str(path_without_stem)))
+        filename = "長" * stem_length + ".jpg"
         plan = self.preview(file_ids=[5], action="rename", rename_mode="name", new_name=filename)
         self.assertEqual(plan["status"], "ready", plan)
         self.apply(plan)

@@ -1,11 +1,9 @@
 from __future__ import annotations
-from contextlib import closing
-import os
+from contextlib import ExitStack, closing
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
-from unittest.mock import patch
 from uuid import uuid4
 from fastapi.testclient import TestClient
 from library_manager.api.app import create_app
@@ -13,7 +11,7 @@ from library_manager.asset_identity import insert_asset_identity
 from library_manager.studio_people_associations import inspect
 from tools.create_studio_move_fixture import create_move_fixture
 
-AREA = Path(tempfile.gettempdir()).resolve(strict=True) / 'studio_people_phase1'
+from tests.studio_fixture_paths import PEOPLE_FIXTURE_AREA as AREA, people_fixture_environment
 class AssociationTests(unittest.TestCase):
     def setUp(self):
         AREA.mkdir(exist_ok=True)
@@ -25,9 +23,9 @@ class AssociationTests(unittest.TestCase):
             conn.execute('CREATE TABLE image_regions(region_id INTEGER PRIMARY KEY, file_id INTEGER, region_type TEXT)')
             conn.executemany('INSERT INTO image_regions VALUES (?,?,?)',[(20,3,'face_primary'),(21,6,'body')])
             conn.commit()
-        self.env=patch.dict(os.environ,{'LIBRARY_MANAGER_CONFIG':str(config),'LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE':'1',
-            'STUDIO_FIXTURE_OPERATIONS_ROOT':str(self.root),'STUDIO_ENABLE_FIXTURE_PEOPLE':'1','STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS':'0'})
-        self.env.start()
+        self.env = ExitStack()
+        self.env.enter_context(people_fixture_environment({'LIBRARY_MANAGER_CONFIG':str(config),'LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE':'1',
+            'STUDIO_FIXTURE_OPERATIONS_ROOT':str(self.root),'STUDIO_ENABLE_FIXTURE_PEOPLE':'1','STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS':'0'}))
         self.client=TestClient(create_app())
         self.base='/studio/people-associations'
         self.call('POST','/studio/people-edit/migrate')
@@ -37,7 +35,7 @@ class AssociationTests(unittest.TestCase):
             self.images=dict(conn.execute('SELECT file_id,asset_id FROM asset_identities'))
 
     def tearDown(self):
-        self.client.close(); self.env.stop(); self.temp.cleanup()
+        self.client.close(); self.env.close(); self.temp.cleanup()
 
     def call(self,method,path,**kwargs):
         response=self.client.request(method,path+('&' if '?' in path else '?')+'profile=fixture',**kwargs)

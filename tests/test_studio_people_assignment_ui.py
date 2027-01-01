@@ -7,7 +7,6 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
 import uvicorn
 from library_manager.api.app import create_app
 from library_manager.studio_people import migrate
@@ -15,7 +14,7 @@ from library_manager.studio_person_attributes import migrate as migrate_attribut
 from library_manager.studio_people_associations import migrate as migrate_associations
 from tools.create_studio_move_fixture import create_move_fixture
 
-AREA = Path(tempfile.gettempdir()).resolve(strict=True) / 'studio_people_phase1'
+from tests.studio_fixture_paths import PEOPLE_FIXTURE_AREA as AREA, people_fixture_environment
 
 class PeopleAssignmentBrowserTest(unittest.TestCase):
     def test_assignment_workflow(self):
@@ -26,7 +25,7 @@ class PeopleAssignmentBrowserTest(unittest.TestCase):
             env={'LIBRARY_MANAGER_CONFIG':str(config),'LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE':'1',
                  'STUDIO_FIXTURE_OPERATIONS_ROOT':str(fixture),'STUDIO_ENABLE_FIXTURE_PEOPLE':'1',
                  'STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS':'0','HF_HUB_OFFLINE':'1'}
-            with patch.dict(os.environ,env):
+            with people_fixture_environment(env):
                 migrate('fixture');migrate_associations('fixture')
                 migrate_attributes('fixture')
                 with closing(socket.socket()) as sock:

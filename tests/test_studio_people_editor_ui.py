@@ -7,14 +7,13 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
 import uvicorn
 from library_manager.api.app import create_app
 from library_manager.studio_people import migrate
 from library_manager.studio_person_attributes import migrate as migrate_attributes
 from tools.create_studio_move_fixture import create_move_fixture
 
-AREA = Path(tempfile.gettempdir()).resolve(strict=True) / 'studio_people_phase1'
+from tests.studio_fixture_paths import PEOPLE_FIXTURE_AREA as AREA, people_fixture_environment
 
 class PeopleEditorBrowserTest(unittest.TestCase):
     def test_editor_persists_after_reload(self):
@@ -27,7 +26,7 @@ class PeopleEditorBrowserTest(unittest.TestCase):
             env={'LIBRARY_MANAGER_CONFIG':str(config),'LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE':'1',
                  'STUDIO_FIXTURE_OPERATIONS_ROOT':str(fixture),'STUDIO_ENABLE_FIXTURE_PEOPLE':'1',
                  'STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS':'0','HF_HUB_OFFLINE':'1'}
-            with patch.dict(os.environ,env):
+            with people_fixture_environment(env):
                 migrate('fixture')
                 migrate_attributes('fixture')
                 with closing(socket.socket()) as sock:
