@@ -1,7 +1,7 @@
 'use strict';
 const StudioPeopleEditor = (() => {
   const el = id => document.getElementById(id);
-  let profile, active = false, person = null, aliases = [], focusBefore = null, busy = false, refresh = () => {}, onDone = null, dirty = false, openSerial = 0;
+  let profile, active = false, initialization = 'unavailable', editorReady = false, person = null, aliases = [], focusBefore = null, busy = false, refresh = () => {}, onDone = null, dirty = false, openSerial = 0;
   async function request(route, method='GET', body) {
     const response = await fetch(`/studio/people-edit${route}?profile=${encodeURIComponent(profile)}`, {
       method, cache:'no-store', headers:body === undefined ? {} : {'Content-Type':'application/json'},
@@ -24,32 +24,34 @@ const StudioPeopleEditor = (() => {
   function close(saved=null,force=false) {
     if(busy) return false;
     if(!force && dirty && !window.confirm('Discard unsaved changes?'))return false;
-    dirty=false;openSerial++;StudioPeopleAttributes.reset();el('people-editor').hidden=true;
+    dirty=false;editorReady=false;openSerial++;StudioPeopleAttributes.reset();el('people-editor').hidden=true;
     const callback=onDone;onDone=null;
     if(callback) callback(saved);
     else if(focusBefore?.isConnected) focusBefore.focus({preventScroll:true});
     return true;
   }
   async function open(uuid=null, callback=null) {
+    if(!active)return false;
     if(!el('people-editor').hidden && !close())return;
-    const serial=++openSerial;dirty=false;onDone=callback; focusBefore=document.activeElement; person=null; aliases=[];
+    const serial=++openSerial;dirty=false;editorReady=false;onDone=callback; focusBefore=document.activeElement; person=null; aliases=[];
     el('people-editor').hidden=false; el('people-editor-title').textContent=uuid?'Edit person':'Create person';
     el('people-editor-message').textContent=uuid?'Loading…':''; el('people-editor-form').reset();
     el('people-technical').hidden=true;el('people-save').disabled=true;el('people-editor-form').inert=true;aliasList();el('people-editor-close').focus();
     try {
       if(uuid) {
         person=await request('/'+encodeURIComponent(uuid));if(serial!==openSerial)return;
+        if(person.person_uuid!==uuid)throw new Error('The requested person did not match the loaded profile. Close and reopen this profile.');
         aliases=person.aliases.map(a=>({...a}));
         el('people-name').value=person.display_name || ''; el('people-notes').value=person.notes || '';
         el('people-favorite').checked=person.favorite;el('people-pinned').checked=person.pinned;
         el('people-uuid').textContent=person.person_uuid;el('people-technical').hidden=false;
       }
       aliasList();await StudioPeopleAttributes.load(profile,uuid,()=>{dirty=true;});if(serial!==openSerial)return;
-      el('people-editor-form').inert=false;el('people-editor-message').textContent='';el('people-save').disabled=false;el('people-name').focus();
-    } catch(error) {if(serial===openSerial){el('people-editor-form').inert=false;el('people-editor-message').textContent=error.message;}}
+      editorReady=true;el('people-editor-form').inert=false;el('people-editor-message').textContent='';el('people-save').disabled=false;el('people-name').focus();
+    } catch(error) {if(serial===openSerial){person=null;el('people-editor-form').inert=false;el('people-save').disabled=true;el('people-editor-message').textContent=error.message;}}
   }
   async function save(event) {
-    event.preventDefault(); if(busy)return;
+    event.preventDefault(); if(busy||!editorReady)return;
     let attributeChanges;try{attributeChanges=StudioPeopleAttributes.changes();}catch(error){el('people-editor-message').textContent=error.message;return;}
     busy=true;el('people-save').disabled=true;el('people-editor-message').textContent='Saving…';
     const fields={display_name:el('people-name').value.trim()||null,notes:el('people-notes').value||null,
@@ -72,7 +74,8 @@ const StudioPeopleEditor = (() => {
     } finally {busy=false;el('people-save').disabled=false;}
   }
   async function init(currentProfile, onRefresh) {
-    profile=currentProfile;refresh=onRefresh;
+    profile=currentProfile;refresh=onRefresh;active=false;
+    initialization=profile==='fixture'||profile==='organization'?'loading':'unavailable';
     el('people-create').onclick=()=>open();el('people-editor-close').onclick=()=>close();el('people-cancel').onclick=()=>close();
     el('people-editor-form').onsubmit=save;
     for(const event of ['input','change'])el('people-editor-form').addEventListener(event,()=>{dirty=true;});
@@ -80,8 +83,8 @@ const StudioPeopleEditor = (() => {
     el('people-alias-add').onclick=()=>{const input=el('people-alias-input'), value=input.value.trim();if(value){aliases.push({alias_text:value});dirty=true;input.value='';aliasList();input.focus();}};
     el('people-copy-uuid').onclick=async()=>{try{await navigator.clipboard.writeText(el('people-uuid').textContent);el('people-editor-message').textContent='UUID copied.';}catch{el('people-editor-message').textContent='Could not copy; select the UUID to copy it.';}};
     document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!el('people-editor').hidden){e.preventDefault();e.stopImmediatePropagation();close();}},true);
-    if(profile==='fixture'||profile==='organization') {try {await request('');active=true;} catch {active=false;}}
+    if(initialization==='loading') {try {await request('');active=true;initialization='ready';} catch {active=false;initialization='unavailable';}}
     return active;
   }
-  return {init,open,available:()=>active,close};
+  return {init,open,available:()=>active,status:()=>initialization,close};
 })();

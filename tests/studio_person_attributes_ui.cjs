@@ -7,11 +7,11 @@ const assert=require('node:assert/strict'),path=require('node:path'),{chromium}=
   await p.locator('#people-save:not(:disabled)').waitFor({state:'visible'});
   assert.equal(await p.locator('#people-name').inputValue(), expectedName);
  }
- const openPerson=async()=>{const card=p.locator('.people-card').filter({hasText:'Synthetic Attribute Editor'});await card.locator('.portrait-open').click({button:'right'});await waitForPerson('Synthetic Attribute Editor');};
+ const openPerson=async()=>{const card=p.locator('.people-card').filter({hasText:'Synthetic Attribute Editor'});await card.locator('.portrait-open.has-person-actions').waitFor({state:'visible'});await card.locator('.portrait-open').click({button:'right'});await waitForPerson('Synthetic Attribute Editor');};
  const save=async()=>{await p.locator('#people-save').click();await p.locator('#people-editor').waitFor({state:'hidden'});};
  try{
   await p.goto(process.argv[2]+'/studio?profile=fixture');await p.locator('[data-view=people]').click();await p.locator('#people-create').waitFor({state:'visible'});
-  await p.locator('.people-card').filter({hasText:'Demo Alex'}).locator('.portrait-open').click({button:'right'});await waitForPerson('Demo Alex');
+  await p.locator('.people-card').filter({hasText:'Demo Alex'}).locator('.portrait-open.has-person-actions').waitFor({state:'visible'});await p.locator('.people-card').filter({hasText:'Demo Alex'}).locator('.portrait-open').click({button:'right'});await waitForPerson('Demo Alex');
   const originalUuid=await p.locator('#people-uuid').textContent();const original=(await (await p.request.get(process.argv[2]+'/studio/person-attributes/people/'+originalUuid+'?profile=fixture')).json()).data.items.find(x=>x.key==='height');
   await p.locator('.attribute-category').filter({hasText:'Physical characteristics'}).locator('summary').click();await field('height').getByLabel('Height units').selectOption('ftin');await field('height').getByLabel('Height units').selectOption('cm');await save();
   const preserved=(await (await p.request.get(process.argv[2]+'/studio/person-attributes/people/'+originalUuid+'?profile=fixture')).json()).data.items.find(x=>x.key==='height');assert.deepEqual(preserved,original);assert.equal(preserved.unit,'m');assert.equal(preserved.source,'reviewed');
