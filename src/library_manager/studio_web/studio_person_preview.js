@@ -172,7 +172,9 @@ const StudioPersonPreview = (() => {
     const check = element('input');
     check.type = 'checkbox';
     check.id = 'pp-approve';
-    label.append(check,'Back up the fixture, save source history and register '+plan.register+' new files in place.');
+    label.append(check, plan.register
+      ? 'Back up the fixture, save source history and register '+plan.register+' new files in place.'
+      : 'Verify source history. If a new inventory is needed, back up the fixture before saving it.');
     const button = element('button','Prepare move review','primary');
     button.type = 'button';
     button.id = 'pp-prepare-moves';
@@ -192,13 +194,14 @@ const StudioPersonPreview = (() => {
       ++version;
       check.disabled = button.disabled = $('#pp-fields').disabled = true;
       for (const node of document.querySelectorAll('#pp-review button')) node.disabled = true;
-      status.textContent = 'Checking the selection, backing up the fixture and preparing registered files…';
+      status.textContent = 'Checking the selection and preparing source history…';
       report('Preparing consolidation…');
       try {
         const result = await request('/'+scanId+'/prepare',{},{
           selection,preview_digest:plan.digest,acknowledgement:'REGISTER_NEW_FILES'
         });
-        report(result.registered+' registered · '+result.planned_moves+' ready for move review. No files moved.');
+        const backup = result.backup === null ? 'Source history unchanged. No preparation backup needed. ' : 'Preparation backup verified. ';
+        report(backup+result.registered+' registered · '+result.planned_moves+' ready for move review. No files moved.');
         await StudioMoves.reviewPrepared(result.operation_id);
       } catch (error) {
         report(error.message+' Check saved operations and preview again before retrying.',true);

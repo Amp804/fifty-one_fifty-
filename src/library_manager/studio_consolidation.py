@@ -17,7 +17,7 @@ from library_manager.ingestion_registration import (
     ControlledFileRegistrationService, REGISTRATION_CONFIRMATION_TOKEN,
 )
 from library_manager.managed_file_move import _digest, _open_readonly
-from library_manager.source_history import capture
+from library_manager.source_history import capture, inventory_manifest, inventory_positions
 from library_manager.source_registration import _installed
 from library_manager.studio_file_operations import (
     FixtureOperationsUnavailable, _regular, _writer_lease, fixture_context,
@@ -132,21 +132,57 @@ def _register(context, worker, scope, rows, *, prior_commit):
     return {pair["file_id"]: pair["asset_id"] for pair in applied["inserted_id_pairs"]}
 
 
+def _capture_evidence(items, names):
+    """Bind the source-only job, including deferred entries and their lack of links."""
+    positions = inventory_positions((i.root_id, i.relative_path) for i in items)
+    rows = [
+        (key, i.root_id, parent, i.relative_path, sequence, i.size_bytes, i.mtime_ns, i.sha256,
+         i.download_event, i.downloaded_at, names[i.root_id], i.relative_path, i.file_id, i.asset_id)
+        for key, (i, (parent, sequence, _)) in enumerate(zip(items, positions, strict=True), 1)
+    ]
+    return {"job_id": "person-" + _digest([names, [asdict(i) for i in items]]),
+            "manifest": inventory_manifest(items, names), "count": len(rows), "rows": _digest(rows)}
+
+
+def _already_captured(conn, evidence):
+    """Missing means capture is needed. Conflicting history must never be silently accepted."""
+    job = evidence["job_id"]
+    header = conn.execute("SELECT policy,manifest_sha256 FROM source_inventories WHERE job_id=?", (job,)).fetchone()
+    if header is None:
+        return False
+    rows = conn.execute(
+        "SELECT i.item_key,i.root_id,i.parent,i.relative_path,i.sequence,i.size_bytes,i.mtime_ns,i.sha256,"
+        "i.download_event,i.downloaded_at,i.registration_root,i.registration_path,l.file_id,l.asset_id "
+        "FROM source_items i LEFT JOIN source_links l ON i.id=l.item_id "
+        "WHERE i.job_id=? ORDER BY i.item_key LIMIT ?", (job, evidence["count"] + 1)
+    ).fetchall()
+    if (tuple(header) != ("inventory.v1", evidence["manifest"]) or len(rows) != evidence["count"]
+            or _digest([tuple(row) for row in rows]) != evidence["rows"]):
+        raise ValueError("Saved source inventory or links changed. Review the fixture history.")
+    return True
+
+
+def _require_capture_ready(context, conn, *, writing=False):
+    if (not _installed(conn, writing=writing) or v2._active(conn)
+            or v2.v2_guards(conn)["database_identity"] != context.catalog_identity):
+        raise ValueError("The fixture is no longer ready for source capture.")
+
+
 def _capture_registered(context, items, root_names, job_id):
     """Registration is a no-op for an already indexed folder. Preserve that group too."""
     _check_context(context)
     with closing(sqlite3.connect(context.database.as_uri() + "?mode=rw", uri=True)) as conn, conn:
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("BEGIN IMMEDIATE")
-        if (not _installed(conn, writing=True) or v2._active(conn)
-                or v2.v2_guards(conn)["database_identity"] != context.catalog_identity):
-            raise ValueError("The fixture is no longer ready for source capture.")
+        _require_capture_ready(context, conn, writing=True)
         capture(conn, job_id, items, root_names=root_names)
 
 
-def verify_links(context, manifest):
+def verify_links(context, manifest, evidence=None):
     """Recheck original links when creating and again when applying the managed plan."""
     with context.db.read_snapshot() as conn:
+        if evidence is not None and (not _installed(conn) or not _already_captured(conn, evidence)):
+            raise ValueError("Source inventory cannot be verified. Refresh the preview.")
         for fid, item in manifest.items():
             if not conn.execute(
                 "SELECT 1 FROM source_items i JOIN source_links l ON l.item_id=i.id "
@@ -154,6 +190,45 @@ def verify_links(context, manifest):
                 (int(fid), item["asset_id"], item["root_id"], item["relative_path"], item["sha256"]),
             ).fetchone():
                 raise ValueError("Source membership cannot be verified. Refresh the preview.")
+
+
+def _prepare_catalog(context, worker, inventory, names, expected):
+    """Return early only for an exact, read-only repeat. All writers follow a verified backup."""
+    registrations, recorded = [], []
+    for scope in worker.plan.sources:
+        source = context.roots[scope.root_id] / scope.folder
+        group = [(row, item) for row, item in zip(worker.rows, inventory, strict=True)
+                 if row["root_id"] == scope.root_id and row["source"] == source]
+        if any(row["classification"] == "new" for row, _ in group):
+            registrations.append((scope, [row for row, _ in group]))
+        else:
+            recorded.extend(replace(item, target_root_id=None, target_relative_path=None)
+                            for _, item in group)
+
+    evidence = _capture_evidence(recorded, names) if recorded else None
+    if not registrations:
+        if expected or len(recorded) != len(inventory) or not evidence:
+            raise ValueError("Incomplete source membership. Refresh the preview.")
+        with context.db.read_snapshot() as conn:
+            _require_capture_ready(context, conn)
+            unchanged = _already_captured(conn, evidence)
+        if unchanged:
+            worker.source_inventory()  # Recheck catalog and paths after proving membership.
+            return None, {}, evidence
+
+    backup = _backup(context)
+    worker.source_inventory()  # Revalidate all observed paths after backup.
+    added = {}
+    for scope, rows in registrations:
+        _check_context(context)
+        added.update(_register(context, worker, scope, rows, prior_commit=bool(added)))
+    if len(added) != expected:
+        raise RuntimeError("Not all reviewed registrations were verified. Refresh the preview.")
+    if evidence:
+        for path in worker.observed:
+            worker._verify(path)
+        _capture_registered(context, recorded, names, evidence["job_id"])
+    return backup, added, evidence
 
 
 def prepare(context, registry, plan, approved):
@@ -165,30 +240,9 @@ def prepare(context, registry, plan, approved):
         if _review(context, worker, result) != approved:
             raise ValueError("The selected files or destination changed. Preview again.")
         inventory = worker.source_inventory()
-        backup = _backup(context)
-        worker.source_inventory()  # Revalidate all observed paths after backup.
-        added, recorded = {}, []
-        for scope in plan.sources:
-            rows = [r for r in worker.rows if r["root_id"] == scope.root_id
-                    and r["source"] == context.roots[scope.root_id] / scope.folder]
-            _check_context(context)
-            if any(r["classification"] == "new" for r in rows):
-                added.update(_register(context, worker, scope, rows, prior_commit=bool(added)))
-            else:
-                paths = {r["relative_path"] for r in rows}
-                recorded.extend(replace(i, target_root_id=None, target_relative_path=None) for i in inventory
-                                if i.root_id == scope.root_id and i.relative_path in paths)
-        if len(added) != approved["register"]:
-            raise RuntimeError("Not all reviewed registrations were verified. Refresh the preview.")
         names = {root.root_id: worker.resolver.resolve(root.root_id, require_database=True,
                  require_enabled=True).database_root_name for root in plan.sources}
-        if recorded:
-            for path in worker.observed:
-                worker._verify(path)
-            # A restart after registration may repeat preparation. Reuse the
-            # identical source-only snapshot instead of appending another copy.
-            key = _digest([names, [asdict(item) for item in recorded]])
-            _capture_registered(context, recorded, names, "person-" + key)
+        backup, added, evidence = _prepare_catalog(context, worker, inventory, names, approved["register"])
         manifest = {}
         with context.db.read_snapshot() as conn:
             for public, item in zip(result["results"], inventory, strict=True):
@@ -212,6 +266,7 @@ def prepare(context, registry, plan, approved):
         operation = registry.preview(context, dict(
             action="move", file_ids=[int(fid) for fid in manifest], destination_root_id=plan.destination.root_id,
             folder=plan.destination.folder, rename_mode="keep", create_folders=True, person_manifest=manifest,
+            person_history=evidence,
         ))
         if operation["status"] != "ready":
             raise RuntimeError("Registration finished. No files moved. Review move conflicts and preview again.")

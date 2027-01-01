@@ -1,5 +1,7 @@
 """Exercise marked v2 Process Person preparation and real managed move recovery."""
 from contextlib import closing
+import hashlib
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -9,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+from library_manager import studio_consolidation as consolidation, studio_move_v2
 from library_manager.api.app import create_app
 from library_manager.api import studio_file_operations as files, studio_person_preview as previews
 from library_manager.config import load_config
@@ -69,6 +72,147 @@ class ConsolidationTests(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as conn:
             return {r[0]: r[1:] for r in conn.execute(
                 "SELECT file_id,asset_id,root_name,relative_path FROM files JOIN asset_identities USING(file_id)")}
+
+    def backups(self):
+        return set((self.root / "studio_move_backups").glob("*.sqlite"))
+
+    def history(self, database=None):
+        with closing(sqlite3.connect((database or self.db).as_uri() + "?mode=ro", uri=True)) as conn:
+            return tuple(conn.execute(query).fetchall() for query in (
+                "SELECT * FROM source_inventories ORDER BY job_id",
+                "SELECT * FROM source_items ORDER BY id",
+                "SELECT * FROM source_links ORDER BY item_id",
+            ))
+
+    def test_source_only_capture_then_read_only_restart(self):
+        self.selection["sources"][0]["folder"] = "setX1"
+        original, files_before = self.history(), self.rows()
+        first = self.api(*self.preview())
+        self.assertEqual(first["registered"], 0)
+        backup = self.root / "studio_move_backups" / first["backup"]
+        self.assertEqual(self.backups(), {backup})
+        self.assertEqual(self.history(backup), original)
+        recorded = self.history()
+        self.assertEqual([len(a) - len(b) for a, b in zip(recorded, original)], [1, 6, 6])
+        with (patch.object(files, "operations", FixtureOperationRegistry()),
+              patch.object(previews, "jobs", ScanJobRegistry()),
+              patch.object(consolidation, "_backup", side_effect=AssertionError("unexpected backup")),
+              patch.object(consolidation, "_capture_registered", side_effect=AssertionError("unexpected capture")),
+              patch.object(consolidation, "_register", side_effect=AssertionError("unexpected registration")),
+              closing(sqlite3.connect(self.db)) as watcher):
+            version = watcher.execute("PRAGMA data_version").fetchone()
+            retry = self.api(*self.preview())
+            self.assertEqual(watcher.execute("PRAGMA data_version").fetchone(), version)
+        self.assertIsNone(retry["backup"])
+        self.assertEqual(retry["planned_moves"], 6)
+        self.assertNotEqual(first["operation_id"], retry["operation_id"])
+        self.assertEqual(self.backups(), {backup})
+        self.assertEqual(self.history(), recorded)
+        self.assertEqual(self.rows(), files_before)
+        self.assertFalse(list(self.destination.iterdir()))
+
+    def test_retry_move_uses_current_backup_and_recovers_only_with_its_receipt(self):
+        first = self.api(*self.preview())
+        self.assertEqual(first["registered"], 1)
+        registered = self.rows()
+        initial_history = self.history()
+        # Registration linked its own inventory. The first person-only job is still a write.
+        second = self.api(*self.preview())
+        self.assertEqual(second["registered"], 0)
+        self.assertEqual(self.history(self.root / "studio_move_backups" / second["backup"]), initial_history)
+        recorded = self.history()
+        self.assertEqual(len(recorded[2]), len(initial_history[2]) + 7)
+        retry = self.api(*self.preview())
+        self.assertIsNone(retry["backup"])
+        self.assertEqual(self.history(), recorded)
+        previous = self.backups()
+        self.assertEqual(len(previous), 2)
+        op = "file-operations/" + retry["operation_id"]
+        approval = {"acknowledgement": MOVE_ACKNOWLEDGEMENT, "preview_digest": self.api(op)["preview_digest"]}
+        # An unrelated commit does not advance the file location generation.
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            generation = conn.execute("SELECT generation FROM file_location_namespace_state").fetchone()[0]
+            conn.execute("UPDATE image_embeddings SET status='intervening' WHERE file_id=5")
+        with patch.object(StudioManagedMoveExecutor, "_perform_physical_rename", side_effect=OSError("pause")):
+            self.api(op+"/apply", approval)
+            paused = self.wait(op)
+        self.assertEqual(paused["status"], "paused", paused)
+        self.assertTrue(paused["recovery_required"])
+        backup, = self.backups() - previous
+        self.assertEqual(self.history(backup), recorded)
+        with closing(sqlite3.connect(backup.as_uri() + "?mode=ro", uri=True)) as conn:
+            self.assertEqual(conn.execute("SELECT status FROM image_embeddings WHERE file_id=5").fetchone()[0],
+                             "intervening")
+        with closing(sqlite3.connect(self.db)) as conn:
+            receipt = json.loads(conn.execute("SELECT provenance FROM guarded_operations WHERE operation_id=?",
+                                              (retry["operation_id"],)).fetchone()[0])
+        data = backup.read_bytes()
+        self.assertEqual(receipt, {"backup_name": backup.name, "sha256": hashlib.sha256(data).hexdigest(),
+                                   "generation": generation})
+        backup.write_bytes(data + b"damaged")
+        with patch.object(files, "operations", FixtureOperationRegistry()):
+            self.api(op+"/resume", approval)
+            refused = self.wait(op)
+            self.assertEqual((refused["status"], refused["message"]), ("paused", "recovery_backup_unverified"))
+            self.assertEqual(self.rows(), registered)
+            backup.write_bytes(data)
+            self.api(op+"/resume", approval)
+            done = self.wait(op)
+        self.assertEqual(done["status"], "complete", done)
+        self.assertFalse(done["recovery_required"])
+        self.assertFalse(done["engine_result"]["backup_created"])
+        self.assertEqual(self.backups(), previous | {backup})
+        self.assertEqual(self.history(), recorded)
+        self.assertEqual({i: r[0] for i, r in self.rows().items()}, {i: r[0] for i, r in registered.items()})
+        self.assertTrue((self.source / "hold.mp4").is_file())
+        self.assertTrue((self.destination / "new.jpg").is_file())
+
+    def test_history_drift_without_generation_change_blocks_retry_and_apply(self):
+        self.selection["sources"][0]["folder"] = "setX1"
+        self.api(*self.preview())
+        retry = self.api(*self.preview())
+        op = "file-operations/" + retry["operation_id"]
+        approval = {"acknowledgement": MOVE_ACKNOWLEDGEMENT, "preview_digest": self.api(op)["preview_digest"]}
+        path, body = self.preview()
+        # The earlier synthetic import still links these files. It cannot stand in for this job.
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("DELETE FROM source_links WHERE item_id=(SELECT min(id) FROM source_items "
+                         "WHERE job_id LIKE 'person-%')")
+        self.api(path, body, 422)
+        self.api(op+"/apply", approval)
+        self.assertEqual(self.wait(op)["status"], "blocked")
+        self.assertEqual(len(self.backups()), 1)
+        self.assertFalse(list(self.destination.iterdir()))
+
+    def test_changed_deferred_item_requires_new_capture_and_corruption_blocks_retry(self):
+        self.api(*self.preview())
+        self.api(*self.preview())
+        (self.source / "hold.mp4").write_bytes(b"new deferred evidence")
+        result = self.api(*self.preview())
+        self.assertEqual(result["registered"], 0)
+        self.assertIsNotNone(result["backup"])
+        self.assertEqual(len(self.backups()), 3)
+        path, body = self.preview()
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE source_items SET sequence=999 WHERE relative_path LIKE '%hold.mp4'")
+        self.api(path, body, 422)
+        self.assertEqual(len(self.backups()), 3)
+
+    def test_intervening_commit_during_backup_stops_source_only_capture(self):
+        self.selection["sources"][0]["folder"] = "setX1"
+        before = self.history()
+        real = studio_move_v2.verified_fixture_backup
+
+        def intervene(*args):
+            result = real(*args)
+            with closing(sqlite3.connect(self.db)) as conn, conn:
+                conn.execute("UPDATE image_embeddings SET status='changed' WHERE file_id=5")
+            return result
+
+        with patch.object(studio_move_v2, "verified_fixture_backup", intervene):
+            self.api(*self.preview(), code=422)
+        self.assertEqual(self.history(), before)
+        self.assertFalse(list(self.destination.iterdir()))
 
     def test_approval_restart_and_nested_move(self):
         before = self.rows()

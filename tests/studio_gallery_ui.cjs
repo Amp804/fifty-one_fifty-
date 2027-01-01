@@ -48,6 +48,20 @@ async function checkPersonConsolidation(browser) {
     await loc('#managed-apply').waitFor({timeout:30000});
     assert.ok(await loc('#managed-apply').isDisabled());
     assert.ok(!(await loc('#managed-confirm').isChecked()));
+    assert.match(await loc('#pp-status').textContent(), /Preparation backup verified/);
+    for (const expected of [/Preparation backup verified/, /No preparation backup needed/]) {
+      await loc('#pp-review').waitFor({state:'hidden',timeout:30000});
+      await loc('#pp-start').click();
+      await loc('#pp-prepare-moves').waitFor({timeout:20000});
+      assert.match(await loc('#pp-prepare').innerText(), /If a new inventory is needed/);
+      assert.ok(await loc('#pp-prepare-moves').isDisabled());
+      await loc('#pp-approve').check();
+      await loc('#pp-prepare-moves').click();
+      await loc('#pp-review').waitFor({state:'hidden',timeout:30000});
+      assert.match(await loc('#pp-status').textContent(), expected);
+      assert.ok(await loc('#managed-apply').isDisabled());
+      assert.ok(!(await loc('#managed-confirm').isChecked()));
+    }
     assert.equal(await loc('#managed-preview-output article').count(),7);
     assert.match(await loc('#managed-preview-output').innerText(),/new\.jpg/);
     assert.doesNotMatch(await loc('#managed-preview-output').innerText(),/hold\.mp4/);

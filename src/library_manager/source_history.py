@@ -80,11 +80,16 @@ def _link(conn, item_id, file_id, asset_id):
     conn.execute("INSERT INTO source_links VALUES(?,?,?,?)", (item_id, file_id, asset_id, _now()))
 
 
+def inventory_manifest(items: list[SourceItem], root_names: dict[str, str]) -> str:
+    """Use the original inventory.v1 serialization for both capture and read-only checks."""
+    return hashlib.sha256(json.dumps([root_names, [vars(i) for i in items]], sort_keys=True).encode()).hexdigest()
+
+
 def capture(conn: sqlite3.Connection, job_id: str, items: list[SourceItem], *, root_names: dict[str, str]):
     """Append a complete source set before any change, with 1-based job-local keys."""
     if not conn.in_transaction or not job_id or not items:
         raise ValueError("Capture needs a transaction, a job ID and a nonempty inventory.")
-    manifest = hashlib.sha256(json.dumps([root_names, [vars(i) for i in items]], sort_keys=True).encode()).hexdigest()
+    manifest = inventory_manifest(items, root_names)
     previous = conn.execute("SELECT manifest_sha256 FROM source_inventories WHERE job_id=?", (job_id,)).fetchone()
     if previous:
         if previous[0] != manifest:

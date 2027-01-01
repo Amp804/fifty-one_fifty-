@@ -21,7 +21,21 @@ The preparation controls appear only for a complete consolidation preview in an 
 1. Choose **Preview consolidation**. Review the name, source folders, destination, proposed paths and holds. The selection must be complete and current. Blocked or missing entries, unresolved duplicate candidates and unsupported sidecars require review.
 2. Check the backup and registration acknowledgement and select **Prepare move review**. Studio repeats the preview under the fixture writer lease and verifies a database backup before writing. The approval is single-use. Studio registers eligible files in their original folders so the managed mover can use a verified UUID for every file. Existing files keep their IDs. Original groups include deferred companions.
 3. Review the exact paths in **Managed file operations**. Nested paths below each selected source folder are preserved. Deferred files stay at the source. Preparation alone leaves photos in place. Closing this panel keeps any completed registrations and the saved move preview.
-4. Confirm the move separately. The managed mover checks source membership, current content and destinations again. Its own verified backup, checkpoint, cancellation and recovery rules still apply. A normal run therefore creates two backups, one before catalog preparation and one before moving. The move updates existing locations and needs no second registration.
+4. Confirm the move separately. The managed mover checks source membership, current content and destinations again. Its own verified backup, checkpoint, cancellation and recovery rules still apply. A run that changes the catalog during preparation creates two backups, one before preparation and one before moving. The move updates existing locations and needs no second registration.
+
+### When preparation needs a backup
+
+| Reviewed selection | Preparation backup | New move backup |
+| --- | --- | --- |
+| Any new registration, including a mixed selection | One before the first write | One |
+| Already registered, new source-only inventory | One before capture | One |
+| Exact repeat of a saved source-only inventory | None | One |
+
+The first retry after registration can still save a new source-only inventory. Registration records a separate job per folder. Zero registrations and an unchanged location generation do not prove that history is complete.
+
+Under the fixture writer lease, a repeat must match the source-only job ID, inventory policy, manifest and all ordered entries, including deferred companions, registration targets, file IDs and UUID links. A conflict blocks preparation. An exact repeat leaves SQLite untouched and still saves a new move review on disk. The prepare response returns `backup: null` in this case. The move checks the saved source-only evidence again at apply and resume.
+
+Every newly confirmed move takes its own verified snapshot of the current catalog. Resume checks the original move receipt and backup. A preparation backup cannot replace it.
 
 Registration commits per source folder. If a later folder fails, previously committed registrations remain available. Refresh the preview to continue. If the service stops after a move begins, reopen the saved operation and resume that operation using its existing checkpoint. Never start another move to recover a partial one.
 
@@ -51,9 +65,9 @@ The fixture workflow registers in place and preserves history before moves. For 
 Run from the repository root in the core Python environment.
 
 ```powershell
-$env:PYTHONPATH = (Resolve-Path src).Path
+$env:PYTHONPATH = "$PWD\src;$PWD\tests"
 $env:LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE = "1"
-python -m unittest tests.test_studio_person_preview tests.test_studio_source_history tests.test_studio_consolidation tests.test_studio_file_operations tests.test_studio_gallery_ui
+python -m unittest tests.test_studio_person_preview tests.test_studio_source_history tests.test_studio_consolidation tests.test_studio_file_operations tests.test_registration_checkpoint_v2 tests.test_studio_gallery_ui
 node --check src/library_manager/studio_web/studio_person_preview.js
 git diff --check
 ```
