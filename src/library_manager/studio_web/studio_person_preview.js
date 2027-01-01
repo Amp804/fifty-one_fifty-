@@ -89,9 +89,13 @@ const StudioPersonPreview = (() => {
       addFolder(true, applied.root);
       mode();
     } else {
+      let selectionChanged = false;
       for (const select of document.querySelectorAll('#pp-fields .pp-folder select')) {
-        fillRoots(select, select.value);
+        const previous = select.value;
+        fillRoots(select, previous);
+        if (!select.disabled && select.value !== previous) selectionChanged = true;
       }
+      if (selectionChanged && !$('#pp-review').hidden) invalidate();
     }
   }
 

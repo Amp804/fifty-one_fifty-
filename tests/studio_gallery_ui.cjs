@@ -39,12 +39,44 @@ async function checkPersonConsolidation(browser) {
   await loc('#pp-mode').selectOption('move');
   await loc('#pp-target select').selectOption('demo_destination');
   await loc('#pp-target input').fill('people/example');
-  await loc('#pp-start').click();
-  try {
+  const source = {root_id:'demo', name:'Source', available:true};
+  const destination = {root_id:'demo_destination', name:'Destination', available:true};
+  const alternate = {root_id:'alternate', name:'Alternate', available:true};
+  const refreshRoots = roots => page.evaluate(values => StudioPersonPreview.populate(values, {}), roots);
+  const acknowledgePreview = async () => {
+    await loc('#pp-start').click();
     await loc('#pp-prepare-moves').waitFor({timeout:20000});
     assert.ok(await loc('#pp-prepare-moves').isDisabled());
     assert.match(await loc('#pp-prepare').innerText(), /7 files to review for moving/);
     await loc('#pp-approve').check();
+  };
+  try {
+    for (const [roots, field, expected] of [
+      [[source], '#pp-target', 'demo'],
+      [[destination, alternate], '#pp-sources', ''],
+      [[source, {...destination, available:false}, alternate], '#pp-target', ''],
+    ]) {
+      await acknowledgePreview();
+      await refreshRoots(roots);
+      assert.equal(await loc(field + ' select').inputValue(), expected);
+      assert.ok(await loc('#pp-review').isHidden(), `${field} changed after refreshing roots`);
+      assert.ok(await loc('#pp-approve').isHidden());
+      assert.ok(await loc('#pp-prepare-moves').isHidden());
+      await loc('#pp-prepare-moves').dispatchEvent('click');
+      assert.ok(await loc('#pp-start').isEnabled());
+      assert.equal(await loc('#pp-status').textContent(), '');
+      await refreshRoots([source, destination]);
+      await loc('#pp-sources select').selectOption('demo');
+      await loc('#pp-target select').selectOption('demo_destination');
+    }
+
+    await acknowledgePreview();
+    await refreshRoots([destination, alternate, source]);
+    assert.equal(await loc('#pp-sources select').inputValue(), 'demo');
+    assert.equal(await loc('#pp-target select').inputValue(), 'demo_destination');
+    assert.ok(await loc('#pp-review').isVisible());
+    assert.ok(await loc('#pp-approve').isChecked());
+    assert.ok(await loc('#pp-prepare-moves').isEnabled());
     await loc('#pp-prepare-moves').click();
     await loc('#managed-apply').waitFor({timeout:30000});
     assert.ok(await loc('#managed-apply').isDisabled());
@@ -95,6 +127,10 @@ async function checkPersonPreview(browser, width) {
   await loc('#pp-add').click();
   assert.equal(await loc('#pp-sources input').count(), 2);
   await loc('#pp-sources button').last().click();
+  const source = {root_id:'ingest_root', name:'Source', available:true};
+  const alternate = {root_id:'alternate', name:'Alternate', available:true};
+  await page.evaluate(roots => StudioPersonPreview.populate(roots, {}), [source, alternate]);
+  await loc('#pp-target select').selectOption('alternate');
   await loc('#pp-mode').selectOption('here');
   await loc('#pp-start').focus();
   await page.keyboard.press('Enter');
@@ -117,6 +153,9 @@ async function checkPersonPreview(browser, width) {
   assert.equal(await loc('#pp-name').inputValue(), 'Edited');
   assert.equal(await loc('#pp-sources input').first().inputValue(), 'photos');
   assert.equal(await loc('#pp-mode').inputValue(), 'here');
+  await page.evaluate(root => StudioPersonPreview.populate([root], {}), source);
+  assert.equal(await loc('#pp-target select').inputValue(), 'ingest_root');
+  assert.ok(await loc('#pp-review').isVisible());
   await loc('#pp-edit').click();
   assert.equal(await page.evaluate(() => document.activeElement.id), 'pp-name');
   assert.equal(await loc('#pp-sources input').first().inputValue(), 'photos');
