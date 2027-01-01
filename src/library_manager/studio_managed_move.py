@@ -167,7 +167,7 @@ def _object_identity(details: os.stat_result) -> dict[str, int]:
         raise ManagedFileMoveError("transfer_artifact_unsafe")
     return {
         "device": int(details.st_dev), "inode": int(details.st_ino),
-        "created_ns": int(details.st_ctime_ns),
+        "created_ns": int(getattr(details, "st_birthtime_ns", details.st_ctime_ns)),
     }
 
 
@@ -258,11 +258,11 @@ def _file_lease(path: Path, *, writable: bool = False, new: bool = False):
         yield stream, int(msvcrt.get_osfhandle(stream.fileno()))
 
 
-def _set_mtime(handle: int, mtime_ns: int) -> None:
+def _set_file_time(handle: int, timestamp_ns: int, *, creation: bool = False) -> None:
     from ctypes import wintypes
 
     # FILETIME counts 100 ns ticks from 1601-01-01 UTC.
-    ticks = mtime_ns // 100 + 116444736000000000
+    ticks = timestamp_ns // 100 + 116444736000000000
     filetime = wintypes.FILETIME(ticks & 0xffffffff, ticks >> 32)
     setter = base._kernel32().SetFileTime
     setter.argtypes = (
@@ -270,8 +270,9 @@ def _set_mtime(handle: int, mtime_ns: int) -> None:
         ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME),
     )
     setter.restype = wintypes.BOOL
-    if not setter(handle, None, None, ctypes.byref(filetime)):
-        raise ManagedFileMoveError("transfer_mtime_write_failed")
+    value = ctypes.byref(filetime)
+    if not setter(handle, value if creation else None, None, None if creation else value):
+        raise ManagedFileMoveError("transfer_creation_time_write_failed" if creation else "transfer_mtime_write_failed")
 
 
 def _delete_verified_file(handle: int) -> None:
@@ -696,11 +697,21 @@ class StudioManagedMoveExecutor(base.ManagedFileMoveExecutor):
                             self._cancel_boundary()
                         staged.flush()
                         os.fsync(staged.fileno())
-                        _set_mtime(stage_handle, int(expected["mtime_ns"]))
+                        _set_file_time(stage_handle, int(expected["mtime_ns"]))
                         os.fsync(staged.fileno())
                         self._verify_destination(move, staged, identity)
                         self._transfer_boundary("transfer_copied", move)
                         base._set_file_rename_relative(stage_handle, parent, destination.name)
+                        # NTFS tunneling can give the renamed file a recently
+                        # deleted competitor's creation time. Only this retained,
+                        # verified stage handle proves continuity across rename.
+                        # Never repair a reopened destination or change the receipt.
+                        published = _object_identity(os.fstat(staged.fileno()))
+                        if published["created_ns"] != identity["created_ns"]:
+                            if (published["device"], published["inode"]) != (identity["device"], identity["inode"]):
+                                raise ManagedFileMoveError("transfer_artifact_unowned")
+                            _set_file_time(stage_handle, identity["created_ns"], creation=True)
+                            os.fsync(staged.fileno())
                         self._verify_destination(move, staged, identity)
                         self._transfer_boundary("transfer_published", move)
                         self._verify_source(move, source_stream)

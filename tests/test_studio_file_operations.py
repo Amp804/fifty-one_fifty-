@@ -381,6 +381,61 @@ class ManagedOperationApiTests(unittest.TestCase):
 class ManagedOperationV2ApiTests(ManagedOperationApiTests):
     checkpoint_version = 2
 
+    @unittest.skipUnless(os.name == "nt", "Windows fixture cross-volume protocol")
+    def test_v2_cross_volume_collision_restart_reuses_backup_and_receipt(self):
+        from library_manager.guarded_operation_checkpoint_v2 import inspect_guarded_operation
+
+        before = self.protected()
+        source = Path(self.row(5)["path"])
+        destination = self.root / "destination_media" / "people" / "example" / source.name
+        original = source.read_bytes()
+        init = StudioManagedMoveExecutor.__init__
+
+        def collide(phase, _source, target):
+            if phase == "transfer_copied":
+                with target.open("xb") as competitor:
+                    competitor.write(b"synthetic competitor")
+
+        def forced(engine, *args, **kwargs):
+            init(engine, *args, volume_check=lambda *_: False, transfer_hook=collide, **kwargs)
+
+        with patch.object(StudioManagedMoveExecutor, "__init__", autospec=True, side_effect=forced):
+            plan = self.preview(file_ids=[5], action="move", destination_root_id="demo_destination",
+                                folder="people/example")
+            self.assertEqual(plan["status"], "ready", plan)
+            self.apply(plan)
+            stopped = self.wait(plan["operation_id"])
+        self.assertEqual(stopped["status"], "paused", stopped)
+        self.assertTrue(stopped["recovery_required"])
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual(destination.read_bytes(), b"synthetic competitor")
+        self.assertEqual(self.row(5)["path"], str(source))
+        backup, = (self.root / "studio_move_backups").glob("*.sqlite")
+        receipt, = (self.root / "studio_move_receipts").glob("*.json")
+        evidence = backup.read_bytes(), receipt.read_bytes()
+        with closing(sqlite3.connect(self.db)) as conn:
+            operation = inspect_guarded_operation(conn, plan["operation_id"])
+            self.assertTrue(operation["chain_valid"])
+            self.assertEqual(operation["head_checkpoint_type"], "prepared")
+
+        destination.unlink()  # Only the competitor created by this fixture.
+        with patch.object(studio_file_operations, "operations", FixtureOperationRegistry()):
+            self.apply(self.data("GET", f"/{plan['operation_id']}"), resume=True)
+            result = self.wait(plan["operation_id"])
+        self.assertEqual(result["status"], "complete", result)
+        self.assertFalse(result["engine_result"]["backup_created"])
+        self.assertEqual(list(backup.parent.glob("*.sqlite")), [backup])
+        self.assertEqual((backup.read_bytes(), receipt.read_bytes()), evidence)
+        self.assertFalse(source.exists())
+        self.assertEqual(destination.read_bytes(), original)
+        self.assertEqual(self.row(5)["path"], str(destination))
+        self.assertEqual(self.protected(), before)
+        with closing(sqlite3.connect(self.db)) as conn:
+            final = inspect_guarded_operation(conn, plan["operation_id"])
+            self.assertTrue(final["chain_valid"])
+            self.assertEqual(final["lifecycle"], "complete")
+            self.assertEqual(final["provenance"], operation["provenance"])
+
     def test_v2_generation_stale_preview_and_verified_backup(self):
         from library_manager.guarded_operation_checkpoint_v2 import inspect_guarded_operation
         old = self.row(5)
