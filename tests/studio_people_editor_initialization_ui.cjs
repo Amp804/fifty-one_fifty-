@@ -10,9 +10,24 @@ const {chromium} = require('playwright-core');
   page.on('pageerror', error => errors.push(error.message));
   await page.addInitScript(() => {
     window.__personContextMenus = 0;
+    window.__personDetailsFinished = [];
     document.addEventListener('contextmenu', event => {
       if (event.target.closest('.portrait-open')) window.__personContextMenus++;
     }, true);
+    const fetchOriginal = window.fetch.bind(window);
+    window.fetch = async (...args) => {
+      const response = await fetchOriginal(...args);
+      const url = String(args[0]);
+      if (url.includes('/studio/people-edit/')) {
+        const jsonOriginal = response.json.bind(response);
+        response.json = async () => {
+          const data = await jsonOriginal();
+          window.__personDetailsFinished.push(url);
+          return data;
+        };
+      }
+      return response;
+    };
   });
   const card = name => page.locator('.people-card').filter({hasText:name});
   const ready = name => card(name).locator('.portrait-open.has-person-actions').waitFor({state:'visible'});
@@ -27,6 +42,16 @@ const {chromium} = require('playwright-core');
     await page.locator('#people-cancel').click();
     await page.locator('#people-editor').waitFor({state:'hidden'});
   };
+  const read = async route => {
+    const response = await page.request.get(process.argv[2]+route);
+    assert.equal(response.status(),200);
+    return (await response.json()).data;
+  };
+  const snapshot = async uuid => ({
+    person:await read('/studio/people-edit/'+uuid+'?profile=fixture'),
+    history:await read('/studio/people-edit/'+uuid+'/history?profile=fixture'),
+    attributes:await read('/studio/person-attributes/people/'+uuid+'?profile=fixture')
+  });
   try {
     await page.goto(process.argv[2]+'/studio?profile=fixture');
     await page.locator('[data-view=people]').click();
@@ -85,6 +110,8 @@ const {chromium} = require('playwright-core');
     await page.unroute('**/studio/people-edit?profile=fixture');
 
     const alexDetail = url => url.pathname==='/studio/people-edit/'+alex.person_uuid;
+    const alexBefore = await snapshot(alex.person_uuid);
+    const samBefore = await snapshot(sam.person_uuid);
     let releaseDetail;
     const detailGate = new Promise(resolve => {releaseDetail=resolve;});
     const delayedDetail = async route => {await detailGate;await route.continue();};
@@ -94,11 +121,27 @@ const {chromium} = require('playwright-core');
     await page.locator('#people-editor-message').getByText('Loading…').waitFor();
     await page.locator('#people-editor-close').click();
     await open('Demo Sam',sam.person_uuid);
+    const completedBefore = await page.evaluate(uuid =>
+      window.__personDetailsFinished.filter(url => url.includes(uuid)).length,alex.person_uuid);
+    const lateResponse = page.waitForResponse(response =>
+      new URL(response.url()).pathname==='/studio/people-edit/'+alex.person_uuid &&
+      response.request().method()==='GET');
     releaseDetail();
-    await page.waitForTimeout(100);
+    await lateResponse;
+    await page.waitForFunction(({uuid,count}) =>
+      window.__personDetailsFinished.filter(url => url.includes(uuid)).length>count,
+      {uuid:alex.person_uuid,count:completedBefore});
     assert.equal(await page.locator('#people-name').inputValue(),'Demo Sam');
     assert.equal(await page.locator('#people-uuid').textContent(),sam.person_uuid);
-    await close();
+    await page.locator('#people-notes').fill('Saved for Sam after Alex completed');
+    await page.locator('#people-save').click();
+    await page.locator('#people-editor').waitFor({state:'hidden'});
+    assert.deepEqual(await snapshot(alex.person_uuid),alexBefore);
+    const samAfter = await snapshot(sam.person_uuid);
+    assert.equal(samAfter.person.person_uuid,sam.person_uuid);
+    assert.equal(samAfter.person.notes,'Saved for Sam after Alex completed');
+    assert.equal(samAfter.person.display_name,samBefore.person.display_name);
+    assert.deepEqual(samAfter.attributes,samBefore.attributes);
     await page.unroute(alexDetail,delayedDetail);
 
     const samResponse = await page.request.get(process.argv[2]+'/studio/people-edit/'+sam.person_uuid+'?profile=fixture');

@@ -39,8 +39,9 @@ const StudioPeopleEditor = (() => {
     el('people-technical').hidden=true;el('people-save').disabled=true;el('people-editor-form').inert=true;aliasList();el('people-editor-close').focus();
     try {
       if(uuid) {
-        person=await request('/'+encodeURIComponent(uuid));if(serial!==openSerial)return;
-        if(person.person_uuid!==uuid)throw new Error('The requested person did not match the loaded profile. Close and reopen this profile.');
+        const loaded=await request('/'+encodeURIComponent(uuid));if(serial!==openSerial)return;
+        if(loaded.person_uuid!==uuid)throw new Error('The requested person did not match the loaded profile. Close and reopen this profile.');
+        person=loaded;
         aliases=person.aliases.map(a=>({...a}));
         el('people-name').value=person.display_name || ''; el('people-notes').value=person.notes || '';
         el('people-favorite').checked=person.favorite;el('people-pinned').checked=person.pinned;
