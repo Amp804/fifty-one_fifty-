@@ -245,6 +245,103 @@ class ConsolidationTests(unittest.TestCase):
         self.assertEqual(len(self.backups()), 1)
         self.assertFalse(list(self.destination.iterdir()))
 
+    def test_registration_inventory_requires_deferred_companion(self):
+        self.assert_registration_history_blocks_apply(
+            "DELETE FROM source_items WHERE job_id LIKE 'registration:%' AND relative_path LIKE '%hold.mp4'"
+        )
+
+    def test_registration_inventory_rejects_changed_membership(self):
+        self.assert_registration_history_blocks_apply(
+            "UPDATE source_items SET relative_path='set_1\\replacement.mp4' "
+            "WHERE job_id LIKE 'registration:%' AND relative_path LIKE '%hold.mp4'"
+        )
+
+    def test_mixed_inventory_rejects_older_link_as_substitute(self):
+        self.selection["sources"].append({"root_id": "demo", "folder": "setX1"})
+        self.assert_registration_history_blocks_apply(
+            "DELETE FROM source_links WHERE item_id IN (SELECT id FROM source_items "
+            "WHERE job_id LIKE 'registration:%' AND relative_path LIKE '%demo_landscape_009.jpg')",
+            older_link=True,
+        )
+
+    def test_registration_inventory_rejects_link_to_different_file_and_uuid(self):
+        self.assert_registration_history_blocks_apply(
+            "UPDATE source_links SET (file_id,asset_id)=(SELECT file_id,asset_id FROM asset_identities "
+            "WHERE file_id=3) WHERE item_id=(SELECT id FROM source_items WHERE job_id LIKE 'registration:%' "
+            "AND relative_path LIKE '%demo_landscape_001.jpg')"
+        )
+
+    def test_prepare_rejects_registration_drift_before_creating_move_plan(self):
+        register = consolidation._register
+
+        def alter_registered_inventory(*args, **kwargs):
+            added = register(*args, **kwargs)
+            with closing(sqlite3.connect(self.db)) as conn, conn:
+                self.assertEqual(conn.execute("DELETE FROM source_items WHERE job_id LIKE 'registration:%' "
+                                              "AND relative_path LIKE '%hold.mp4'").rowcount, 1)
+            return added
+
+        with patch.object(consolidation, "_register", side_effect=alter_registered_inventory):
+            rejected = self.api(*self.preview(), code=422)
+        self.assertIn("Source inventory", rejected["detail"])
+        self.assertFalse(self.api("file-operations")["items"])
+        self.assertFalse(list(self.destination.iterdir()))
+
+    def assert_registration_history_blocks_apply(self, mutation, *, older_link=False):
+        result = self.api(*self.preview())
+        self.assertEqual(result["registered"], 1)
+        op = "file-operations/" + result["operation_id"]
+        saved = self.api(op)
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            if older_link:
+                self.assertIsNotNone(conn.execute(
+                    "SELECT 1 FROM source_items current JOIN source_links cl ON cl.item_id=current.id "
+                    "JOIN source_links ol ON ol.file_id=cl.file_id AND ol.asset_id=cl.asset_id "
+                    "JOIN source_items older ON older.id=ol.item_id AND older.id<current.id "
+                    "WHERE current.job_id LIKE 'registration:%' AND current.relative_path LIKE '%demo_landscape_009.jpg' "
+                    "AND (older.root_id,older.relative_path,older.sha256)="
+                    "(current.root_id,current.relative_path,current.sha256)"
+                ).fetchone())
+            self.assertEqual(conn.execute(mutation).rowcount, 1)
+        self.api(op + "/apply", {"acknowledgement": MOVE_ACKNOWLEDGEMENT,
+                                 "preview_digest": saved["preview_digest"]})
+        stopped = self.wait(op)
+        self.assertEqual(stopped["status"], "blocked", stopped["message"])
+        self.assertIn("Source inventory", stopped["message"])
+        self.assertFalse(list(self.destination.iterdir()))
+
+    def test_registration_inventory_is_rechecked_after_restart(self):
+        self.selection["sources"].append({"root_id": "demo", "folder": "setX1"})
+        result = self.api(*self.preview())
+        self.assertEqual(result["planned_moves"], 13)
+        op = "file-operations/" + result["operation_id"]
+        approval = {"acknowledgement": MOVE_ACKNOWLEDGEMENT, "preview_digest": self.api(op)["preview_digest"]}
+        rename = StudioManagedMoveExecutor._perform_physical_rename
+
+        def interrupt(engine, move):
+            rename(engine, move)
+            raise OSError("Pause after physical rename")
+
+        with patch.object(StudioManagedMoveExecutor, "_perform_physical_rename", interrupt):
+            self.api(op + "/apply", approval)
+            self.assertEqual(self.wait(op)["status"], "paused")
+        original = self.history()
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            companion = conn.execute("SELECT id,sequence FROM source_items WHERE job_id LIKE 'registration:%' "
+                                     "AND relative_path LIKE '%hold.mp4'").fetchone()
+            conn.execute("UPDATE source_items SET sequence=999 WHERE id=?", (companion[0],))
+        with patch.object(files, "operations", FixtureOperationRegistry()):
+            self.api(op + "/resume", approval)
+            stopped = self.wait(op)
+            self.assertEqual(stopped["status"], "paused", stopped["message"])
+            self.assertTrue(stopped["recovery_required"])
+            self.assertIn("Source inventory", stopped["message"])
+            with closing(sqlite3.connect(self.db)) as conn, conn:
+                conn.execute("UPDATE source_items SET sequence=? WHERE id=?", (companion[1], companion[0]))
+            self.api(op + "/resume", approval)
+            self.assertEqual(self.wait(op)["status"], "complete")
+        self.assertEqual(self.history(), original)
+
     def test_changed_deferred_item_requires_new_capture_and_corruption_blocks_retry(self):
         self.api(*self.preview())
         self.api(*self.preview())

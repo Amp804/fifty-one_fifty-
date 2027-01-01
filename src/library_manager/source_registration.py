@@ -99,6 +99,10 @@ def _reject_pending_targets(conn, root_name, paths):
             raise SourceHistoryConflict("A destination has pending source evidence. Supply its source_history_job_id.")
 
 
+def registration_job_id(operation_id: str) -> str:
+    return "registration:" + operation_id
+
+
 def plan_registration(db, *, operation_id, source_job_id, root_id, root_name,
                       rows, proposed, compute_hashes) -> SourceRegistration | None:
     """Run during preview and fresh apply. A legacy catalog never gains tables here."""
@@ -122,7 +126,7 @@ def plan_registration(db, *, operation_id, source_job_id, root_id, root_name,
             return _pending(conn, source_job_id, root_name, candidates)
 
         _reject_pending_targets(conn, root_name, [r["relative_path"] for r in proposed])
-        job_id = "registration:" + operation_id
+        job_id = registration_job_id(operation_id)
         if conn.execute("SELECT 1 FROM source_inventories WHERE job_id=?", (job_id,)).fetchone():
             raise SourceHistoryConflict("This registration already has a source inventory. Use a new operation ID.")
         items, bindings, companions = [], [], []

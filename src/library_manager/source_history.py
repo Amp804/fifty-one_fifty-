@@ -85,6 +85,49 @@ def inventory_manifest(items: list[SourceItem], root_names: dict[str, str]) -> s
     return hashlib.sha256(json.dumps([root_names, [vars(i) for i in items]], sort_keys=True).encode()).hexdigest()
 
 
+def _evidence_digest(value) -> str:
+    data = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
+def inventory_evidence(job_id, items, root_names, *, bindings=None):
+    """Project the reviewed inventory and any identities allocated during registration."""
+    bindings = bindings or {}
+    positions = inventory_positions((item.root_id, item.relative_path) for item in items)
+    rows = [
+        (key, item.root_id, parent, item.relative_path, sequence, item.size_bytes, item.mtime_ns, item.sha256,
+         item.download_event, item.downloaded_at, root_names[item.target_root_id or item.root_id],
+         item.target_relative_path or item.relative_path,
+         *bindings.get((item.root_id, item.relative_path), (item.file_id, item.asset_id)))
+        for key, (item, (parent, sequence, _)) in enumerate(zip(items, positions, strict=True), 1)
+    ]
+    return {"job_id": job_id, "manifest": inventory_manifest(items, root_names),
+            "count": len(rows), "rows": _evidence_digest(rows)}
+
+
+def read_inventory_evidence(conn, evidence):
+    """Read only the named job, checking ordered observations and links, including NULL links."""
+    header = conn.execute(
+        "SELECT policy,manifest_sha256,recorded_at FROM source_inventories WHERE job_id=?", (evidence["job_id"],)
+    ).fetchone()
+    if header is None:
+        return None
+    rows = [tuple(row) for row in conn.execute(
+        "SELECT i.item_key,i.root_id,i.parent,i.relative_path,i.sequence,i.size_bytes,i.mtime_ns,i.sha256,"
+        "i.download_event,i.downloaded_at,i.registration_root,i.registration_path,l.file_id,l.asset_id,"
+        "i.id,l.linked_at FROM source_items i LEFT JOIN source_links l ON i.id=l.item_id "
+        "WHERE i.job_id=? ORDER BY i.item_key LIMIT ?", (evidence["job_id"], evidence["count"] + 1)
+    )]
+    observations = [row[:-2] for row in rows]
+    records = _evidence_digest([tuple(header), rows])
+    if (tuple(header[:2]) != ("inventory.v1", evidence["manifest"]) or len(rows) != evidence["count"]
+            or _evidence_digest(observations) != evidence["rows"] or evidence.get("records", records) != records):
+        raise ValueError("Source inventory or links changed. Review the fixture history.")
+    links = [(str(fid), asset_id, root_id, path, sha)
+             for _, root_id, _, path, _, _, _, sha, _, _, _, _, fid, asset_id in observations if fid is not None]
+    return records, links
+
+
 def verify_registered_content(conn: sqlite3.Connection, items: list[SourceItem]) -> None:
     registered = [item for item in items if item.file_id is not None]
     if not registered:

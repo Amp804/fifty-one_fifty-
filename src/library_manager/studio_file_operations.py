@@ -252,8 +252,8 @@ def plan_moves(context: FixtureContext, operation_id: str, request: dict) -> dic
     if person is not None:
         if action != "move" or request["rename_mode"] != "keep" or set(person) != {str(i) for i in ids}:
             raise ValueError("Invalid Process Person membership.")
-        from library_manager.studio_consolidation import verify_links
-        verify_links(context, person, request.get("person_history"))
+        from library_manager.studio_consolidation import verify_inventories
+        verify_inventories(context, person, request.get("person_history"))
 
     def destination_folder(fid, source_relative):
         if action != "move":
@@ -712,8 +712,8 @@ class FixtureOperationRegistry:
                     result = engine.apply(_engine_request(context, directory, operation_id, engine_digest))
                 else:
                     if plan["request"].get("person_manifest") is not None:
-                        from library_manager.studio_consolidation import verify_links
-                        verify_links(context, plan["request"]["person_manifest"], plan["request"].get("person_history"))
+                        from library_manager.studio_consolidation import verify_inventories
+                        verify_inventories(context, plan["request"]["person_manifest"], plan["request"].get("person_history"))
                     engine_digest = _verify_engine_preview(plan, _read_json(engine_path))
                     if ledger["descriptor_sha256"] != engine_digest:
                         raise ValueError("Guarded authorization does not match the reviewed preview.")
