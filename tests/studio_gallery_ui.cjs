@@ -308,26 +308,41 @@ async function checkLibraryManagement(browser, width) {
   const {page, errors} = await fixturePage(browser, width, 1);
   const scanRequests = [];
   let run = 0;
+  let cancellationRequested = false;
+  let cancellationFinished = false;
+  const scanPath = '/studio/library-scans';
+  const runningScan = {scan_id:'1',status:'running',progress:{phase:'inventory',files_seen:3}};
+  const cancelledScan = {...runningScan,status:'cancelled',
+    summary:{complete:false,cancelled:true,counts:{potentially_moved:1}}};
+  const completeScan = {scan_id:'2',status:'complete',
+    summary:{complete:true,counts:{unchanged:4,potentially_moved:1,new:1}}};
   const candidate = {index:0,classification:'potentially_moved',root_id:'fixture',relative_path:'new/photo.jpg',
     old_root_id:'fixture',old_relative_path:'old/photo.jpg',file_id:1,reason:'Hash match',evidence:{sha256:'fixture-hash'}};
-  await page.route('**/studio/library-scans**', async route => {
+  await page.route(url => url.origin === base &&
+    (url.pathname === scanPath || url.pathname.startsWith(scanPath + '/')), async route => {
     const request = route.request();
     const url = new URL(request.url());
     assert.equal(url.searchParams.get('profile'),'fixture');
     scanRequests.push({path:url.pathname,method:request.method(),params:Object.fromEntries(url.searchParams),body:request.postDataJSON()});
     let data;
-    if (url.pathname === '/studio/library-scans') {
+    if (url.pathname === scanPath) {
       run += 1;
-      data = {scan_id:String(run),status:run === 1 ? 'running' : 'complete',
-        progress:{phase:'inventory',files_seen:3},summary:{counts:{unchanged:4,potentially_moved:1,new:1}}};
-    } else if (url.pathname.endsWith('/cancel')) {
-      data = {scan_id:'1',status:'cancelled'};
+      data = run === 1 ? runningScan : completeScan;
+    } else if (url.pathname === scanPath + '/1/cancel') {
+      assert.equal(request.method(),'POST');
+      cancellationRequested = true;
+      data = runningScan;
     } else if (url.pathname.endsWith('/results')) {
-      data = {items:[candidate],total:1,offset:0,limit:48};
-    } else if (url.pathname.endsWith('/preview')) {
+      const status = url.pathname === scanPath + '/1/results' ? 'cancelled' : 'complete';
+      if (status === 'cancelled') assert.ok(cancellationFinished);
+      data = {items:[candidate],total:1,offset:0,limit:48,status};
+    } else if (url.pathname === scanPath + '/2/preview') {
       data = {status:'ready',accepted:[{index:0}],blocked:[],preview_digest:'fixture-preview'};
+    } else if (url.pathname === scanPath + '/1') {
+      data = cancellationRequested && cancellationFinished ? cancelledScan : runningScan;
     } else {
-      data = url.pathname.endsWith('/2') ? {scan_id:'2',status:'complete',summary:{counts:{unchanged:4,potentially_moved:1,new:1}}} : {scan_id:'1',status:'running',progress:{phase:'inventory',files_seen:3}};
+      assert.equal(url.pathname,scanPath + '/2');
+      data = completeScan;
     }
     await route.fulfill({json:{ok:true,data}});
   });
@@ -350,8 +365,17 @@ async function checkLibraryManagement(browser, width) {
   await loc('#scan-cancel').waitFor();
   assert.deepEqual(scanRequests[0].body,{root_id:null,folder:'',recursive:true});
   await loc('#scan-cancel').click();
+  await loc('#scan-status-text').filter({hasText:/^Cancellation requested$/}).waitFor();
+  assert.ok(await loc('#scan-cancel').isDisabled());
+  assert.ok(await loc('#scan-full').isDisabled());
+  assert.ok(await loc('#scan-review').isHidden());
+  cancellationFinished = true;
   await loc('#scan-review').waitFor();
+  await loc('#scan-results .scan-result').first().waitFor();
+  assert.equal(await loc('#scan-status-text').innerText(),'Cancelled');
+  assert.ok(await loc('#scan-cancel').isHidden());
   assert.ok(await loc('#scan-preview').isDisabled());
+  assert.equal(await loc('#scan-results input[type=checkbox]').count(),0);
   assert.match(await loc('#scan-coverage').innerText(), /Incomplete scan/);
   await page.keyboard.press('Escape');
   assert.ok(await panel.isHidden());
@@ -410,7 +434,8 @@ async function checkManagedFiles(browser, width) {
     old_root_id:'fixture',old_relative_path:'old/photo-'+id+'.jpg',
     destination_root_id:'fixture-destination',destination_relative_path:'new/photo-'+(i+1)+'.jpg',
     original_filename:'photo-'+id+'.jpg'}));
-  await page.route('**/studio/file-operations**', async route => {
+  await page.route(url => url.origin === base &&
+    (url.pathname === '/studio/file-operations' || url.pathname.startsWith('/studio/file-operations/')), async route => {
     const request = route.request(), url = new URL(request.url()), body = request.postDataJSON();
     assert.equal(url.searchParams.get('profile'),'fixture');
     requests.push({path:url.pathname,method:request.method(),body});
@@ -462,7 +487,7 @@ async function checkManagedFiles(browser, width) {
   assert.equal(await loc('#managed-scope').innerText(),'2 files selected for review');
   assert.ok(await loc('#search-dropdown').isHidden());
   assert.equal(Math.round((await filters.boundingBox()).y),Math.round(position.y));
-  assert.equal(await loc('#managed-root option[value=unavailable]').isDisabled(),true);
+  assert.equal(await loc('#managed-root option[value=unavailable]').evaluate(option => option.disabled),true);
   await loc('#managed-root').selectOption('fixture-destination');
   await loc('#managed-folder').fill('new');
   await loc('#managed-create').check();
