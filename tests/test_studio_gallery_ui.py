@@ -24,7 +24,7 @@ class GalleryDropdownTests(unittest.TestCase):
         if not os.environ.get("STUDIO_TEST_CHROMIUM") or not shutil.which("node"):
             self.skipTest("Set STUDIO_TEST_CHROMIUM and provide Node with playwright-core")
 
-    def run_browser(self, config: Path, scenario: str, extra_env: dict[str, str]):
+    def run_browser(self, config: Path, scenario: str, extra_env: dict[str, str], *, studio_fixture=False):
         with socket.socket() as sock, patch.dict(os.environ, {
             "LIBRARY_MANAGER_CONFIG": str(config),
             "LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE": "1",
@@ -33,7 +33,7 @@ class GalleryDropdownTests(unittest.TestCase):
         }):
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
-            server = uvicorn.Server(uvicorn.Config(create_app(), log_level="error"))
+            server = uvicorn.Server(uvicorn.Config(create_app(studio_fixture=studio_fixture), log_level="error"))
             thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
             thread.start()
             try:
@@ -67,7 +67,7 @@ class GalleryDropdownTests(unittest.TestCase):
             self.run_browser(config, "--live-managed", {
                 "STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS": "1",
                 "STUDIO_FIXTURE_OPERATIONS_ROOT": str(root),
-            })
+            }, studio_fixture=True)
 
     def test_live_managed_files(self):
         self.run_live_managed_files(1)

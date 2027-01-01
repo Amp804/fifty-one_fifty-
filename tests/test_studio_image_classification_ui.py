@@ -24,7 +24,7 @@ class ClassificationBrowserTest(unittest.TestCase):
             with people_fixture_environment(env):
                 migrate('fixture');migrate_associations('fixture');migrate_classification('fixture')
                 with closing(socket.socket()) as sock:
-                    sock.bind(('127.0.0.1',0));port=sock.getsockname()[1];server=uvicorn.Server(uvicorn.Config(create_app(),log_level='error'));thread=threading.Thread(target=server.run,kwargs={'sockets':[sock]},daemon=True);thread.start()
+                    sock.bind(('127.0.0.1',0));port=sock.getsockname()[1];server=uvicorn.Server(uvicorn.Config(create_app(studio_fixture=True),log_level='error'));thread=threading.Thread(target=server.run,kwargs={'sockets':[sock]},daemon=True);thread.start()
                     try:
                         deadline=time.monotonic()+10
                         while not server.started and thread.is_alive() and time.monotonic()<deadline:time.sleep(.025)

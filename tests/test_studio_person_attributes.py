@@ -24,7 +24,7 @@ class PersonAttributeTests(unittest.TestCase):
         self.env = ExitStack()
         self.env.enter_context(people_fixture_environment({'LIBRARY_MANAGER_CONFIG':str(config),'LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE':'1',
             'STUDIO_FIXTURE_OPERATIONS_ROOT':str(self.root),'STUDIO_ENABLE_FIXTURE_PEOPLE':'1','STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS':'0'}))
-        migrate_people('fixture');migrate_classification('fixture');self.client=TestClient(create_app())
+        migrate_people('fixture');migrate_classification('fixture');self.client=TestClient(create_app(studio_fixture=True))
         self.base='/studio/person-attributes';self.people=self.client.get('/studio/people-edit?profile=fixture').json()['data']['items']
         self.person=self.people[0]['person_uuid']
         with closing(sqlite3.connect(self.db)) as conn:
@@ -59,9 +59,9 @@ class PersonAttributeTests(unittest.TestCase):
         self.assertEqual(self.update([{'key':'height','state':'known','value':1.8,'unit':'m'},{'key':'sex','state':'missing'}]).status_code,200)
         self.assertNotIn('sex',self.values());history=self.client.get(self.base+'/people/'+self.person+'/history?profile=fixture').json()['data']['items']
         self.assertEqual(len(history),6);self.assertTrue(any(h['key']=='height' and h['before']['normalized']==177.8 for h in history))
-        self.client.close();self.client=TestClient(create_app());self.assertAlmostEqual(self.values()['height']['normalized'],180)
+        self.client.close();self.client=TestClient(create_app(studio_fixture=True));self.assertAlmostEqual(self.values()['height']['normalized'],180)
         code=('from fastapi.testclient import TestClient; from library_manager.api.app import create_app; '
-              'import json,sys; c=TestClient(create_app()); '
+              'import json,sys; c=TestClient(create_app(studio_fixture=True)); '
               'print(json.dumps(c.get("/studio/person-attributes/people/"+sys.argv[1]+"?profile=fixture").json()["data"]))')
         reopened=json.loads(subprocess.check_output([sys.executable,'-c',code,self.person],text=True,env=os.environ.copy()))
         self.assertAlmostEqual(next(x['normalized'] for x in reopened['items'] if x['key']=='height'),180)

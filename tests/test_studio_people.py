@@ -38,7 +38,7 @@ class FixturePeopleTests(unittest.TestCase):
         self.env.enter_context(people_fixture_environment({'LIBRARY_MANAGER_CONFIG':str(self.config),
             'LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE':'1', 'STUDIO_FIXTURE_OPERATIONS_ROOT':str(self.root),
             'STUDIO_ENABLE_FIXTURE_PEOPLE':'1', 'STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS':'0'}))
-        self.client = TestClient(create_app())
+        self.client = TestClient(create_app(studio_fixture=True))
         self.base = '/studio/people-edit'
 
     def tearDown(self):
@@ -92,7 +92,7 @@ class FixturePeopleTests(unittest.TestCase):
         self.call('DELETE',f'/{key}/aliases/{alias_id}')
         self.assertEqual(self.call('GET','?q=Before')['items'],[])
         self.client.close()
-        self.client = TestClient(create_app())
+        self.client = TestClient(create_app(studio_fixture=True))
         person = self.call('GET','/'+key)
         self.assertEqual(person['display_name'],'Same')
         self.assertEqual(person['aliases'],[])

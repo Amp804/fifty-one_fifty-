@@ -60,7 +60,7 @@ class StructuredSearchTests(unittest.TestCase):
             dict(key='race', state='known', value=['Example C'], source='manual'),
             dict(key='sex', state='known', value=['Example Y'], source='manual'),
             dict(key='height', state='known', value=1.9, unit='m', source='manual')])
-        self.client = TestClient(create_app())
+        self.client = TestClient(create_app(studio_fixture=True))
 
     def tearDown(self):
         self.client.close(); self.env.close(); self.temp.cleanup()
@@ -126,7 +126,7 @@ class StructuredSearchTests(unittest.TestCase):
         self.assertEqual(Search.model_validate(restored.model_dump()), restored)
         self.assertEqual(self.ids(expr), [1])
         # New client restores the serialized contract without an in-memory session.
-        with TestClient(create_app()) as client:
+        with TestClient(create_app(studio_fixture=True)) as client:
             response = client.post('/studio/search/attributes?profile=fixture',json=restored.model_dump())
             self.assertEqual(response.json()['data']['items'], result['items'])
         self.assertEqual(self.path.read_bytes(), before)

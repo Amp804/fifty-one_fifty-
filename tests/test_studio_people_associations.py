@@ -1,9 +1,11 @@
 from __future__ import annotations
 from contextlib import ExitStack, closing
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 from fastapi.testclient import TestClient
 from library_manager.api.app import create_app
@@ -26,7 +28,7 @@ class AssociationTests(unittest.TestCase):
         self.env = ExitStack()
         self.env.enter_context(people_fixture_environment({'LIBRARY_MANAGER_CONFIG':str(config),'LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE':'1',
             'STUDIO_FIXTURE_OPERATIONS_ROOT':str(self.root),'STUDIO_ENABLE_FIXTURE_PEOPLE':'1','STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS':'0'}))
-        self.client=TestClient(create_app())
+        self.client=TestClient(create_app(studio_fixture=True))
         self.base='/studio/people-associations'
         self.call('POST','/studio/people-edit/migrate')
         self.call('POST',self.base+'/migrate')
@@ -50,6 +52,23 @@ class AssociationTests(unittest.TestCase):
         preview=self.preview(selection)
         return self.call('POST',self.base+'/apply',json={'selection':selection,'preview_digest':preview['preview_digest']})
 
+    def test_apply_rechecks_fixture_authorization_after_preview(self):
+        selection = self.selection()
+        body = {'selection': selection, 'preview_digest': self.preview(selection)['preview_digest']}
+        route = self.base + '/apply'
+        before = self.db.read_bytes()
+        with patch.dict(os.environ, {'STUDIO_ENABLE_FIXTURE_PEOPLE': '0'}):
+            response = self.client.post(route, params={'profile': 'fixture'}, json=body)
+            self.assertEqual(response.status_code, 403, response.text)
+        for profile in ('production', 'organization'):
+            with self.subTest(profile=profile):
+                response = self.client.post(route, params={'profile': profile}, json=body)
+                self.assertEqual(response.status_code, 403, response.text)
+        response = self.client.post(route, params={'profile': 'fixture'}, json=body,
+                                    headers={'Origin': 'https://example.com'})
+        self.assertEqual(response.status_code, 403, response.text)
+        self.assertEqual(self.db.read_bytes(), before)
+
     def test_bulk_duplicate_removal_reversal_and_restart(self):
         paths=list((self.root/'synthetic_media').rglob('*.jpg'))
         original={p:p.read_bytes() for p in paths}
@@ -70,7 +89,7 @@ class AssociationTests(unittest.TestCase):
         self.assertEqual(removed['changed_pairs'],4)
         self.assertEqual(self.call('GET',self.base+f'/images/{self.images[3]}/people')['items'],[])
         self.call('POST',self.base+f'/operations/{removed["operation_id"]}/reverse')
-        self.client.close(); self.client=TestClient(create_app())
+        self.client.close(); self.client=TestClient(create_app(studio_fixture=True))
         self.assertEqual(len(self.call('GET',self.base+f'/images/{self.images[3]}/people')['items']),2)
         self.assertEqual(original,{p:p.read_bytes() for p in paths})
         legacy=self.call('GET','/studio/files?person_id=1')

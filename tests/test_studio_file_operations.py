@@ -48,7 +48,7 @@ class ManagedOperationApiTests(unittest.TestCase):
         self.registry = patch.object(studio_file_operations, "operations", FixtureOperationRegistry())
         self.registry.start()
         self.addCleanup(self.registry.stop)
-        self.client = TestClient(create_app())
+        self.client = TestClient(create_app(studio_fixture=True))
         self.addCleanup(self.client.close)
 
     def row(self, fid):
@@ -100,6 +100,22 @@ class ManagedOperationApiTests(unittest.TestCase):
         with patch.dict(os.environ, {"STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS": "0"}):
             self.assertFalse(self.data("GET", "/capabilities")["enabled"])
             self.data("POST", "/preview", request, code=403)
+
+    def test_apply_rechecks_fixture_authorization_after_preview(self):
+        plan = self.preview(file_ids=[5], action="rename", rename_mode="uuid")
+        route = f"/{plan['operation_id']}/apply"
+        body = {"preview_digest": plan["preview_digest"], "acknowledgement": MOVE_ACKNOWLEDGEMENT}
+        before = self.db.read_bytes()
+        source = Path(self.row(5)["path"])
+        source_bytes = source.read_bytes()
+        with patch.dict(os.environ, {"STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS": "0"}):
+            self.data("POST", route, body, code=403)
+        with patch.dict(os.environ, {"STUDIO_FIXTURE_OPERATIONS_ROOT": ""}):
+            self.data("POST", route, body, code=403)
+        response = self.client.post("/studio/file-operations" + route, params={"profile": "production"}, json=body)
+        self.assertEqual(response.status_code, 403, response.text)
+        self.assertEqual(self.db.read_bytes(), before)
+        self.assertEqual(source.read_bytes(), source_bytes)
 
     def test_batch_preview_retains_valid_entries_and_blocks_unknown_file(self):
         plan = self.preview(file_ids=[5, 999999], action="move",

@@ -28,7 +28,7 @@ class PersonAttributesBrowserTest(unittest.TestCase):
                 update_attributes('fixture',person,[{'key':'height','state':'known','value':1.8,'unit':'m','source':'reviewed','evidence':'Synthetic reviewed record'},
                     {'key':'natural_hair_color','state':'known','value':['Line one\r\nLine two','Second'],'source':'reviewed','evidence':'Synthetic reviewed record'}])
                 with closing(socket.socket()) as sock:
-                    sock.bind(('127.0.0.1',0));port=sock.getsockname()[1];server=uvicorn.Server(uvicorn.Config(create_app(),log_level='error'));thread=threading.Thread(target=server.run,kwargs={'sockets':[sock]},daemon=True);thread.start()
+                    sock.bind(('127.0.0.1',0));port=sock.getsockname()[1];server=uvicorn.Server(uvicorn.Config(create_app(studio_fixture=True),log_level='error'));thread=threading.Thread(target=server.run,kwargs={'sockets':[sock]},daemon=True);thread.start()
                     try:
                         deadline=time.monotonic()+10
                         while not server.started and thread.is_alive() and time.monotonic()<deadline:time.sleep(.025)

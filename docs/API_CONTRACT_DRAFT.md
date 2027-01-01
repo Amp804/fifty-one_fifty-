@@ -27,6 +27,8 @@ Cloud agents should normally receive `read` plus `propose`.
 
 The local FastAPI service is the control and policy boundary. Model providers may be local or cloud, but they must use provider adapters and controlled tool contracts. Cloud providers never receive unrestricted SQLite, filesystem, shell, Python, or write access.
 
+The normal service mounts Studio's read-only catalog and search routes. The loopback `python -m library_manager.tools.service --studio-fixture` mode also mounts and documents Studio's fixture operation routes, including file moves and People edits. Each write still requires the fixture profile, its feature-specific enable switch and a verified disposable fixture. The separate Studio organization launcher exposes editing in its own isolated organizational workspace. [Studio fixture API](STUDIO_PEOPLE_FIXTURE_API.md)
+
 Absolute paths and drive letters are operational configuration only. A future SSD relocation must preserve stable IDs, relative paths, embeddings, identities, aliases, exclusions, tags, duplicate relationships, model outputs, captions, datasets, reviews, tombstones, and history.
 
 ## Common Response Envelope

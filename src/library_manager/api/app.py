@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.exception_handlers import request_validation_exception_handler as fastapi_request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -28,11 +28,14 @@ from library_manager.api import (
 from library_manager.api.envelope import envelope
 
 
-def create_app() -> FastAPI:
+def create_app(*, studio_fixture: bool = False) -> FastAPI:
     app = FastAPI(
-        title="Image Library Manager Read-Only Service",
+        title="Image Library Manager Studio Fixture Service" if studio_fixture else "Image Library Manager Read-Only Service",
         version="0.2.0",
-        description="Read-only API over the authoritative SQLite image library.",
+        description=(
+            "Read-only library API with guarded Studio operations for disposable fixtures."
+            if studio_fixture else "Read-only API over the authoritative SQLite image library."
+        ),
     )
 
     @app.exception_handler(RequestValidationError)
@@ -82,6 +85,9 @@ def create_app() -> FastAPI:
     app.include_router(tag_audit.router)
     app.include_router(ingestion.preflight_router)
     app.include_router(studio.router)
+    if studio_fixture:
+        app.include_router(studio.fixture_router)
+        app.include_router(studio.editing_router, dependencies=[Depends(studio.require_fixture_profile)])
     return app
 
 

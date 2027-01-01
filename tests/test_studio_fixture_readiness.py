@@ -24,7 +24,7 @@ class FixtureReadinessTests(unittest.TestCase):
                  'STUDIO_FIXTURE_LAUNCH_ID':'fixture-test-id'}
             with people_fixture_environment(env):
                 migrate('fixture')
-                with TestClient(create_app()) as client:
+                with TestClient(create_app(studio_fixture=True)) as client:
                     response=client.get('/studio/fixture-ready')
                     self.assertEqual(response.status_code,200)
                     self.assertEqual(response.json(),{'fixture':True,'launch_id':'fixture-test-id'})

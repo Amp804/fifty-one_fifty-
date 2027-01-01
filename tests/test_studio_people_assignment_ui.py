@@ -30,7 +30,7 @@ class PeopleAssignmentBrowserTest(unittest.TestCase):
                 migrate_attributes('fixture')
                 with closing(socket.socket()) as sock:
                     sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
-                    server=uvicorn.Server(uvicorn.Config(create_app(),log_level='error'))
+                    server=uvicorn.Server(uvicorn.Config(create_app(studio_fixture=True),log_level='error'))
                     thread=threading.Thread(target=server.run,kwargs={'sockets':[sock]},daemon=True);thread.start()
                     try:
                         deadline=time.monotonic()+10

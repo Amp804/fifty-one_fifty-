@@ -17,7 +17,7 @@ class ClassificationTests(unittest.TestCase):
         self.db=self.root/'studio_demo.sqlite'
         self.env = ExitStack()
         self.env.enter_context(people_fixture_environment({'LIBRARY_MANAGER_CONFIG':str(config),'LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE':'1','STUDIO_FIXTURE_OPERATIONS_ROOT':str(self.root),'STUDIO_ENABLE_FIXTURE_PEOPLE':'1','STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS':'0'}))
-        migrate('fixture');migrate_classification('fixture');self.client=TestClient(create_app())
+        migrate('fixture');migrate_classification('fixture');self.client=TestClient(create_app(studio_fixture=True))
         with closing(sqlite3.connect(self.db)) as conn:self.ids=dict(conn.execute('SELECT file_id,asset_id FROM asset_identities'));self.links=conn.execute('SELECT * FROM file_identity_links').fetchall()
     def tearDown(self):self.client.close();self.env.close();self.temp.cleanup()
     def post(self,ids,kind,profile='fixture'):
@@ -40,7 +40,7 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual({p['identity_id'] for p in people.json()['data']['items']},{1,2})
         self.assertEqual(self.post([self.ids[1]],'sfw','production').status_code,403)
         self.assertEqual(self.client.post('/studio/image-classification/migrate?profile=production').status_code,403)
-        self.client.close();self.client=TestClient(create_app())
+        self.client.close();self.client=TestClient(create_app(studio_fixture=True))
         row=self.client.get('/studio/image-classification/'+self.ids[1]+'?profile=fixture').json()['data']
         self.assertEqual(row['classification'],'nsfw');self.assertEqual(row['provenance'],'manual')
         with closing(sqlite3.connect(self.db)) as conn:
