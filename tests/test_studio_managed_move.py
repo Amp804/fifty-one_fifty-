@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest import TestCase, mock, skipUnless
 
 from tests import test_managed_file_move as fixture
+from library_manager import studio_managed_move as transfer
 from library_manager.file_location import filesystem_io_path
 from library_manager.managed_file_move import MOVE_ACKNOWLEDGEMENT
 from library_manager.studio_managed_move import StudioManagedMoveExecutor, detect_move_sidecars, validate_fixture_marker_roots
@@ -267,13 +268,97 @@ class StudioManagedMoveTests(TestCase):
         preview, request = self.apply_request(executor)
         blocked = executor.apply(request)
         self.assertEqual(blocked["status"], "blocked", blocked)
+        self.assertEqual(blocked["head_checkpoint_type"], "prepared")
+        stage, = self.destination.parent.glob(".studio-move-*.part")
+        receipt, = executor.receipt_root.glob("*.json")
+        original = receipt.read_bytes()
+        identity = json.loads(original)["object"]
+        self.assertEqual(transfer._object_identity(stage.stat()), identity)
+        again = self.resume(self.executor(cross=True), preview, blocked)
+        self.assertEqual(again["failure_classification"], "transfer_stage_and_destination_both_exist", again)
         self.assertEqual(self.source.read_bytes(), b"fixture-image-content")
         self.assertEqual(self.destination.read_bytes(), b"late collision")
+        self.assertEqual(stage.read_bytes(), self.source.read_bytes())
         # Remove the known synthetic competitor and recover the owned stage.
         self.destination.unlink()
         result = self.resume(self.executor(cross=True), preview, blocked)
         self.assertEqual(result["status"], "complete", result)
+        self.assertFalse(stage.exists())
+        self.assertEqual(transfer._object_identity(self.destination.stat()), identity)
+        self.assertEqual(receipt.read_bytes(), original)
+        repeated = self.resume(self.executor(cross=True), preview, blocked)
+        self.assertEqual(repeated["status"], "already_complete", repeated)
         self.assert_preserved()
+
+    @skipUnless(os.name == "nt", "Windows fixture cross-volume protocol")
+    def test_cross_volume_creation_time_drift_on_publish_survives_restart(self):
+        rename = transfer.base._set_file_rename_relative
+        mtime = self.source.stat().st_mtime_ns
+
+        def tunnel(handle, parent, name):
+            rename(handle, parent, name)
+            # Force the NTFS behavior even if the host's tunnel cache is disabled.
+            transfer._set_file_time(handle, mtime - 60_000_000_000, creation=True)
+
+        def interrupt(phase, *_):
+            if phase == "transfer_published":
+                raise OSError("stop before source removal")
+
+        executor = self.executor(cross=True, transfer_hook=interrupt)
+        preview, request = self.apply_request(executor)
+        with mock.patch.object(transfer.base, "_set_file_rename_relative", side_effect=tunnel):
+            blocked = executor.apply(request)
+        self.assertEqual(blocked["status"], "blocked", blocked)
+        self.assertEqual(blocked["head_checkpoint_type"], "prepared")
+        self.assertEqual(self.destination.read_bytes(), self.source.read_bytes())
+        self.assertEqual(self.destination.stat().st_mtime_ns, mtime)
+        receipt, = executor.receipt_root.glob("*.json")
+        self.assertEqual(transfer._object_identity(self.destination.stat()), json.loads(receipt.read_bytes())["object"])
+        result = self.resume(self.executor(cross=True), preview, blocked)
+        self.assertEqual(result["status"], "complete", result)
+        self.assert_preserved()
+
+    @skipUnless(os.name == "nt", "Windows fixture cross-volume protocol")
+    def test_cross_volume_creation_time_drift_without_continuous_lease_blocks(self):
+        rename = transfer.base._set_file_rename_relative
+        changed = self.source.stat().st_mtime_ns - 60_000_000_000
+
+        def interrupted_rename(handle, parent, name):
+            rename(handle, parent, name)
+            transfer._set_file_time(handle, changed, creation=True)
+            raise OSError("lost handle before creation time restoration")
+
+        executor = self.executor(cross=True)
+        preview, request = self.apply_request(executor)
+        with mock.patch.object(transfer.base, "_set_file_rename_relative", side_effect=interrupted_rename):
+            blocked = executor.apply(request)
+        self.assertEqual(blocked["head_checkpoint_type"], "prepared")
+        for _ in range(2):
+            result = self.resume(self.executor(cross=True), preview, blocked)
+            self.assertEqual(result["failure_classification"], "transfer_artifact_unowned", result)
+            self.assertEqual(transfer._object_identity(self.destination.stat())["created_ns"], changed)
+            self.assertEqual(self.source.read_bytes(), b"fixture-image-content")
+            self.assertEqual(self.destination.read_bytes(), self.source.read_bytes())
+
+    @skipUnless(os.name == "nt", "Windows fixture cross-volume protocol")
+    def test_cross_volume_replaced_stage_is_never_rewritten(self):
+        def interrupt(phase, *_):
+            if phase == "transfer_copied":
+                raise OSError("stop before publication")
+
+        executor = self.executor(cross=True, transfer_hook=interrupt)
+        preview, request = self.apply_request(executor)
+        blocked = executor.apply(request)
+        self.assertEqual(blocked["head_checkpoint_type"], "prepared")
+        stage, = self.destination.parent.glob(".studio-move-*.part")
+        replacement = stage.with_name("unowned.part")
+        replacement.write_bytes(b"unrelated partial file")
+        os.replace(replacement, stage)
+        result = self.resume(self.executor(cross=True), preview, blocked)
+        self.assertEqual(result["failure_classification"], "transfer_artifact_unowned", result)
+        self.assertEqual(stage.read_bytes(), b"unrelated partial file")
+        self.assertEqual(self.source.read_bytes(), b"fixture-image-content")
+        self.assertFalse(self.destination.exists())
 
     @skipUnless(os.name == "nt", "Windows fixture cross-volume protocol")
     def test_simulated_cross_volume_changed_published_object_blocks(self):

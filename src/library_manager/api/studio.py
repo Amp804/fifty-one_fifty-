@@ -30,7 +30,7 @@ from .studio_saved_searches import router as saved_search_router
 from .studio_people import router as people_edit_router
 from .studio_people_associations import router as people_association_router
 from .studio_scans import router as library_scan_router
-from .studio_person_preview import router as person_preview_router
+from .studio_person_preview import prepare_router as person_prepare_router, router as person_preview_router
 from .studio_file_operations import router as file_operations_router
 from library_manager import studio_search as search, studio_inference as inference
 from starlette.concurrency import run_in_threadpool
@@ -47,15 +47,29 @@ def local_request(request: Request) -> None:
 
 
 router = APIRouter(prefix='/studio', tags=['studio'], dependencies=[Depends(local_request)])
-router.include_router(image_classification_router)
-router.include_router(person_attributes_router)
-router.include_router(attribute_search_router)
-router.include_router(saved_search_router)
-router.include_router(people_edit_router)
-router.include_router(people_association_router)
 router.include_router(library_scan_router)
 router.include_router(person_preview_router)
-router.include_router(file_operations_router)
+
+editing_router = APIRouter(prefix='/studio', dependencies=[Depends(local_request)])
+editing_router.include_router(image_classification_router)
+editing_router.include_router(person_attributes_router)
+editing_router.include_router(attribute_search_router)
+editing_router.include_router(saved_search_router)
+editing_router.include_router(people_edit_router)
+editing_router.include_router(people_association_router)
+
+fixture_router = APIRouter(prefix='/studio', dependencies=[Depends(local_request)])
+fixture_router.include_router(file_operations_router)
+
+
+def require_fixture_profile(request: Request) -> None:
+    if request.query_params.getlist('profile') != ['fixture']:
+        raise HTTPException(403, 'This Studio service requires the fixture profile.')
+
+
+fixture_router.include_router(person_prepare_router, dependencies=[Depends(require_fixture_profile)])
+
+
 STATIC = Path(__file__).resolve().parents[1] / 'studio_web'
 Profile = Literal['production', 'fixture', 'organization']
 FileID = Annotated[int, Query(ge=1, le=9_223_372_036_854_775_807)]
@@ -102,7 +116,7 @@ def asset(name: Literal['studio.css', 'studio.js', 'studio_drafts.js','studio_se
     return FileResponse(STATIC / name, headers=HEADERS)
 
 
-@router.get('/fixture-ready', include_in_schema=False)
+@fixture_router.get('/fixture-ready', include_in_schema=False)
 def fixture_ready():
     # Only launchers that explicitly enabled the marked disposable fixture can
     # answer this probe. Do not touch any configured production catalog.

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import ExitStack, closing
 import json
 import os
 from pathlib import Path
@@ -14,10 +14,11 @@ from fastapi.testclient import TestClient
 from library_manager.api.app import create_app
 from tools.create_studio_move_fixture import create_move_fixture
 
-AREA = Path(r'G:\Programs\fifty_one_fifty\logs\runs\studio_people_phase1')
+from tests.studio_fixture_paths import PEOPLE_FIXTURE_AREA as AREA, people_fixture_environment
 
 class FixturePeopleTests(unittest.TestCase):
     def setUp(self):
+        AREA.mkdir(exist_ok=True)
         self.temp = tempfile.TemporaryDirectory(dir=AREA)
         self.root = Path(self.temp.name) / 'fixture'
         self.config = create_move_fixture(self.root, 6)
@@ -33,16 +34,16 @@ class FixturePeopleTests(unittest.TestCase):
             conn.execute("UPDATE identity_aliases SET source_root='original' WHERE identity_id=1")
             self.links = conn.execute('SELECT * FROM file_identity_links ORDER BY rowid').fetchall()
             conn.commit()
-        self.env = patch.dict(os.environ, {'LIBRARY_MANAGER_CONFIG':str(self.config),
+        self.env = ExitStack()
+        self.env.enter_context(people_fixture_environment({'LIBRARY_MANAGER_CONFIG':str(self.config),
             'LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE':'1', 'STUDIO_FIXTURE_OPERATIONS_ROOT':str(self.root),
-            'STUDIO_ENABLE_FIXTURE_PEOPLE':'1', 'STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS':'0'})
-        self.env.start()
-        self.client = TestClient(create_app())
+            'STUDIO_ENABLE_FIXTURE_PEOPLE':'1', 'STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS':'0'}))
+        self.client = TestClient(create_app(studio_fixture=True))
         self.base = '/studio/people-edit'
 
     def tearDown(self):
         self.client.close()
-        self.env.stop()
+        self.env.close()
         self.temp.cleanup()
 
     def call(self, method, path='', **kwargs):
@@ -91,7 +92,7 @@ class FixturePeopleTests(unittest.TestCase):
         self.call('DELETE',f'/{key}/aliases/{alias_id}')
         self.assertEqual(self.call('GET','?q=Before')['items'],[])
         self.client.close()
-        self.client = TestClient(create_app())
+        self.client = TestClient(create_app(studio_fixture=True))
         person = self.call('GET','/'+key)
         self.assertEqual(person['display_name'],'Same')
         self.assertEqual(person['aliases'],[])

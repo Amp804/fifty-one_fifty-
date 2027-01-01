@@ -15,6 +15,7 @@ from .envelope import envelope
 from .studio_scans import Profile, run
 
 router = APIRouter(prefix="/person-previews")
+prepare_router = APIRouter(prefix="/person-previews")
 jobs = ScanJobRegistry()
 preparation_lock = Lock()
 Outcome = Literal["registered", "eligible", "deferred", "blocked", "duplicate"]
@@ -79,7 +80,7 @@ def start(body: PreviewBody, profile: Profile):
                                   worker=consolidation.preview_worker(preview)))
 
 
-@router.post("/{scan_id}/prepare")
+@prepare_router.post("/{scan_id}/prepare")
 def prepare(scan_id: str, body: PrepareBody, profile: Profile):
     def action(context):
         job, _ = jobs.selected(scan_id, profile, [])

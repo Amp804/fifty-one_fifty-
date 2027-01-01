@@ -167,21 +167,14 @@ class AssetIdentityBackfillTests(unittest.TestCase):
                         "acknowledgement": BACKFILL_ACKNOWLEDGEMENT,
                     }
                 )
-                calls = {"count": 0}
-                original = asset_identity_module.inspect_file_location_namespace_generation_connection
-
-                def observe(conn: sqlite3.Connection) -> dict[str, object]:
-                    calls["count"] += 1
-                    return original(conn)
-
                 with mock.patch.object(
                     asset_identity_module,
                     "inspect_file_location_namespace_generation_connection",
-                    side_effect=observe,
-                ):
+                    wraps=asset_identity_module.inspect_file_location_namespace_generation_connection,
+                ) as inspect_generation:
                     result = AssetIdentityBackfillExecutor().apply(apply_request)
                 self.assertEqual(result["status"], "complete")
-                observed[batch_size] = calls["count"]
+                observed[batch_size] = inspect_generation.call_count
             finally:
                 case.tearDown()
 

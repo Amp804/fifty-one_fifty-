@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import tempfile
 from uuid import UUID, uuid4
 
 from library_manager.studio_file_operations import fixture_context, FixtureOperationsUnavailable
@@ -20,7 +21,7 @@ from library_manager.managed_file_move import _safe_root
 ENABLE = 'STUDIO_ENABLE_FIXTURE_PEOPLE'
 # The portable launcher designates its own disposable area; the owner default remains supported.
 FIXTURE_AREA = Path(os.environ.get('STUDIO_PEOPLE_FIXTURE_AREA') or
-                    r'G:\Programs\fifty_one_fifty\logs\runs\studio_people_phase1')
+                    (Path(tempfile.gettempdir()) / 'studio_people_phase1'))
 
 
 def checked_context(profile, **kwargs):

@@ -5,6 +5,7 @@ This is an experimental, localhost-only backend. It updates the existing
 file associations remain unchanged. `person_uuid` is the public identifier.
 It does not enable any production mutation or migrate production.
 
+Start the loopback service with `--studio-fixture` to register these routes.
 The writer requires all of the following on every request: `profile=fixture`,
 `STUDIO_ENABLE_FIXTURE_PEOPLE=1`, and a marked Studio file-operation fixture
 whose root is a child of `G:\Programs\fifty_one_fifty\logs\runs\studio_people_phase1`.
@@ -25,7 +26,7 @@ $run = 'G:\Programs\fifty_one_fifty\logs\runs\studio_people_phase1\people_api_de
 $env:LIBRARY_MANAGER_CONFIG = Join-Path $run 'demo_config.json'
 $env:STUDIO_FIXTURE_OPERATIONS_ROOT = $run
 $env:STUDIO_ENABLE_FIXTURE_PEOPLE = '1'
-& 'G:\Programs\fifty_one_fifty\venvs\core\Scripts\python.exe' -m library_manager.tools.service --host 127.0.0.1 --port 8000
+& 'G:\Programs\fifty_one_fifty\venvs\core\Scripts\python.exe' -m library_manager.tools.service --studio-fixture --host 127.0.0.1 --port 8000
 ```
 
 First `POST /studio/people-edit/migrate?profile=fixture`. Migration is explicit,

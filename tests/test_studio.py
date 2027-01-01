@@ -17,13 +17,14 @@ from library_manager.api.app import create_app
 from library_manager.config import load_config
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.studio import StudioRepository, StudioUnavailable
+from tests.studio_fixture_paths import STUDIO_TEMP_ROOT
 from tools.create_studio_demo import create_demo
 
 
 class StudioTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.temp=tempfile.TemporaryDirectory()
+        cls.temp=tempfile.TemporaryDirectory(dir=STUDIO_TEMP_ROOT)
         cls.output=Path(cls.temp.name)/'demo'
         cls.config_path=create_demo(cls.output,58)
         cls.config=load_config(cls.config_path)
@@ -179,7 +180,7 @@ class StudioTests(unittest.TestCase):
     def test_relocation_uses_config_not_stored_absolute_path(self):
         # A new root configuration points to a different current copy. No catalog
         # rewrite or competing ID is needed to resolve its media.
-        with tempfile.TemporaryDirectory() as relocated:
+        with tempfile.TemporaryDirectory(dir=STUDIO_TEMP_ROOT) as relocated:
             root=Path(relocated); (root/'set_1').mkdir()
             source=self.output/'synthetic_media'/'set_1'/'demo_landscape_001.jpg'
             (root/'set_1'/source.name).write_bytes(source.read_bytes())

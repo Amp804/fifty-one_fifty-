@@ -6,7 +6,7 @@ import threading
 
 import uvicorn
 
-from library_manager.api.app import app
+from library_manager.api.app import app, create_app
 
 
 def _watch_fixture_launcher() -> None:
@@ -39,13 +39,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--log-level", default="info")
+    parser.add_argument("--studio-fixture", action="store_true", help="Mount guarded Studio fixture routes.")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.studio_fixture and args.host not in {"127.0.0.1", "localhost", "::1"}:
+        raise SystemExit("The Studio fixture service requires a loopback host.")
     _watch_fixture_launcher()
-    uvicorn.run(app, host=args.host, port=args.port, reload=False, log_level=args.log_level)
+    service = create_app(studio_fixture=True) if args.studio_fixture else app
+    uvicorn.run(service, host=args.host, port=args.port, reload=False, log_level=args.log_level)
     return 0
 
 

@@ -159,13 +159,22 @@ function renderPerson(row) {
   const fallback=element('div',name==='Unnamed person'?'?':name.slice(0,1).toUpperCase(),'initial');
   if(row.representative_file_id){const img=element('img');img.src=media(row.representative_file_id,256,row.use_face_crop);img.alt='';img.loading='lazy';fallback.hidden=true;imageError(img,fallback);portrait.append(img);}
   portrait.append(fallback);card.append(portrait,element('h3',name),element('p',`${row.photo_count} confirmed photo${row.photo_count===1?'':'s'}`));
-  if(StudioPeopleEditor.available()&&row.person_uuid){
-    const edit=()=>StudioPeopleEditor.open(row.person_uuid);
-    portrait.title='Right-click for profile actions';portrait.classList.add('has-person-actions');
+  if((profile==='fixture'||profile==='organization')&&row.person_uuid){
+    const status=element('p',undefined,'person-edit-status');
+    status.setAttribute('role','status');status.setAttribute('aria-live','polite');
+    const readiness=StudioPeopleEditor.status();
+    status.textContent=readiness==='loading'?'Profile editing is loading…':readiness==='unavailable'?'Profile editing is unavailable.':'';
+    status.hidden=readiness==='ready';
+    const edit=()=>{
+      if(StudioPeopleEditor.status()==='ready')StudioPeopleEditor.open(row.person_uuid);
+      else {status.textContent=StudioPeopleEditor.status()==='loading'?'Profile editing is loading…':'Profile editing is unavailable.';status.hidden=false;}
+    };
+    portrait.title='Right-click for profile actions';
+    if(readiness==='ready')portrait.classList.add('has-person-actions');
     portrait.oncontextmenu=e=>{e.preventDefault();edit();};
     portrait.onkeydown=e=>{if(e.key==='ContextMenu'||(e.shiftKey&&e.key==='F10')){e.preventDefault();edit();}};
     const menu=element('details',undefined,'person-actions'),summary=element('summary','⋯');summary.setAttribute('aria-label',`Actions for ${name}`);
-    const button=element('button','Edit profile');button.type='button';button.onclick=()=>{menu.open=false;summary.focus();edit();};menu.append(summary,button);card.append(menu);
+    const button=element('button','Edit profile');button.type='button';button.onclick=()=>{menu.open=false;summary.focus();edit();};menu.append(summary,button);card.append(menu,status);
   }
   return card;
 }

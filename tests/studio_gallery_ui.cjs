@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
 const { chromium } = require('playwright-core');
 const base = process.argv[2];
 
@@ -152,9 +153,16 @@ async function checkGallery(browser, width, scale) {
   assert.match(uuid, /^[0-9a-f-]{36}$/i);
   async function screenshot(name) {
     if (width === 1280 && process.env.STUDIO_TEST_SCREENSHOTS) {
-      await page.waitForFunction(() => [...document.querySelectorAll('#grid img')]
-        .filter(img => img.getBoundingClientRect().top < innerHeight && img.getBoundingClientRect().bottom > 0)
-        .every(img => img.complete && img.naturalWidth > 0));
+      const deadline = performance.now() + 5000;
+      const images = loc('#grid img');
+      while (true) {
+        const loaded = await images.evaluateAll(nodes => nodes
+          .filter(img => img.getBoundingClientRect().top < innerHeight && img.getBoundingClientRect().bottom > 0)
+          .every(img => img.complete && img.naturalWidth > 0));
+        if (loaded) break;
+        assert.ok(performance.now() < deadline, 'Visible gallery images did not load before the screenshot');
+        await delay(16);
+      }
       await page.screenshot({path: path.join(process.env.STUDIO_TEST_SCREENSHOTS, name), animations:'disabled'});
     }
   }
@@ -337,7 +345,7 @@ async function checkReferenceSearch(browser, entry) {
     assert.ok(await focused(action), 'Tab reaches Use as reference');
     await page.keyboard.press('Enter');
     await inspector.waitFor({state: 'hidden'});
-    await page.waitForFunction(() => document.activeElement?.id === 'search-mode');
+    await loc('#search-mode:focus').waitFor({state:'attached'});
   } else if (entry === 'uuid') {
     await loc('#filter-toggle').click();
     await loc('#ref-lookup').fill(uuid);
@@ -394,10 +402,10 @@ async function checkLiveScan(browser) {
   assert.equal(response.status(), 200);
   const {data} = await response.json();
   assert.ok(data.scan_id);
-  await page.waitForFunction(() => ['Complete','Partial','Failed'].includes(document.querySelector('#scan-status-text').textContent), undefined, {timeout:15000});
+  await page.locator('#scan-status-text').filter({hasText:/^(Complete|Partial|Failed)$/}).waitFor({state:'attached', timeout:15000});
   assert.notEqual(await page.locator('#scan-status-text').innerText(),'Failed');
   await page.locator('#scan-review').waitFor();
-  await page.waitForFunction(() => document.querySelector('#scan-page').textContent.length > 0);
+  await page.locator('#scan-page').filter({hasText:/./s}).waitFor({state:'attached'});
   assert.equal(await page.locator('#scan-status-scope').innerText(),'All configured roots');
   await page.locator('#scan-classification').selectOption('new');
   await page.getByText('demo / scan-new.png',{exact:true}).waitFor();
@@ -411,26 +419,41 @@ async function checkLibraryManagement(browser, width) {
   const {page, errors} = await fixturePage(browser, width, 1);
   const scanRequests = [];
   let run = 0;
+  let cancellationRequested = false;
+  let cancellationFinished = false;
+  const scanPath = '/studio/library-scans';
+  const runningScan = {scan_id:'1',status:'running',progress:{phase:'inventory',files_seen:3}};
+  const cancelledScan = {...runningScan,status:'cancelled',
+    summary:{complete:false,cancelled:true,counts:{potentially_moved:1}}};
+  const completeScan = {scan_id:'2',status:'complete',
+    summary:{complete:true,counts:{unchanged:4,potentially_moved:1,new:1}}};
   const candidate = {index:0,classification:'potentially_moved',root_id:'fixture',relative_path:'new/photo.jpg',
     old_root_id:'fixture',old_relative_path:'old/photo.jpg',file_id:1,reason:'Hash match',evidence:{sha256:'fixture-hash'}};
-  await page.route('**/studio/library-scans**', async route => {
+  await page.route(url => url.origin === base &&
+    (url.pathname === scanPath || url.pathname.startsWith(scanPath + '/')), async route => {
     const request = route.request();
     const url = new URL(request.url());
     assert.equal(url.searchParams.get('profile'),'fixture');
     scanRequests.push({path:url.pathname,method:request.method(),params:Object.fromEntries(url.searchParams),body:request.postDataJSON()});
     let data;
-    if (url.pathname === '/studio/library-scans') {
+    if (url.pathname === scanPath) {
       run += 1;
-      data = {scan_id:String(run),status:run === 1 ? 'running' : 'complete',
-        progress:{phase:'inventory',files_seen:3},summary:{counts:{unchanged:4,potentially_moved:1,new:1}}};
-    } else if (url.pathname.endsWith('/cancel')) {
-      data = {scan_id:'1',status:'cancelled'};
+      data = run === 1 ? runningScan : completeScan;
+    } else if (url.pathname === scanPath + '/1/cancel') {
+      assert.equal(request.method(),'POST');
+      cancellationRequested = true;
+      data = runningScan;
     } else if (url.pathname.endsWith('/results')) {
-      data = {items:[candidate],total:1,offset:0,limit:48};
-    } else if (url.pathname.endsWith('/preview')) {
+      const status = url.pathname === scanPath + '/1/results' ? 'cancelled' : 'complete';
+      if (status === 'cancelled') assert.ok(cancellationFinished);
+      data = {items:[candidate],total:1,offset:0,limit:48,status};
+    } else if (url.pathname === scanPath + '/2/preview') {
       data = {status:'ready',accepted:[{index:0}],blocked:[],preview_digest:'fixture-preview'};
+    } else if (url.pathname === scanPath + '/1') {
+      data = cancellationRequested && cancellationFinished ? cancelledScan : runningScan;
     } else {
-      data = url.pathname.endsWith('/2') ? {scan_id:'2',status:'complete',summary:{counts:{unchanged:4,potentially_moved:1,new:1}}} : {scan_id:'1',status:'running',progress:{phase:'inventory',files_seen:3}};
+      assert.equal(url.pathname,scanPath + '/2');
+      data = completeScan;
     }
     await route.fulfill({json:{ok:true,data}});
   });
@@ -453,8 +476,17 @@ async function checkLibraryManagement(browser, width) {
   await loc('#scan-cancel').waitFor();
   assert.deepEqual(scanRequests[0].body,{root_id:null,folder:'',recursive:true});
   await loc('#scan-cancel').click();
+  await loc('#scan-status-text').filter({hasText:/^Cancellation requested$/}).waitFor();
+  assert.ok(await loc('#scan-cancel').isDisabled());
+  assert.ok(await loc('#scan-full').isDisabled());
+  assert.ok(await loc('#scan-review').isHidden());
+  cancellationFinished = true;
   await loc('#scan-review').waitFor();
+  await loc('#scan-results .scan-result').first().waitFor();
+  assert.equal(await loc('#scan-status-text').innerText(),'Cancelled');
+  assert.ok(await loc('#scan-cancel').isHidden());
   assert.ok(await loc('#scan-preview').isDisabled());
+  assert.equal(await loc('#scan-results input[type=checkbox]').count(),0);
   assert.match(await loc('#scan-coverage').innerText(), /Incomplete scan/);
   await page.keyboard.press('Escape');
   assert.ok(await panel.isHidden());
@@ -513,7 +545,8 @@ async function checkManagedFiles(browser, width) {
     old_root_id:'fixture',old_relative_path:'old/photo-'+id+'.jpg',
     destination_root_id:'fixture-destination',destination_relative_path:'new/photo-'+(i+1)+'.jpg',
     original_filename:'photo-'+id+'.jpg'}));
-  await page.route('**/studio/file-operations**', async route => {
+  await page.route(url => url.origin === base &&
+    (url.pathname === '/studio/file-operations' || url.pathname.startsWith('/studio/file-operations/')), async route => {
     const request = route.request(), url = new URL(request.url()), body = request.postDataJSON();
     assert.equal(url.searchParams.get('profile'),'fixture');
     requests.push({path:url.pathname,method:request.method(),body});
@@ -610,8 +643,8 @@ async function checkManagedFiles(browser, width) {
   assert.match(await loc('#managed-preview-output').innerText(),/new\/photo-1.jpg/);
   await loc('#managed-confirm').check();
   await loc('#managed-resume').click();
-  await page.waitForFunction(() => document.querySelector('#managed-status-name').textContent === 'Complete');
-  await page.waitForFunction(() => document.querySelector('#grid').getAttribute('aria-busy') === 'false');
+  await loc('#managed-status-name').filter({hasText:/^Complete$/}).waitFor({state:'attached'});
+  await page.locator('#grid[aria-busy="false"]').waitFor({state:'attached'});
   await loc('#close-library-management').click();
   await loc('#grid .photo-open').first().click();
   await loc('#inspector-content [data-managed-control]').first().waitFor();
@@ -650,7 +683,7 @@ async function checkLiveManagedFiles(browser) {
   await page.goto(base+'/studio?profile=fixture');
   await loc('#grid[aria-busy=false] .photo-card[data-file-id]').first().waitFor();
   const capabilities = await request('file-operations/capabilities');
-  assert.equal(capabilities.enabled,true);
+  assert.equal(capabilities.enabled, true, capabilities.reason);
   const cards = loc('#grid .photo-card[data-file-id]');
   const selected = await cards.evaluateAll(nodes => nodes.slice(0,2).map(node => Number(node.dataset.fileId)));
   const before = await Promise.all(selected.map(id=>request('files/'+id)));
@@ -674,14 +707,15 @@ async function checkLiveManagedFiles(browser) {
   await loc('#managed-confirm').check();
   await loc('#managed-apply').click();
   try {
-    await page.waitForFunction(() => ['Complete','Blocked','Paused','Indeterminate'].includes(document.querySelector('#managed-status-name').textContent),null,{timeout:30000});
+    await loc('#managed-status-name').filter({hasText:/^(Complete|Blocked|Paused|Indeterminate)$/})
+      .waitFor({state:'attached', timeout:30000});
     assert.equal(await loc('#managed-status-name').innerText(),'Complete');
   } catch(error) {
     console.error('Managed fixture status',await loc('#managed-status').innerText(),await loc('#managed-message').innerText());
     console.error('Managed fixture saved operations',JSON.stringify(await request('file-operations')));
     throw error;
   }
-  await page.waitForFunction(() => document.querySelector('#grid').getAttribute('aria-busy')==='false');
+  await page.locator('#grid[aria-busy="false"]').waitFor({state:'attached'});
   await loc('#close-library-management').click();
   assert.equal(await loc('#selection-count').innerText(),'2 selected');
   const moved = await Promise.all(selected.map(id=>request('files/'+id)));
@@ -705,14 +739,15 @@ async function checkLiveManagedFiles(browser) {
   await loc('#managed-confirm').check();
   await loc('#managed-apply').click();
   try {
-    await page.waitForFunction(() => ['Complete','Blocked','Paused','Indeterminate'].includes(document.querySelector('#managed-status-name').textContent),null,{timeout:30000});
+    await loc('#managed-status-name').filter({hasText:/^(Complete|Blocked|Paused|Indeterminate)$/})
+      .waitFor({state:'attached', timeout:30000});
     assert.equal(await loc('#managed-status-name').innerText(),'Complete');
   } catch(error) {
     console.error('Managed fixture status',await loc('#managed-status').innerText(),await loc('#managed-message').innerText());
     console.error('Managed fixture saved operations',JSON.stringify(await request('file-operations')));
     throw error;
   }
-  await page.waitForFunction(() => document.querySelector('#grid').getAttribute('aria-busy')==='false');
+  await page.locator('#grid[aria-busy="false"]').waitFor({state:'attached'});
   await loc('#close-library-management').click();
   const renamed = await request('files/'+selected[0]);
   assert.equal(renamed.asset_id,before[0].asset_id);

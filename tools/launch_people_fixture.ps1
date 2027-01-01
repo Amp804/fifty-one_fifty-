@@ -1,4 +1,4 @@
-param([int]$Port = 8000, [string]$Python = 'G:\Programs\fifty_one_fifty\venvs\core\Scripts\python.exe', [string]$RunRoot = 'G:\Programs\fifty_one_fifty\logs\runs\studio_people_phase1', [switch]$NoBrowser, [switch]$PrepareOnly)
+param([int]$Port = 8000, [string]$Python = 'G:\Programs\fifty_one_fifty\venvs\core\Scripts\python.exe', [string]$RunRoot = (Join-Path ([System.IO.Path]::GetTempPath()) ('studio_people_phase1_' + [guid]::NewGuid().ToString('N'))), [switch]$NoBrowser, [switch]$PrepareOnly)
 $ErrorActionPreference = 'Stop'
 $repoPath = Split-Path -Parent $PSScriptRoot
 $runRoot = $RunRoot
@@ -69,7 +69,7 @@ $stderr = Join-Path $runRoot "launcher-$runId.err.log"
 $url = "http://127.0.0.1:$Port/studio?profile=fixture"
 $process = $null
 try {
-    $process = Start-Process -FilePath $Python -ArgumentList @('-m','library_manager.tools.service','--host','127.0.0.1','--port',"$Port") -WindowStyle Hidden -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+    $process = Start-Process -FilePath $Python -ArgumentList @('-m','library_manager.tools.service','--studio-fixture','--host','127.0.0.1','--port',"$Port") -WindowStyle Hidden -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
     $deadline = [DateTime]::UtcNow.AddSeconds(30)
     $ready = $false
     while ([DateTime]::UtcNow -lt $deadline) {

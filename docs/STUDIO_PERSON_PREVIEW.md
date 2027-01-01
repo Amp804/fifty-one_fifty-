@@ -39,7 +39,7 @@ Every newly confirmed move takes its own verified snapshot of the current catalo
 
 Registration commits per source folder. If a later folder fails, previously committed registrations remain available. Refresh the preview to continue. If the service stops after a move begins, reopen the saved operation and resume that operation using its existing checkpoint. Never start another move to recover a partial one.
 
-For testing, run `python -m tools.create_studio_person_fixture --output <new-empty-fixture-path>` from the repository root with the core environment and `src` on the Python import path. Use the generated configuration as `LIBRARY_MANAGER_CONFIG`, the fixture directory as `STUDIO_FIXTURE_OPERATIONS_ROOT` and `STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS=1`. No fixture flag grants access to a production catalog.
+For testing, run `python -m tools.create_studio_person_fixture --output <new-empty-fixture-path>` from the repository root with the core environment and `src` on the Python import path. Use the generated configuration as `LIBRARY_MANAGER_CONFIG`, the fixture directory as `STUDIO_FIXTURE_OPERATIONS_ROOT` and `STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS=1`. Start the loopback service with `python -m library_manager.tools.service --studio-fixture` to expose preparation. No fixture flag grants access to a production catalog.
 
 The loopback action `POST /studio/person-previews/{scan_id}/prepare?profile=fixture` requires the exact selection, preview digest and registration acknowledgement. It returns the saved operation ID for the existing managed file API. Previewing alone never creates an operation, backup or catalog record.
 

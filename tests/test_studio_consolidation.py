@@ -39,7 +39,7 @@ class ConsolidationTests(unittest.TestCase):
         self.enterContext(patch.object(previews, "jobs", ScanJobRegistry()))
         self.enterContext(patch("library_manager.studio_person_preview._metadata_read",
                                 lambda paths: {p: {"status": "absent"} for p in paths}))
-        self.client = self.enterContext(TestClient(create_app()))
+        self.client = self.enterContext(TestClient(create_app(studio_fixture=True)))
         self.selection = {"label": "Sample", "in_place": False, "recursive": True,
                           "sources": [{"root_id": "demo", "folder": "set_1"}],
                           "destination": {"root_id": "demo_destination", "folder": "people/example"}}
