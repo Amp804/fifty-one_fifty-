@@ -11,9 +11,10 @@ from library_manager.api.app import create_app
 from library_manager.studio_people import migrate
 from library_manager.studio_image_classification import migrate as migrate_classification
 from tools.create_studio_move_fixture import create_move_fixture
-AREA=Path(r'G:\Programs\fifty_one_fifty\logs\runs\studio_people_phase1')
+AREA = Path(tempfile.gettempdir()).resolve(strict=True) / 'studio_people_phase1'
 class ClassificationTests(unittest.TestCase):
     def setUp(self):
+        AREA.mkdir(exist_ok=True)
         self.temp=tempfile.TemporaryDirectory(dir=AREA);self.root=Path(self.temp.name)/'fixture';config=create_move_fixture(self.root,6)
         self.db=self.root/'studio_demo.sqlite';self.env=patch.dict(os.environ,{'LIBRARY_MANAGER_CONFIG':str(config),'LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE':'1','STUDIO_FIXTURE_OPERATIONS_ROOT':str(self.root),'STUDIO_ENABLE_FIXTURE_PEOPLE':'1','STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS':'0'});self.env.start()
         migrate('fixture');migrate_classification('fixture');self.client=TestClient(create_app())

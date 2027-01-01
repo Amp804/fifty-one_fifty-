@@ -13,9 +13,10 @@ from library_manager.asset_identity import insert_asset_identity
 from library_manager.studio_people_associations import inspect
 from tools.create_studio_move_fixture import create_move_fixture
 
-AREA=Path(r'G:\Programs\fifty_one_fifty\logs\runs\studio_people_phase1')
+AREA = Path(tempfile.gettempdir()).resolve(strict=True) / 'studio_people_phase1'
 class AssociationTests(unittest.TestCase):
     def setUp(self):
+        AREA.mkdir(exist_ok=True)
         self.temp=tempfile.TemporaryDirectory(dir=AREA)
         self.root=Path(self.temp.name)/'fixture'
         config=create_move_fixture(self.root,6)

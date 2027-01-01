@@ -11,6 +11,7 @@ const {chromium} = require('playwright-core');
     await page.locator('[data-view="people"]').click();
     await page.locator('#people-create').waitFor({state:'visible'});
     await page.locator('#people-create').click();
+    await page.waitForFunction(() => !document.querySelector('#people-editor-form').inert);
     await page.locator('#people-name').fill('Fixture Editor Person');
     await page.locator('#people-notes').fill('Saved in the fixture');
     await page.locator('#people-favorite').check();

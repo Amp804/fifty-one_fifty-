@@ -11,14 +11,16 @@ from unittest.mock import patch
 import uvicorn
 from library_manager.api.app import create_app
 from library_manager.studio_people import migrate
+from library_manager.studio_person_attributes import migrate as migrate_attributes
 from tools.create_studio_move_fixture import create_move_fixture
 
-AREA=Path(r'G:\Programs\fifty_one_fifty\logs\runs\studio_people_phase1')
+AREA = Path(tempfile.gettempdir()).resolve(strict=True) / 'studio_people_phase1'
 
 class PeopleEditorBrowserTest(unittest.TestCase):
     def test_editor_persists_after_reload(self):
         if not os.environ.get('STUDIO_TEST_CHROMIUM'):
             self.skipTest('Set STUDIO_TEST_CHROMIUM and NODE_PATH for playwright-core')
+        AREA.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=AREA) as temp:
             fixture=Path(temp)/'fixture'
             config=create_move_fixture(fixture,6)
@@ -27,6 +29,7 @@ class PeopleEditorBrowserTest(unittest.TestCase):
                  'STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS':'0','HF_HUB_OFFLINE':'1'}
             with patch.dict(os.environ,env):
                 migrate('fixture')
+                migrate_attributes('fixture')
                 with closing(socket.socket()) as sock:
                     sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]
                     server=uvicorn.Server(uvicorn.Config(create_app(),log_level='error'))

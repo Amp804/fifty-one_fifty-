@@ -18,7 +18,7 @@ from library_manager.structured_attribute_search import Search, compile_person, 
 from library_manager.db.readonly import ReadOnlySQLite
 from tools.create_studio_move_fixture import create_move_fixture
 
-AREA = Path(r'G:\Programs\fifty_one_fifty\logs\runs\studio_people_phase1')
+AREA = Path(tempfile.gettempdir()).resolve(strict=True) / 'studio_people_phase1'
 
 
 def predicate(field, op, *values, unit=None):
@@ -31,6 +31,7 @@ def group(op, *children):
 
 class StructuredSearchTests(unittest.TestCase):
     def setUp(self):
+        AREA.mkdir(exist_ok=True)
         self.temp = tempfile.TemporaryDirectory(dir=AREA)
         self.root = Path(self.temp.name) / 'fixture'
         config = create_move_fixture(self.root, 120 if self._testMethodName == 'test_scalable_indexed_predicates' else 6)
@@ -212,7 +213,7 @@ class StructuredSearchTests(unittest.TestCase):
                     self.assertEqual(len(result['items']),limit)
                 counts[f'{target}_{limit}']=len(calls)
             self.assertLessEqual(counts[f'{target}_60']-counts[f'{target}_1'],5,counts)
-        (AREA/'structured-search-query-plan.json').write_text(json.dumps({'people':plan,'numeric':number_plan,'gallery':gallery_plan,'query_counts':counts},indent=2))
+        (Path(self.temp.name)/'structured-search-query-plan.json').write_text(json.dumps({'people':plan,'numeric':number_plan,'gallery':gallery_plan,'query_counts':counts},indent=2))
 
 
 if __name__ == '__main__':

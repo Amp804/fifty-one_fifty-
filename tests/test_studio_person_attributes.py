@@ -13,11 +13,13 @@ from fastapi.testclient import TestClient
 from library_manager.api.app import create_app
 from library_manager.studio_people import migrate as migrate_people
 from library_manager.studio_image_classification import migrate as migrate_classification
+from library_manager.studio_saved_searches import migrate as migrate_saved_searches
 from tools.create_studio_move_fixture import create_move_fixture
 
-AREA=Path(r'G:\Programs\fifty_one_fifty\logs\runs\studio_people_phase1')
+AREA = Path(tempfile.gettempdir()).resolve(strict=True) / 'studio_people_phase1'
 class PersonAttributeTests(unittest.TestCase):
     def setUp(self):
+        AREA.mkdir(exist_ok=True)
         self.temp=tempfile.TemporaryDirectory(dir=AREA);self.root=Path(self.temp.name)/'fixture'
         config=create_move_fixture(self.root,6);self.db=self.root/'studio_demo.sqlite'
         self.env=patch.dict(os.environ,{'LIBRARY_MANAGER_CONFIG':str(config),'LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE':'1',
@@ -34,6 +36,7 @@ class PersonAttributeTests(unittest.TestCase):
             self.links=conn.execute('SELECT * FROM file_identity_links ORDER BY rowid').fetchall()
             self.classifications=conn.execute('SELECT * FROM studio_image_classifications ORDER BY file_id').fetchall()
         self.assertEqual(self.client.post(self.base+'/migrate?profile=fixture').status_code,200)
+        migrate_saved_searches('fixture')
     def tearDown(self):self.client.close();self.env.stop();self.temp.cleanup()
     def update(self,changes,profile='fixture',person=None):
         return self.client.put(self.base+'/people/'+(person or self.person)+'?profile='+profile,json={'changes':changes})

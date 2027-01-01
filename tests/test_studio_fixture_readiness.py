@@ -12,10 +12,11 @@ from library_manager.api.app import create_app
 from library_manager.studio_people import migrate
 from tools.create_studio_move_fixture import create_move_fixture
 
-AREA=Path(r'G:\Programs\fifty_one_fifty\logs\runs\studio_people_phase1')
+AREA = Path(tempfile.gettempdir()).resolve(strict=True) / 'studio_people_phase1'
 
 class FixtureReadinessTests(unittest.TestCase):
     def test_probe_requires_marked_enabled_fixture_and_launch_id(self):
+        AREA.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=AREA) as temp:
             root=Path(temp)/'fixture';config=create_move_fixture(root,6)
             env={'LIBRARY_MANAGER_CONFIG':str(config),'LIBRARY_MANAGER_SKIP_PRODUCTION_PROBE':'1',

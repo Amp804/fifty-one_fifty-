@@ -1,4 +1,4 @@
-param([int]$Port = 8000, [string]$Python = 'G:\Programs\fifty_one_fifty\venvs\core\Scripts\python.exe', [string]$RunRoot = 'G:\Programs\fifty_one_fifty\logs\runs\studio_people_phase1', [switch]$NoBrowser, [switch]$PrepareOnly)
+param([int]$Port = 8000, [string]$Python = 'G:\Programs\fifty_one_fifty\venvs\core\Scripts\python.exe', [string]$RunRoot = (Join-Path ([System.IO.Path]::GetTempPath()) ('studio_people_phase1_' + [guid]::NewGuid().ToString('N'))), [switch]$NoBrowser, [switch]$PrepareOnly)
 $ErrorActionPreference = 'Stop'
 $repoPath = Split-Path -Parent $PSScriptRoot
 $runRoot = $RunRoot
