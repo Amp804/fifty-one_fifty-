@@ -55,10 +55,14 @@ class GalleryDropdownTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(dir=STUDIO_TEMP_ROOT) as temp:
             root = Path(temp) / "person"
-            self.run_browser(create_person_fixture(root), "--person-consolidation", {
-                "STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS": "1",
-                "STUDIO_FIXTURE_OPERATIONS_ROOT": str(root),
-            }, studio_fixture=True)
+            # Keep this synthetic move scenario independent of a host ExifTool install.
+            with patch("library_manager.studio_person_preview._metadata_read",
+                       side_effect=lambda paths: {p: {"status": "absent"} for p in paths}) as metadata_read:
+                self.run_browser(create_person_fixture(root), "--person-consolidation", {
+                    "STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS": "1",
+                    "STUDIO_FIXTURE_OPERATIONS_ROOT": str(root),
+                }, studio_fixture=True)
+            metadata_read.assert_called()
             self.assertTrue((root / "destination_media" / "people" / "example" / "new.jpg").is_file())
             self.assertTrue((root / "synthetic_media" / "set_1" / "hold.mp4").is_file())
 
