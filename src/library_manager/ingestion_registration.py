@@ -546,8 +546,10 @@ class ControlledFileRegistrationService:
                 self.db, operation_id=operation_id, source_job_id=normalized.source_history_job_id,
                 root_id=root.root_id if root else None, root_name=resolved_root_name,
                 rows=retained_rows, proposed=proposed_rows, compute_hashes=normalized.compute_hashes,
+                deadline=monotonic() + max(0.0, apply_deadline - self._clock()),
+                check_deadline=lambda: self._assert_apply_deadline(apply_deadline, "source_history"),
             )
-        except QueryTimeoutError:
+        except (QueryTimeoutError, RegistrationDeadlineExceededError):
             return self._early_blocked_result(
                 request=normalized, operation_id=operation_id, started=started,
                 failure_code="registration_deadline_exceeded", failure_stage="source_history",

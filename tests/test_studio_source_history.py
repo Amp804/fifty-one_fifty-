@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from library_manager.db.readonly import ReadOnlySQLite
 from library_manager.source_history import SourceItem, bind_registered_item, capture, install_fixture_schema
-from library_manager.source_registration import SourceHistoryConflict, _reject_pending_targets
+from library_manager.source_registration import SourceHistoryConflict, _reject_pending_targets, plan_registration
 from library_manager.studio_person_preview import PersonPreview, Plan, Scope
 from tests import test_studio_person_preview as preview_tests
 
@@ -492,7 +492,8 @@ class SourceHistoryTests(unittest.TestCase):
             conn.execute("BEGIN IMMEDIATE")
             with patch.object(source_history, "INVENTORY_POLICY", source_history.LEGACY_POLICY):
                 capture(conn, "old-folder", [item], root_names=self.roots)
-            capture(conn, "different-job", [replace(item, relative_path=r"other\old.jpg")], root_names=self.roots)
+            capture(conn, "different-job", [replace(item, relative_path=r"other\old.jpg",
+                                                   target_relative_path=r"batch\other.jpg")], root_names=self.roots)
             conn.commit()
         self.assertEqual(self.register()["status"], "blocked")
         review = self.register(source_history_job_id="old-folder")
@@ -505,6 +506,184 @@ class SourceHistoryTests(unittest.TestCase):
         self.assertEqual(self.register(source_history_job_id="old-folder")["status"], "blocked")
         with closing(sqlite3.connect(self.db)) as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM source_links").fetchone()[0], 0)
+
+    def stage_reservation(self, job_id, target):
+        relative = str(target.relative_to(self.preview.root))
+        item = SourceItem("ingest_root", r"incoming\original.jpg", target.stat().st_size,
+                          target.stat().st_mtime_ns, sha256(target.read_bytes()).hexdigest(),
+                          target_root_id="ingest_root", target_relative_path=relative)
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            capture(conn, job_id, [item], root_names=self.roots)
+        return item
+
+    def test_explicit_registration_rejects_canonical_competition(self):
+        self.install_history()
+        path = "batch\\Café.jpg"
+        for index, (destination, same_job) in enumerate((
+            (path, False), ("BATCH\\CAFÉ.JPG", False), ("batch//./Café.jpg", False),
+            ("batch\\Cafe\u0301.jpg", False), ("BATCH/Cafe\u0301.JPG", True), (path, True),
+        )):
+            with self.subTest(destination=destination, same_job=same_job):
+                job_id = f"authorized-{index}"
+                authorized = SourceItem("ingest_root", r"incoming\original.jpg", 4, 1, sha256(b"held").hexdigest(),
+                                        target_root_id="ingest_root", target_relative_path=f"{index}\\{path}")
+                competitor = replace(authorized, relative_path=r"incoming\other.jpg",
+                                     target_relative_path=f"{index}\\{destination}")
+                row = dict(relative_path=authorized.target_relative_path, _registration_sha256=authorized.sha256,
+                           size_bytes=authorized.size_bytes)
+                with closing(sqlite3.connect(self.db)) as conn, conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    capture(conn, job_id, [authorized, competitor] if same_job else [authorized],
+                            root_names=self.roots)
+                    if not same_job:
+                        capture(conn, f"competitor-{index}", [competitor], root_names=self.roots)
+                reason = ("ambiguous registration destinations" if same_job and destination == path
+                          else "competing pending source evidence")
+                with self.assertRaisesRegex(SourceHistoryConflict, reason):
+                    plan_registration(ReadOnlySQLite(self.db), operation_id="test", source_job_id=job_id,
+                                      root_id="ingest_root", root_name=self.roots["ingest_root"],
+                                      rows=[row], proposed=[row], compute_hashes=True)
+                if same_job and destination != path:
+                    both = [row, dict(row, relative_path=competitor.target_relative_path)]
+                    with self.assertRaisesRegex(SourceHistoryConflict, "share a canonical path"):
+                        plan_registration(ReadOnlySQLite(self.db), operation_id="test", source_job_id=job_id,
+                                          root_id="ingest_root", root_name=self.roots["ingest_root"],
+                                          rows=both, proposed=both, compute_hashes=True)
+
+    @unittest.skipUnless(os.name == "nt", "Uses Windows case-insensitive filesystem lookup")
+    def test_explicit_reconciliation_rejects_windows_filesystem_alias(self):
+        self.install_history()
+        target = self.preview.add("batch/Reserved.jpg", b"reserved")
+        authorized = self.stage_reservation("registration:authorized", target)
+        request = dict(source_history_job_id="registration:authorized")
+        review = self.register(**request)
+        self.assertEqual(review["status"], "ok", review["blocked_reasons"])
+        alias = target.with_name("RESERVED.JPG")
+        self.assertTrue(target.samefile(alias))
+        competitor = self.stage_reservation("registration:competitor", alias)
+        self.assertNotEqual(authorized.target_relative_path, competitor.target_relative_path)
+        original = (self.inventory_rows("authorized"), self.inventory_rows("competitor"))
+
+        fresh = self.register(**request)
+        self.assertIn("competing pending source evidence", str(fresh["blocked_reasons"]))
+        applied = self.register(**request, apply=True, preview_digest=review["registration_preview_digest"])
+        self.assertIn("competing pending source evidence", str(applied["blocked_reasons"]))
+        self.assertFalse(applied["database_written"])
+        self.assertEqual((self.inventory_rows("authorized"), self.inventory_rows("competitor")), original)
+
+    def test_explicit_reconciliation_rechecks_reservations_under_writer_lock(self):
+        from unittest.mock import patch
+        from library_manager import source_history
+        from library_manager.db.controlled_writer import apply_registration
+
+        self.install_history()
+        target = self.preview.add("batch/new.jpg", b"reserved")
+        item = self.stage_reservation("registration:authorized", target)
+        observation = replace(item, relative_path=item.target_relative_path,
+                              target_root_id=None, target_relative_path=None)
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            capture(conn, "registration:observed", [observation], root_names=self.roots)
+            with patch.object(source_history, "INVENTORY_POLICY", source_history.LEGACY_POLICY):
+                capture(conn, "registration:legacy-observed", [observation], root_names=self.roots)
+        observations = (self.inventory_rows("observed"), self.inventory_rows("legacy-observed"))
+        request = dict(source_history_job_id="registration:authorized")
+        review = self.register(**request)
+        self.assertEqual(review["status"], "ok", review["blocked_reasons"])
+        before = self.preview.snapshot()
+        original = self.inventory_rows("authorized")
+
+        def add_before_source_revalidation(conn, *args, **kwargs):
+            self.assertTrue(conn.in_transaction)
+            with closing(sqlite3.connect(self.db, timeout=0)) as other:
+                with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                    other.execute("BEGIN IMMEDIATE")
+            capture(conn, "late", [replace(item, target_relative_path="BATCH/new.JPG")], root_names=self.roots)
+            return apply_registration(conn, *args, **kwargs)
+
+        with patch("library_manager.db.controlled_writer.apply_registration", side_effect=add_before_source_revalidation):
+            result = self.register(**request, apply=True, preview_digest=review["registration_preview_digest"])
+        self.assertIn("competing pending source evidence", str(result["blocked_reasons"]))
+        self.assertTrue(result["rollback_proven"])
+        self.assertFalse(result["database_written"])
+        self.assertEqual(self.preview.snapshot(), before)
+        self.assertEqual(self.inventory_rows("authorized"), original)
+
+        result = self.register(**request, apply=True, preview_digest=review["registration_preview_digest"])
+        self.assertEqual(result["source_history"]["committed_links"], 1)
+        self.assertEqual((self.inventory_rows("observed"), self.inventory_rows("legacy-observed")), observations)
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(conn.execute("SELECT registration_path FROM source_items WHERE job_id=?",
+                                          ("registration:authorized",)).fetchall(),
+                             [(item.target_relative_path,)])
+
+    def test_large_pending_history_obeys_preview_and_writer_deadlines(self):
+        from unittest.mock import patch
+        from library_manager import source_registration
+        from library_manager.db.controlled_writer import ControlledSQLiteWriter, apply_registration
+        from library_manager.ingestion_registration import ControlledFileRegistrationService, IngestionRegistrationRequest
+
+        self.install_history()
+        target = self.preview.add("batch/new.jpg", b"reserved")
+        item = self.stage_reservation("registration:authorized", target)
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for job in range(4):
+                capture(conn, f"bulk-{job}", [
+                    replace(item, relative_path=fr"incoming\{index}.jpg",
+                            target_relative_path=fr"unrelated\{job}\{index}.jpg")
+                    for index in range(750)
+                ], root_names=self.roots)
+
+        request = IngestionRegistrationRequest(
+            profile="fixture", root_id="ingest_root", folder="batch", compute_hashes=True,
+            operation_id="source-apply", requested_by="fixture", reason="Test bounded reservation scanning",
+            source_history_job_id="registration:authorized",
+        )
+        canonicalize = source_registration.canonicalize_relative_path
+        now, visited, expire_during_scan = 0.0, 0, False
+
+        def track_destination(path):
+            nonlocal now, visited
+            if path.startswith("unrelated\\"):
+                visited += 1
+                if expire_during_scan and visited == 25:
+                    now = 1e9
+            return canonicalize(path)
+
+        def arm_writer_expiry(*args, **kwargs):
+            nonlocal visited, expire_during_scan
+            visited, expire_during_scan = 0, True
+            return apply_registration(*args, **kwargs)
+
+        def register(request):
+            service = ControlledFileRegistrationService(ReadOnlySQLite(self.db), clock=lambda: now)
+            return service.register(request)
+
+        with patch.object(source_registration, "canonicalize_relative_path", side_effect=track_destination):
+            review = register(request)
+            self.assertEqual(review["status"], "ok", review["blocked_reasons"])
+            self.assertEqual(visited, 3000)
+            visited, expire_during_scan = 0, True
+            timed_out = register(request)
+            self.assertEqual(timed_out["failure_code"], "registration_deadline_exceeded")
+            self.assertEqual(timed_out["failure_stage"], "source_history")
+            self.assertEqual(visited, 25)
+
+            before = self.preview.snapshot()
+            now, expire_during_scan = 0.0, False
+            with patch("library_manager.ingestion_registration.ControlledSQLiteWriter", ControlledSQLiteWriter), patch(
+                "library_manager.db.controlled_writer.apply_registration", side_effect=arm_writer_expiry
+            ):
+                timed_out = register(replace(request, apply=True, confirmation_token=self.preview.library.tok,
+                                             preview_digest=review["registration_preview_digest"]))
+            self.assertEqual(timed_out["failure_code"], "registration_deadline_exceeded")
+            self.assertEqual(timed_out["failure_stage"], "source_history")
+            self.assertEqual(visited, 25)
+            self.assertFalse(timed_out["database_written"])
+            self.assertEqual(self.preview.snapshot(), before)
+            self.assertEqual(self.inventory_rows("authorized")[0][-4:], (None, None, None, None))
 
     def test_case_alias_cannot_claim_explicit_reservation(self):
         self.install_history()

@@ -741,7 +741,8 @@ class ControlledSQLiteWriter:
                     if root_path is None or expected_database_identity is None:
                         raise SourceHistoryConflict("Source history requires guarded registration.")
                     insert_queries += apply_registration(
-                        conn, source_plan, root_name, planned_inserts, identity_rows
+                        conn, source_plan, root_name, planned_inserts, identity_rows,
+                        check_deadline=lambda: self._assert_apply_deadline(deadline, "source_history"),
                     )
                     if source_plan.companion_checks and self._registration_filesystem_conflicts(
                         source_plan.companion_checks, root_path=Path(root_path), deadline=deadline
