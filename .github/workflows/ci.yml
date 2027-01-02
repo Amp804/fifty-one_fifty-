@@ -26,17 +26,24 @@ jobs:
         shell: pwsh
         run: |
           $version = '13.72'
-          $archiveName = "exiftool-$($version.Replace('.', '_'))_64.zip"
+          $archiveName = "exiftool-${version}_64.zip"
+          $pinnedHash = 'fdc7da1f6e26cac7bffbc3caf25dd75edb6d08c00054ea497036de585f2a9b77'
           $archive = Join-Path $env:RUNNER_TEMP $archiveName
           $checksums = Join-Path $env:RUNNER_TEMP "checksums-$version.txt"
           $installRoot = Join-Path $env:RUNNER_TEMP 'exiftool'
-          Invoke-WebRequest "https://sourceforge.net/projects/exiftool/files/$archiveName/download" -OutFile $archive
-          Invoke-WebRequest "https://sourceforge.net/projects/exiftool/files/checksums-$version.txt/download" -OutFile $checksums
-          $expected = (Select-String -Path $checksums -Pattern "^([0-9a-fA-F]{64})\s+\*?$([regex]::Escape($archiveName))$" |
-            Select-Object -First 1).Matches.Groups[1].Value.ToLowerInvariant()
-          if (-not $expected) {
-            throw "Official SHA-256 checksum for $archiveName was not found."
+          # Request direct file downloads rather than SourceForge's HTML landing page.
+          $base = 'https://sourceforge.net/projects/exiftool/files'
+          Invoke-WebRequest "$base/checksums-$version.txt/download" -UserAgent 'Wget/1.21.4' -OutFile $checksums
+          $pattern = "^SHA2-256\($([regex]::Escape($archiveName))\)=\s*([0-9a-fA-F]{64})\s*$"
+          $entries = @(Select-String -LiteralPath $checksums -Pattern $pattern -CaseSensitive)
+          if ($entries.Count -ne 1) {
+            throw "Expected one SHA2-256 entry for $archiveName, found $($entries.Count)."
           }
+          $expected = $entries[0].Matches[0].Groups[1].Value.ToLowerInvariant()
+          if ($expected -ne $pinnedHash) {
+            throw "Official SHA-256 for $archiveName differs from the pinned digest."
+          }
+          Invoke-WebRequest "$base/$archiveName/download" -UserAgent 'Wget/1.21.4' -OutFile $archive
           $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($actual -ne $expected) {
             throw "ExifTool archive SHA-256 mismatch: expected $expected, got $actual."
