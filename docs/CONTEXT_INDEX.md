@@ -18,6 +18,12 @@ It defines the protected interactions, delivery order and regression checks.
 Use the documents below to verify implementation. The historical UI plan
 does not override these decisions.
 
+For Process Person, identity review, Concepts, Smart Collections, analysis,
+queue controls and storage, read the [Studio product design](STUDIO_PRODUCT_DESIGN.md).
+The [Studio implementation plan](STUDIO_IMPLEMENTATION_PLAN.md) maps the existing
+services, read-only first milestone and acceptance tests. Verify feature availability
+in the selected workspace before using these plans.
+
 For the next desktop repair, the separate Windows test investigation or
 a synthetic prototype, select one [Codex task](CODEX_NEXT_STEPS.md).
 For future score-conditioned generation, reusable fictional characters,
