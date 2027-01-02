@@ -71,6 +71,7 @@ def execute(
     embedding_preprocessing_identity: str | None = Query(None),
     embedding_processor_config_identity: str | None = Query(None),
     embedding_normalization_policy: str | None = Query(None),
+    legacy_siglip2: bool = Query(False),
     export_manifest: bool = Query(False),
 ):
     db = get_db(profile)
@@ -116,6 +117,7 @@ def execute(
             embedding_preprocessing_identity=embedding_preprocessing_identity,
             embedding_processor_config_identity=embedding_processor_config_identity,
             embedding_normalization_policy=embedding_normalization_policy,
+            legacy_siglip2=legacy_siglip2,
         ),
         explicitly_requested_options=_query_request_options(request, exclude={"profile", "export_manifest"}),
     )
@@ -176,6 +178,7 @@ def review_html(
     embedding_preprocessing_identity: str | None = Query(None),
     embedding_processor_config_identity: str | None = Query(None),
     embedding_normalization_policy: str | None = Query(None),
+    legacy_siglip2: bool = Query(False),
 ):
     db = get_db(profile)
     result = execute_search(
@@ -220,6 +223,7 @@ def review_html(
             embedding_preprocessing_identity=embedding_preprocessing_identity,
             embedding_processor_config_identity=embedding_processor_config_identity,
             embedding_normalization_policy=embedding_normalization_policy,
+            legacy_siglip2=legacy_siglip2,
         ),
         explicitly_requested_options=_query_request_options(request, exclude={"profile"}),
     )
@@ -267,6 +271,7 @@ def _options(
     embedding_preprocessing_identity: str | None,
     embedding_processor_config_identity: str | None,
     embedding_normalization_policy: str | None,
+    legacy_siglip2: bool,
 ) -> SearchExecutionOptions:
     return build_search_options(
         SearchExecuteBody(
@@ -309,6 +314,7 @@ def _options(
             embedding_preprocessing_identity=embedding_preprocessing_identity,
             embedding_processor_config_identity=embedding_processor_config_identity,
             embedding_normalization_policy=embedding_normalization_policy,
+            legacy_siglip2=legacy_siglip2,
         ),
         allow_large_search=allow_large_search,
         estimate_only=estimate_only,

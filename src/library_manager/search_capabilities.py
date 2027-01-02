@@ -349,6 +349,7 @@ SIMILARITY_REQUEST_OPTIONS = (
     "embedding_preprocessing_identity",
     "embedding_processor_config_identity",
     "embedding_normalization_policy",
+    "legacy_siglip2",
 )
 
 BODY_REGION_REQUEST_OPTIONS = (

@@ -18,6 +18,7 @@ from typing import Protocol, Sequence
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+from library_manager.model_processing_contract import ModelProcessingConfig
 from library_manager.model_input import (
     CurrentModelInputAdapter,
     ModelInputBinding,
@@ -30,6 +31,8 @@ SIGLIP2_WHOLE_IMAGE_DIMENSION = 1152
 SIGLIP2_OUTPUT_ENCODING = "float32_le_v1"
 SIGLIP2_PREPROCESSING_POLICY = "siglip2_whole_image_pil_exif_transpose_rgb_v1"
 SIGLIP2_NO_NORMALIZATION_POLICY = "none_v1"
+SIGLIP2_L2_NORMALIZATION_POLICY = "l2_float64_to_float32_v1"
+SIGLIP2_CONFIGURED_PREPROCESSING_PREFIX = SIGLIP2_PREPROCESSING_POLICY + ":recipe_sha256:"
 _IMMUTABLE_MODEL_REVISION_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 _IMMUTABLE_PROCESSOR_CONFIG_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
 
@@ -64,6 +67,16 @@ def validate_siglip2_processor_config_identity(value: object) -> str:
     return value
 
 
+def validate_siglip2_output_policy(preprocessing: str, normalization: str) -> None:
+    if normalization == SIGLIP2_NO_NORMALIZATION_POLICY and preprocessing == SIGLIP2_PREPROCESSING_POLICY:
+        return
+    if normalization == SIGLIP2_L2_NORMALIZATION_POLICY and re.fullmatch(
+        re.escape(SIGLIP2_CONFIGURED_PREPROCESSING_PREFIX) + r"[0-9a-f]{64}", preprocessing
+    ):
+        return
+    raise SigLIP2CurrentLocationError("invalid_normalization_policy", "Unsupported SigLIP2 preprocessing and output policy pair.")
+
+
 @dataclass(frozen=True, slots=True)
 class SigLIP2WholeImagePolicy:
     """Exact model facts that a runner must attest for one invocation.
@@ -81,6 +94,7 @@ class SigLIP2WholeImagePolicy:
     model_identity: str = SIGLIP2_WHOLE_IMAGE_MODEL
     embedding_dim: int = SIGLIP2_WHOLE_IMAGE_DIMENSION
     output_encoding: str = SIGLIP2_OUTPUT_ENCODING
+    processing_config: ModelProcessingConfig | None = None
 
     def __post_init__(self) -> None:
         if self.model_identity != SIGLIP2_WHOLE_IMAGE_MODEL:
@@ -99,17 +113,36 @@ class SigLIP2WholeImagePolicy:
                 "Whole-image SigLIP2 outputs must use float32_le_v1 encoding.",
             )
         validate_siglip2_model_revision(self.model_revision)
-        if self.preprocessing_identity != SIGLIP2_PREPROCESSING_POLICY:
-            raise SigLIP2CurrentLocationError(
-                "invalid_preprocessing_identity",
-                f"preprocessing_identity must be {SIGLIP2_PREPROCESSING_POLICY!r}.",
-            )
         validate_siglip2_processor_config_identity(self.processor_config_identity)
-        if self.normalization_policy != SIGLIP2_NO_NORMALIZATION_POLICY:
-            raise SigLIP2CurrentLocationError(
-                "invalid_normalization_policy",
-                f"normalization_policy must be {SIGLIP2_NO_NORMALIZATION_POLICY!r}.",
-            )
+        validate_siglip2_output_policy(self.preprocessing_identity, self.normalization_policy)
+        config = self.processing_config
+        if self.normalization_policy == SIGLIP2_NO_NORMALIZATION_POLICY:
+            if config is not None:
+                raise SigLIP2CurrentLocationError("unexpected_processing_config", "Raw v1 retains its original policy identity.")
+            return
+        if not isinstance(config, ModelProcessingConfig) or (
+            self.preprocessing_identity != SIGLIP2_CONFIGURED_PREPROCESSING_PREFIX + config.fingerprint
+            or self.model_revision != config.checkpoint_revision
+            or config.model_identity != self.model_identity
+            or config.preprocessing_policy != SIGLIP2_PREPROCESSING_POLICY
+            or config.orientation_policy != "pillow_exif_transpose_then_rgb_v1"
+            or config.feature_extraction != "get_image_features.pooler_output_v1"
+            or config.normalization != self.normalization_policy
+            or config.output_encoding != self.output_encoding
+            or config.output_dimension != self.embedding_dim
+            or self.processor_config_identity != "sha256:" + dict(config.processor_files).get("preprocessor_config.json", "")
+        ):
+            raise SigLIP2CurrentLocationError("processing_config_mismatch", "The normalized policy must bind its exact processing configuration.")
+
+    @classmethod
+    def normalized(cls, config: ModelProcessingConfig) -> SigLIP2WholeImagePolicy:
+        return cls(
+            model_revision=config.checkpoint_revision,
+            preprocessing_identity=SIGLIP2_CONFIGURED_PREPROCESSING_PREFIX + config.fingerprint,
+            processor_config_identity="sha256:" + dict(config.processor_files).get("preprocessor_config.json", ""),
+            normalization_policy=SIGLIP2_L2_NORMALIZATION_POLICY,
+            processing_config=config,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -278,6 +311,11 @@ def _validate_and_encode_output(
                 "non_finite_embedding", "Embedding values must be finite."
             )
         values.append(normalized)
+    if policy.normalization_policy == SIGLIP2_L2_NORMALIZATION_POLICY:
+        norm = math.hypot(*values)
+        if norm == 0 or not math.isfinite(norm):
+            raise SigLIP2CurrentLocationError("invalid_embedding_norm", "L2 normalization requires a finite nonzero norm.")
+        values = [value / norm for value in values]
     try:
         encoded = struct.pack(f"<{len(values)}f", *values)
     except (OverflowError, struct.error) as exc:
@@ -289,6 +327,13 @@ def _validate_and_encode_output(
             "non_finite_embedding", "Float32 encoding produced a non-finite value."
         )
     return encoded
+
+
+def valid_l2_siglip2_embedding(blob: bytes) -> bool:
+    if len(blob) != SIGLIP2_WHOLE_IMAGE_DIMENSION * 4:
+        return False
+    vector = struct.unpack(f"<{SIGLIP2_WHOLE_IMAGE_DIMENSION}f", blob)
+    return all(map(math.isfinite, vector)) and abs(math.hypot(*vector) - 1.0) <= 1e-6
 
 
 __all__ = [

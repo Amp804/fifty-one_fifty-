@@ -23,11 +23,10 @@ from library_manager.search_execution import (
     _normalized_criteria_terms,
 )
 from library_manager.siglip2_current_location import (
-    SIGLIP2_NO_NORMALIZATION_POLICY,
-    SIGLIP2_PREPROCESSING_POLICY,
     SIGLIP2_WHOLE_IMAGE_MODEL,
     SigLIP2CurrentLocationError,
     validate_siglip2_model_revision,
+    validate_siglip2_output_policy,
     validate_siglip2_processor_config_identity,
 )
 
@@ -82,6 +81,7 @@ class SearchRequestCommon(BaseModel):
     embedding_preprocessing_identity: str | None = None
     embedding_processor_config_identity: str | None = None
     embedding_normalization_policy: str | None = None
+    legacy_siglip2: bool = False
 
     def resolved_search_id(self) -> str:
         resolved, error = resolve_search_identifier(self.search_id, self.search_mode)
@@ -137,6 +137,7 @@ class SearchRequestCommon(BaseModel):
             embedding_preprocessing_identity=self.embedding_preprocessing_identity,
             embedding_processor_config_identity=self.embedding_processor_config_identity,
             embedding_normalization_policy=self.embedding_normalization_policy,
+            legacy_siglip2=self.legacy_siglip2,
             estimate_only=bool(getattr(self, "estimate_only", False) if estimate_only is None else estimate_only),
             large_search_threshold=getattr(self, "large_search_threshold", None) if large_search_threshold is None else large_search_threshold,
             allow_large_search=bool(getattr(self, "allow_large_search", False) if allow_large_search is None else allow_large_search),
@@ -254,6 +255,11 @@ def validate_search_request(
         options.embedding_processor_config_identity,
         options.embedding_normalization_policy,
     )
+    if options.legacy_siglip2:
+        if options.search_id not in {"global_image_similarity_search", "setting_similarity_search"}:
+            errors.append({"code": "unsupported_request_option", "message": "Legacy SigLIP2 selection is only available for global/setting similarity."})
+        elif any(value is not None for value in trusted_policy_values):
+            errors.append({"code": "invalid_request", "message": "Select either the legacy SigLIP2 source or a trusted policy."})
     if any(value is not None for value in trusted_policy_values):
         if options.search_id not in {"global_image_similarity_search", "setting_similarity_search"}:
             errors.append({"code": "unsupported_request_option", "message": "Trusted SigLIP2 policy selection is supported only for global/setting similarity."})
@@ -264,11 +270,8 @@ def validate_search_request(
                 if options.embedding_model_identity != SIGLIP2_WHOLE_IMAGE_MODEL:
                     raise SigLIP2CurrentLocationError("invalid_model_identity", "Only the reviewed whole-image SigLIP2 model identity is supported.")
                 validate_siglip2_model_revision(options.embedding_model_revision)
-                if options.embedding_preprocessing_identity != SIGLIP2_PREPROCESSING_POLICY:
-                    raise SigLIP2CurrentLocationError("invalid_preprocessing_identity", "The reviewed SigLIP2 preprocessing policy is required.")
                 validate_siglip2_processor_config_identity(options.embedding_processor_config_identity)
-                if options.embedding_normalization_policy != SIGLIP2_NO_NORMALIZATION_POLICY:
-                    raise SigLIP2CurrentLocationError("invalid_normalization_policy", "The reviewed no-normalization policy is required.")
+                validate_siglip2_output_policy(options.embedding_preprocessing_identity, options.embedding_normalization_policy)
             except SigLIP2CurrentLocationError as exc:
                 errors.append({"code": "invalid_request", "message": str(exc)})
 
