@@ -300,6 +300,7 @@ class StudioManagedMoveExecutor(base.ManagedFileMoveExecutor):
         volume_check: Callable[[int, int], bool] | None = None,
         transfer_hook: Callable[[str, Path, Path], None] | None = None,
         inventory: studio_move_v2.ApprovedInventory | None = None,
+        plan_sha256: str | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -310,6 +311,7 @@ class StudioManagedMoveExecutor(base.ManagedFileMoveExecutor):
         self._volume_check = volume_check or (lambda source, destination: source == destination)
         self._transfer_hook = transfer_hook
         self._inventory = inventory
+        self._plan_sha256 = plan_sha256
         self._backup_receipt = None
         self._resume_generation = None
 
@@ -431,7 +433,7 @@ class StudioManagedMoveExecutor(base.ManagedFileMoveExecutor):
             return super()._initialize_move_operation(conn, request, descriptor, config, **kwargs)
         self._backup_receipt = studio_move_v2.initialize_v2(
             conn, request, descriptor, config, self.fixture_root / "studio_move_backups",
-            inventory=self._inventory, **kwargs)
+            inventory=self._inventory, plan_sha256=self._plan_sha256, **kwargs)
 
     def _resume_move_operation(self, conn, request, authorized, deadline):
         if self._checkpoint_module(conn) is studio_move_v2.v1:
@@ -440,7 +442,7 @@ class StudioManagedMoveExecutor(base.ManagedFileMoveExecutor):
             return super()._resume_move_operation(conn, request, authorized, deadline)
         operation, receipt = studio_move_v2.verify_resume(
             conn, request, authorized, self.fixture_root / "studio_move_backups", deadline,
-            inventory=self._inventory)
+            inventory=self._inventory, plan_sha256=self._plan_sha256)
         self._resume_generation = receipt["generation"]
         self._backup_receipt = receipt
         return operation

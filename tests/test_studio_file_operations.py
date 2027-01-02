@@ -17,7 +17,7 @@ from library_manager.api.app import create_app
 from library_manager.api import studio_file_operations
 from library_manager.config import load_config
 from library_manager.studio_file_operations import FixtureOperationRegistry
-from library_manager.managed_file_move import MOVE_ACKNOWLEDGEMENT
+from library_manager.managed_file_move import MOVE_ACKNOWLEDGEMENT, _digest
 from library_manager.studio_managed_move import StudioManagedMoveExecutor
 from tests.studio_fixture_paths import STUDIO_TEMP_ROOT
 from tools.create_studio_move_fixture import create_move_fixture
@@ -488,11 +488,13 @@ class ManagedOperationV2ApiTests(ManagedOperationApiTests):
         # current generation instead of inheriting the prior recovery generation.
         from library_manager.studio_file_operations import fixture_context, _engine_request
         context = fixture_context("fixture")
-        executor = StudioManagedMoveExecutor(context.root)
         directory = context.control / fresh["operation_id"]
         engine_digest = json.loads((directory / "engine_preview.json").read_text())["preview_digest"]
-        self.assertEqual(executor.resume(_engine_request(context, directory, fresh["operation_id"], engine_digest))["status"],
-                         "already_complete")
+        resume_request = _engine_request(context, directory, fresh["operation_id"], engine_digest)
+        rejected = StudioManagedMoveExecutor(context.root).resume(resume_request)
+        self.assertEqual(rejected["failure_classification"], "move_approval_mismatch")
+        executor = StudioManagedMoveExecutor(context.root, plan_sha256=fresh["preview_digest"])
+        self.assertEqual(executor.resume(resume_request)["status"], "already_complete")
         next_request = _engine_request(context, context.control / stale["operation_id"], stale["operation_id"])
         reused = executor.preview(next_request)
         current = StudioManagedMoveExecutor(context.root).preview(next_request)
@@ -509,6 +511,24 @@ class ManagedOperationV2ApiTests(ManagedOperationApiTests):
         self.assertFalse(self.data("GET", "/capabilities")["enabled"])
         self.data("POST", "/preview", {"file_ids": [5], "action": "rename", "rename_mode": "uuid"}, code=403)
 
+    def test_v2_resume_requires_guarded_initialization(self):
+        from library_manager import studio_file_operations as controller
+
+        plan = self.preview(file_ids=[5], action="rename", rename_mode="uuid")
+        old = self.row(5)
+        with patch.object(controller, "_create_folders", side_effect=InterruptedError("pause")):
+            self.apply(plan)
+            self.assertEqual(self.wait(plan["operation_id"])["status"], "paused")
+        with (patch.object(studio_file_operations, "operations", FixtureOperationRegistry()),
+              patch.object(controller, "_create_folders") as create_folders):
+            self.apply(plan, resume=True)
+            rejected = self.wait(plan["operation_id"])
+        self.assertIn("No guarded authorization was recorded", rejected["message"])
+        create_folders.assert_not_called()
+        self.assertEqual(self.row(5), old)
+        self.assertTrue(Path(old["path"]).exists())
+        self.assertEqual(list((self.root / "studio_move_backups").glob("*.sqlite")), [])
+
     def test_v2_resume_refuses_changed_backup_and_reuses_verified_backup(self):
         old = self.row(5)
         plan = self.preview(file_ids=[5], action="rename", rename_mode="uuid")
@@ -517,6 +537,22 @@ class ManagedOperationV2ApiTests(ManagedOperationApiTests):
             self.apply(plan)
             stopped = self.wait(plan["operation_id"])
         self.assertEqual(stopped["status"], "paused", stopped)
+        with closing(sqlite3.connect(self.db)) as conn:
+            receipt = json.loads(conn.execute("SELECT provenance FROM guarded_operations WHERE operation_id=?",
+                                              (plan["operation_id"],)).fetchone()[0])
+        self.assertEqual(receipt["kind"], "move")
+        plan_path, = self.root.glob(f"*/{plan['operation_id']}/plan.json")
+        saved_plan = plan_path.read_text(encoding="utf-8")
+        substituted = json.loads(saved_plan)
+        substituted["request"]["rename_mode"] = "keep"
+        plan_path.write_text(json.dumps(substituted), encoding="utf-8")
+        with patch.object(StudioManagedMoveExecutor, "_perform_physical_rename") as rename:
+            self.apply(stopped | {"preview_digest": _digest(substituted)}, resume=True)
+            rejected = self.wait(plan["operation_id"])
+        self.assertEqual((rejected["status"], rejected["message"]), ("paused", "move_approval_mismatch"))
+        rename.assert_not_called()
+        self.assertEqual(self.row(5), old)
+        plan_path.write_text(saved_plan, encoding="utf-8")
         backups = list((self.root / "studio_move_backups").glob("*.sqlite"))
         self.assertEqual(len(backups), 1)
         backup = backups[0]

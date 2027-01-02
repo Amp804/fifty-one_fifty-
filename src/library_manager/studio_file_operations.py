@@ -633,7 +633,8 @@ class FixtureOperationRegistry:
                 state.update(status="paused" if state.get("status") != "indeterminate" else "indeterminate",
                              recovery_required=True, message=state.get("message") or "Resume the same guarded operation.")
         elif state["status"] == "running":
-            state.update(status="paused", recovery_required=True, message="Service stopped before guarded initialization. Review and resume.")
+            state.update(status="paused", recovery_required=True,
+                         message="Service stopped before guarded initialization. Create and confirm a fresh preview.")
         return _public(plan, state)
 
     def list(self, context: FixtureContext) -> dict:
@@ -662,7 +663,7 @@ class FixtureOperationRegistry:
             state.update(status="running", message="Managed operation running.")
             _atomic_json(directory / "state.json", state)
             self._active[key] = RunningOperation(context, threading.Event(), dict(status["progress"]))
-            threading.Thread(target=self._run, args=(context, directory, plan, key), daemon=True,
+            threading.Thread(target=self._run, args=(context, directory, plan, key, resume), daemon=True,
                              name="studio-fixture-file-operation").start()
             return self.status(context, operation_id)
 
@@ -674,7 +675,7 @@ class FixtureOperationRegistry:
                 running.message = "Cancellation requested; stopping at a safe checkpoint."
             return self.status(context, operation_id)
 
-    def _run(self, context: FixtureContext, directory: Path, plan: dict, key: tuple[str, str]) -> None:
+    def _run(self, context: FixtureContext, directory: Path, plan: dict, key: tuple[str, str], resume: bool) -> None:
         from library_manager.studio_managed_move import StudioManagedMoveExecutor
 
         running = self._active[key]
@@ -700,9 +701,13 @@ class FixtureOperationRegistry:
                     seals = plan["request"].get("person_history")
                     inventory = ApprovedInventory(person, (seals,) if isinstance(seals, dict) else tuple(seals or ()))
                 engine = StudioManagedMoveExecutor(fixture_root=context.root, cancelled=running.cancellation.is_set,
-                                                   progress=progress, inventory=inventory)
+                                                   progress=progress, inventory=inventory, plan_sha256=_digest(plan))
                 operation_id = plan["operation_id"]
                 ledger = _ledger(context, operation_id)
+                if resume and ledger is None:
+                    raise ValueError("No guarded authorization was recorded. Create and confirm a fresh preview.")
+                if not resume and ledger is not None:
+                    raise ValueError("The guarded operation requires resume.")
                 engine_path = directory / "engine_preview.json"
                 if ledger is None:
                     _revalidate_plan(context, plan, state)
@@ -717,9 +722,6 @@ class FixtureOperationRegistry:
                         engine_digest = _verify_engine_preview(plan, _read_json(engine_path))
                     result = engine.apply(_engine_request(context, directory, operation_id, engine_digest))
                 else:
-                    if plan["request"].get("person_manifest") is not None:
-                        from library_manager.studio_consolidation import verify_inventories
-                        verify_inventories(context, plan["request"]["person_manifest"], plan["request"].get("person_history"))
                     engine_digest = _verify_engine_preview(plan, _read_json(engine_path))
                     if ledger["descriptor_sha256"] != engine_digest:
                         raise ValueError("Guarded authorization does not match the reviewed preview.")

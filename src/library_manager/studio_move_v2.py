@@ -7,7 +7,6 @@ from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
-import sqlite3
 import time
 
 from library_manager import guarded_operation_checkpoint as v1, guarded_operation_checkpoint_v2 as v2
@@ -35,9 +34,7 @@ class ApprovedInventory:
 
     @property
     def receipt_digest(self) -> str:
-        """Encode the full SHA-256 within the checkpoint's 256-character limit."""
-        digest = _digest({"manifest": self.manifest, "seals": self.seals})
-        return urlsafe_b64encode(bytes.fromhex(digest)).decode("ascii").rstrip("=")
+        return _receipt_digest({"manifest": self.manifest, "seals": self.seals})
 
     def verify(self, conn):
         from library_manager.source_registration import SourceHistoryConflict
@@ -49,6 +46,16 @@ class ApprovedInventory:
             _verify_inventories(conn, self.manifest, self.seals)
         except (ValueError, SourceHistoryConflict) as exc:
             raise ManagedFileMoveError("source_inventory_changed") from exc
+
+
+def _receipt_digest(value: dict) -> str:
+    """Encode the full SHA-256 within the checkpoint's 256-character limit."""
+    return urlsafe_b64encode(bytes.fromhex(_digest(value))).decode("ascii").rstrip("=")
+
+
+def _approval_digest(plan_sha256: str | None, inventory: ApprovedInventory | None) -> str:
+    return _receipt_digest({"plan_sha256": plan_sha256,
+                            "inventory_sha256": inventory.receipt_digest if inventory is not None else None})
 
 
 def fixture_checkpoint_module(conn):
@@ -134,7 +141,7 @@ def verified_fixture_backup(engine, source, directory, watcher, facts, deadline)
 
 
 def initialize_v2(conn, request, descriptor, config, directory, *, scope, operation_id,
-                  authorized, precondition, deadline, inventory=None):
+                  authorized, precondition, deadline, inventory=None, plan_sha256=None):
     """One verified pre-operation backup, complete before the writer lock."""
     source = Path(request.database_path)
     preview = descriptor["v2_backup_authorization"]
@@ -152,9 +159,9 @@ def initialize_v2(conn, request, descriptor, config, directory, *, scope, operat
 
             backup = verified_fixture_backup(engine, source, directory, watcher, facts, deadline)
             receipt = {"backup_name": backup["name"], "sha256": backup["sha256"],
-                       "generation": facts["guards"]["generation"]}
-            if inventory is not None:
-                receipt["inventory_sha256"] = inventory.receipt_digest
+                       "generation": facts["guards"]["generation"],
+                       "kind": "move" if inventory is None else "person",
+                       "proof": _approval_digest(plan_sha256, inventory)}
             provenance = json.dumps(receipt, sort_keys=True, separators=(",", ":"))
 
             def guarded_precondition(tx):
@@ -178,7 +185,7 @@ def initialize_v2(conn, request, descriptor, config, directory, *, scope, operat
         raise ManagedFileMoveError(exc.classification) from exc
 
 
-def verify_resume(conn, request, authorized, directory, deadline, *, inventory=None):
+def verify_resume(conn, request, authorized, directory, deadline, *, inventory=None, plan_sha256=None):
     operation = v2.inspect_guarded_operation(conn, request.operation_id, deadline=deadline)
     if (operation["operation_kind"] != MOVE_OPERATION_KIND or operation["descriptor_sha256"] != authorized
             or not operation["chain_valid"] or operation["lifecycle"] not in {"active", "complete"}):
@@ -187,12 +194,21 @@ def verify_resume(conn, request, authorized, directory, deadline, *, inventory=N
         receipt = json.loads(operation["provenance"])
         name = receipt["backup_name"]
         expected_fields = {"backup_name", "sha256", "generation"}
-        bound_inventory = "inventory_sha256" in receipt
-        if bound_inventory:
-            expected_fields.add("inventory_sha256")
+        fields = set(receipt)
+        # Receipt provenance is sealed in the validated checkpoint genesis.
+        # A pre-binding receipt has the same shape for both workflows.
+        if fields == expected_fields:
+            raise ManagedFileMoveError("legacy_move_authorization_unproven")
+        if fields == expected_fields | {"inventory_sha256"}:
             if inventory is None or receipt["inventory_sha256"] != inventory.receipt_digest:
                 raise ManagedFileMoveError("source_inventory_authorization_mismatch")
-        if (set(receipt) != expected_fields or Path(name).name != name
+        elif fields == expected_fields | {"kind", "proof"}:
+            if (receipt["kind"] != ("move" if inventory is None else "person")
+                    or receipt["proof"] != _approval_digest(plan_sha256, inventory)):
+                raise ManagedFileMoveError("move_approval_mismatch")
+        else:
+            raise ManagedFileMoveError("operation_authorization_mismatch")
+        if (Path(name).name != name
                 or not name.startswith(BACKUP_POLICY.published_prefix) or not name.endswith(".sqlite")
                 or type(receipt["generation"]) is not int):
             raise ValueError("invalid receipt")
@@ -207,16 +223,12 @@ def verify_resume(conn, request, authorized, directory, deadline, *, inventory=N
             verified.verify_current_identity()
             if digest.hexdigest() != receipt["sha256"]:
                 raise ValueError("changed backup")
-            if inventory is not None and not bound_inventory:
-                # Older active operations have no inventory digest in the ledger.
-                # Prove the original seals against their already-verified backup.
-                with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as backup:
-                    inventory.verify(backup)
-                verified.verify_current_identity()
     except (OSError, ValueError, TypeError, KeyError) as exc:
         raise ManagedFileMoveError("recovery_backup_unverified") from exc
     applied = conn.execute("SELECT count(*) FROM main.guarded_operation_checkpoints WHERE operation_id=? AND checkpoint_type='mapping_applied'", (request.operation_id,)).fetchone()[0]
     if (v2_guards(conn)["generation"] != receipt["generation"] + applied
             or any(oid != request.operation_id for oid in _active(conn))):
         raise ManagedFileMoveError("v2_recovery_generation_or_operation_changed")
+    if inventory is not None:
+        inventory.verify(conn)
     return operation, receipt

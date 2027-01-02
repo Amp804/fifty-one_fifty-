@@ -1,6 +1,7 @@
 """Exercise marked v2 Process Person preparation and real managed move recovery."""
 from base64 import urlsafe_b64encode
 from contextlib import closing
+from copy import deepcopy
 import hashlib
 import json
 import os
@@ -210,11 +211,14 @@ class ConsolidationTests(unittest.TestCase):
             receipt = json.loads(conn.execute("SELECT provenance FROM guarded_operations WHERE operation_id=?",
                                               (retry["operation_id"],)).fetchone()[0])
         data = backup.read_bytes()
-        request = self.saved_plan(retry["operation_id"])["request"]
+        plan = self.saved_plan(retry["operation_id"])
+        request = plan["request"]
         inventory_sha = _digest({"manifest": request["person_manifest"], "seals": request["person_history"]})
+        inventory_digest = urlsafe_b64encode(bytes.fromhex(inventory_sha)).decode().rstrip("=")
+        proof = _digest({"plan_sha256": _digest(plan), "inventory_sha256": inventory_digest})
         self.assertEqual(receipt, {"backup_name": backup.name, "sha256": hashlib.sha256(data).hexdigest(),
-                                   "generation": generation,
-                                   "inventory_sha256": urlsafe_b64encode(bytes.fromhex(inventory_sha)).decode().rstrip("=")})
+                                   "generation": generation, "kind": "person",
+                                   "proof": urlsafe_b64encode(bytes.fromhex(proof)).decode().rstrip("=")})
         backup.write_bytes(data + b"damaged")
         with patch.object(files, "operations", FixtureOperationRegistry()):
             self.api(op+"/resume", approval)
@@ -479,20 +483,25 @@ class ConsolidationTests(unittest.TestCase):
         with patch.object(files, "operations", FixtureOperationRegistry()):
             self.api(op + "/resume", approval | {"preview_digest": _digest(plan)})
             stopped = self.wait(op)
-        self.assertEqual((stopped["status"], stopped["message"]), ("paused", "source_inventory_authorization_mismatch"))
+        self.assertEqual((stopped["status"], stopped["message"]), ("paused", "move_approval_mismatch"))
         self.assertEqual(self.rows(), before)
         self.assertEqual(self.media(), media)
         self.assertEqual(self.backups(), backups)
 
-    def test_resume_preexisting_operation_with_unbound_receipt(self):
+    def paused_legacy_person_move(self, *, bound):
         operation_id = self.api(*self.preview())["operation_id"]
         op = "file-operations/" + operation_id
-        approval = {"acknowledgement": MOVE_ACKNOWLEDGEMENT, "preview_digest": self.api(op)["preview_digest"]}
+        plan = self.saved_plan(operation_id)
+        approval = {"acknowledgement": MOVE_ACKNOWLEDGEMENT, "preview_digest": _digest(plan)}
         initialize = studio_move_v2.v2.initialize_guarded_operation
 
         def initialize_legacy(conn, *, provenance, **kwargs):
             receipt = json.loads(provenance)
-            del receipt["inventory_sha256"]
+            del receipt["kind"], receipt["proof"]
+            if bound:
+                request = plan["request"]
+                receipt["inventory_sha256"] = studio_move_v2.ApprovedInventory(
+                    request["person_manifest"], tuple(request["person_history"])).receipt_digest
             return initialize(conn, provenance=json.dumps(receipt), **kwargs)
 
         with (patch.object(studio_move_v2.v2, "initialize_guarded_operation", initialize_legacy),
@@ -500,12 +509,78 @@ class ConsolidationTests(unittest.TestCase):
             self.api(op + "/apply", approval)
             paused = self.wait(op)
             self.assertEqual((paused["status"], paused["progress"]["phase"]), ("paused", "prepared"), paused["message"])
+        return operation_id, op, plan, approval
+
+    def test_resume_rejects_unbound_legacy_receipt_with_removed_person_fields(self):
+        operation_id, op, plan, approval = self.paused_legacy_person_move(bound=False)
+        before, media, backups = self.rows(), self.media(), self.backups()
+        stripped = deepcopy(plan)
+        del stripped["request"]["person_manifest"], stripped["request"]["person_history"]
+        for candidate in (stripped, plan):
+            self.saved_plan_path(operation_id).write_text(json.dumps(candidate), encoding="utf-8")
+            with (patch.object(files, "operations", FixtureOperationRegistry()),
+                  patch.object(StudioManagedMoveExecutor, "_perform_physical_rename") as rename):
+                self.api(op + "/resume", approval | {"preview_digest": _digest(candidate)})
+                stopped = self.wait(op)
+            self.assertEqual((stopped["status"], stopped["message"]), ("paused", "legacy_move_authorization_unproven"))
+            rename.assert_not_called()
+            self.assertEqual(stopped["progress"]["phase"], "prepared")
+            self.assertEqual(self.rows(), before)
+            self.assertEqual(self.media(), media)
+            self.assertEqual(self.backups(), backups)
+
+    def test_resume_legacy_person_receipt_with_bound_inventory(self):
+        _, op, _, approval = self.paused_legacy_person_move(bound=True)
         backups = self.backups()
         with patch.object(files, "operations", FixtureOperationRegistry()):
             self.api(op + "/resume", approval)
             resumed = self.wait(op)
-            self.assertEqual(resumed["status"], "complete", resumed["message"])
+        self.assertEqual(resumed["status"], "complete", resumed)
         self.assertEqual(self.backups(), backups)
+
+    def test_resume_rejects_missing_or_altered_inventory_before_next_move(self):
+        operation_id = self.api(*self.preview())["operation_id"]
+        op = "file-operations/" + operation_id
+        plan = self.saved_plan(operation_id)
+        approval = {"acknowledgement": MOVE_ACKNOWLEDGEMENT, "preview_digest": _digest(plan)}
+        rename = StudioManagedMoveExecutor._perform_physical_rename
+
+        def pause_at_second_move(engine, move):
+            if move["file_id"] != plan["moves"][0]["file_id"]:
+                raise OSError("Pause at the second move")
+            return rename(engine, move)
+
+        with patch.object(StudioManagedMoveExecutor, "_perform_physical_rename", pause_at_second_move):
+            self.api(op + "/apply", approval)
+            self.assertEqual(self.wait(op)["progress"]["completed"], 1)
+        before, media, backups, history = self.rows(), self.media(), self.backups(), self.history()
+
+        missing = deepcopy(plan)
+        del missing["request"]["person_history"]
+        altered = deepcopy(plan)
+        altered["request"]["person_history"][0]["records"] = []
+        stripped = deepcopy(plan)
+        del stripped["request"]["person_manifest"], stripped["request"]["person_history"]
+        with patch.object(files, "operations", FixtureOperationRegistry()):
+            for candidate in (missing, altered, stripped):
+                self.saved_plan_path(operation_id).write_text(json.dumps(candidate), encoding="utf-8")
+                with patch.object(StudioManagedMoveExecutor, "_perform_physical_rename") as physical_move:
+                    self.api(op + "/resume", approval | {"preview_digest": _digest(candidate)})
+                    stopped = self.wait(op)
+                self.assertEqual((stopped["status"], stopped["message"]), ("paused", "move_approval_mismatch"))
+                self.assertEqual(stopped["progress"]["completed"], 1)
+                physical_move.assert_not_called()
+                self.assertEqual(self.rows(), before)
+                self.assertEqual(self.media(), media)
+                self.assertEqual(self.backups(), backups)
+                self.assertEqual(self.history(), history)
+            self.saved_plan_path(operation_id).write_text(json.dumps(plan), encoding="utf-8")
+            self.api(op + "/resume", approval)
+            resumed = self.wait(op)
+        self.assertEqual(resumed["status"], "complete", resumed)
+        self.assertEqual({i: r[0] for i, r in self.rows().items()}, {i: r[0] for i, r in before.items()})
+        self.assertEqual(self.backups(), backups)
+        self.assertEqual(self.history(), history)
 
     def test_registration_inventory_is_rechecked_after_restart(self):
         self.selection["sources"].append({"root_id": "demo", "folder": "setX1"})
@@ -532,7 +607,7 @@ class ConsolidationTests(unittest.TestCase):
             stopped = self.wait(op)
             self.assertEqual(stopped["status"], "paused", stopped["message"])
             self.assertTrue(stopped["recovery_required"])
-            self.assertIn("Source inventory", stopped["message"])
+            self.assertEqual(stopped["message"], "source_inventory_changed")
             with closing(sqlite3.connect(self.db)) as conn, conn:
                 conn.execute("UPDATE source_items SET sequence=? WHERE id=?", (companion[1], companion[0]))
             self.api(op + "/resume", approval)
