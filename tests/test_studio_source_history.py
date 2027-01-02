@@ -673,10 +673,11 @@ class SourceHistoryTests(unittest.TestCase):
 
             before = self.preview.snapshot()
             now, expire_during_scan = 0.0, False
+            fixture_key = self.preview.library.tok
             with patch("library_manager.ingestion_registration.ControlledSQLiteWriter", ControlledSQLiteWriter), patch(
                 "library_manager.db.controlled_writer.apply_registration", side_effect=arm_writer_expiry
             ):
-                timed_out = register(replace(request, apply=True, confirmation_token=self.preview.library.tok,
+                timed_out = register(replace(request, apply=True, confirmation_token=fixture_key,
                                              preview_digest=review["registration_preview_digest"]))
             self.assertEqual(timed_out["failure_code"], "registration_deadline_exceeded")
             self.assertEqual(timed_out["failure_stage"], "source_history")
