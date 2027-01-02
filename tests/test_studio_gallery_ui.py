@@ -49,6 +49,36 @@ class GalleryDropdownTests(unittest.TestCase):
                 server.should_exit = True
                 thread.join(10)
 
+    def test_process_person_consolidation(self):
+        self.require_browser()
+        from tools.create_studio_person_fixture import create_person_fixture
+
+        with tempfile.TemporaryDirectory(dir=STUDIO_TEMP_ROOT) as temp:
+            root = Path(temp) / "person"
+            # Keep this synthetic move scenario independent of a host ExifTool install.
+            with patch("library_manager.studio_person_preview._metadata_read",
+                       side_effect=lambda paths: {p: {"status": "absent"} for p in paths}) as metadata_read:
+                self.run_browser(create_person_fixture(root), "--person-consolidation", {
+                    "STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS": "1",
+                    "STUDIO_FIXTURE_OPERATIONS_ROOT": str(root),
+                }, studio_fixture=True)
+            metadata_read.assert_called()
+            self.assertTrue((root / "destination_media" / "people" / "example" / "new.jpg").is_file())
+            self.assertTrue((root / "synthetic_media" / "set_1" / "hold.mp4").is_file())
+
+    def test_process_person_preview(self):
+        self.require_browser()
+        from tests.test_ingestion_registration import IngestionRegistrationTests
+        fixture = IngestionRegistrationTests()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        photos = fixture.root / "photos"
+        photos.mkdir()
+        for i in range(25):
+            Image.new("RGB", (20, 20), (i, 0, 0)).save(photos / f"test-{i}.png")
+        (photos / "hold.mp4").write_bytes(b"video")
+        self.run_browser(fixture.config_path, "--person-preview", {"STUDIO_ENABLE_FIXTURE_FILE_OPERATIONS": "0"})
+
     def test_gallery_dropdown(self):
         self.require_browser()
         with tempfile.TemporaryDirectory() as temp:

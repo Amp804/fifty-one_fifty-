@@ -347,5 +347,16 @@ const StudioMoves = (() => {
       selectionChanged();
     } catch (error) { /* Capability errors leave the read-only UI available. */ }
   }
-  return {init,selectionChanged,inspectorActions,dismissFocus,list};
+  const canPrepare = () => initialized && !busy && !unresolved(operation?.status);
+  async function reviewPrepared(id) {
+    await list();
+    if (!canPrepare()) throw Error('The preview is available under Saved operation.');
+    await restore(id);
+    if (operation?.operation_id !== id) throw Error('Open the prepared move from Saved operation.');
+    if (!$('#library-management').hidden) {
+      $m('preview-output').scrollIntoView({block:'start'});
+      $m('preview-output').focus({preventScroll:true});
+    }
+  }
+  return {init,selectionChanged,inspectorActions,dismissFocus,list,canPrepare,reviewPrepared};
 })();

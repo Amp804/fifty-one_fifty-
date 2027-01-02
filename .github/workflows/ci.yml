@@ -22,6 +22,46 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Install ExifTool 13.72
+        shell: pwsh
+        run: |
+          $version = '13.72'
+          $archiveName = "exiftool-${version}_64.zip"
+          $pinnedHash = 'fdc7da1f6e26cac7bffbc3caf25dd75edb6d08c00054ea497036de585f2a9b77'
+          $archive = Join-Path $env:RUNNER_TEMP $archiveName
+          $checksums = Join-Path $env:RUNNER_TEMP "checksums-$version.txt"
+          $installRoot = Join-Path $env:RUNNER_TEMP 'exiftool'
+          # Request direct file downloads rather than SourceForge's HTML landing page.
+          $base = 'https://sourceforge.net/projects/exiftool/files'
+          Invoke-WebRequest "$base/checksums-$version.txt/download" -UserAgent 'Wget/1.21.4' -OutFile $checksums
+          $pattern = "^SHA2-256\($([regex]::Escape($archiveName))\)=\s*([0-9a-fA-F]{64})\s*$"
+          $entries = @(Select-String -LiteralPath $checksums -Pattern $pattern -CaseSensitive)
+          if ($entries.Count -ne 1) {
+            throw "Expected one SHA2-256 entry for $archiveName, found $($entries.Count)."
+          }
+          $expected = $entries[0].Matches[0].Groups[1].Value.ToLowerInvariant()
+          if ($expected -ne $pinnedHash) {
+            throw "Official SHA-256 for $archiveName differs from the pinned digest."
+          }
+          Invoke-WebRequest "$base/$archiveName/download" -UserAgent 'Wget/1.21.4' -OutFile $archive
+          $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+            throw "ExifTool archive SHA-256 mismatch: expected $expected, got $actual."
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $installRoot -Force
+          $exifTool = Get-ChildItem -LiteralPath $installRoot -Filter 'exiftool(-k).exe' -Recurse |
+            Select-Object -First 1
+          if (-not $exifTool) {
+            throw 'ExifTool executable was not found in the verified archive.'
+          }
+          $commandExe = Join-Path $exifTool.DirectoryName 'exiftool.exe'
+          Copy-Item -LiteralPath $exifTool.FullName -Destination $commandExe
+          $reportedVersion = (& $commandExe -ver).Trim()
+          if ($reportedVersion -ne $version) {
+            throw "Expected ExifTool $version, got $reportedVersion."
+          }
+          "LIBRARY_MANAGER_EXIFTOOL=$commandExe" >> $env:GITHUB_ENV
+
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
@@ -57,6 +97,21 @@ jobs:
 
       - name: Run tests
         run: python -m unittest discover -s tests
+
+      - name: Run ExifTool integration tests
+        shell: pwsh
+        run: |
+          $output = & python -m unittest `
+            tests.test_studio_person_preview.PersonPreviewExifToolTests.test_embedded_claims_and_unicode_path_are_read_only `
+            tests.test_studio_person_preview.PersonPreviewExifToolTests.test_missing_exiftool_blocks_preview_without_writes 2>&1
+          $testExitCode = $LASTEXITCODE
+          $output | ForEach-Object { Write-Output $_ }
+          if ($testExitCode -ne 0) {
+            exit $testExitCode
+          }
+          if (($output | Out-String) -match '(?i)skipped\s*=') {
+            throw 'An explicitly requested ExifTool integration test was skipped.'
+          }
 
       - name: Run browser tests
         run: >-

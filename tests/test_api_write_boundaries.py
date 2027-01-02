@@ -28,6 +28,7 @@ KNOWN_MUTATION_PATHS = {
 }
 
 STUDIO_APPLY_ROUTES = {
+    ("POST", "/studio/person-previews/{scan_id}/prepare"),
     ("POST", "/studio/file-operations/{operation_id}/apply"),
     ("POST", "/studio/people-associations/apply"),
 }
@@ -92,7 +93,7 @@ class ApiWriteBoundaryTests(unittest.TestCase):
             })
             with TestClient(app) as client:
                 for _, path in sorted(STUDIO_APPLY_ROUTES):
-                    url = path.replace("{operation_id}", "reviewed-operation")
+                    url = path.replace("{operation_id}", "reviewed-operation").replace("{scan_id}", "reviewed-scan")
                     with self.subTest(url=url):
                         self.assertEqual(client.post(url, params={"profile": "fixture"}, json={}).status_code, 404)
 

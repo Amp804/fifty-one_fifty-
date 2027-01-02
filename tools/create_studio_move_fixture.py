@@ -10,6 +10,7 @@ import struct
 
 from library_manager.file_location_generation import install_file_location_namespace_generation_in_transaction
 from library_manager.guarded_operation_checkpoint import install_guarded_operation_checkpoint_schema
+from library_manager.source_history import SourceItem, capture, install_fixture_schema
 from library_manager.studio_search import SPACES
 from tools.create_studio_demo import create_demo
 
@@ -76,6 +77,13 @@ def create_move_fixture(output: Path, count: int = 24, *, checkpoint_version: in
             INSERT INTO pose_derived_regions VALUES(1,5,1,1,'body',0.1,0.1,0.9,0.9,640,480,800,600,0.9,1,0,1,1);
         """)
         conn.execute("INSERT INTO image_embeddings VALUES (?,?,?,?)", (5, "synthetic", b"fixture-vector", "ready"))
+        # Record the entire synthetic import before any managed move can run.
+        install_fixture_schema(conn)
+        items = [SourceItem(*row) for row in conn.execute("""
+            SELECT root_name,relative_path,f.size_bytes,f.mtime_ns,h.content_hash,f.file_id,a.asset_id
+            FROM files f JOIN asset_identities a USING(file_id) JOIN asset_hashes h USING(file_id)
+            ORDER BY f.file_id""")]
+        capture(conn, "synthetic-import", items, root_names={"demo": "demo"})
         conn.commit()
         if checkpoint_version == 2:
             from library_manager.guarded_operation_checkpoint_v2 import install_guarded_operation_checkpoint_schema as install_v2

@@ -26,6 +26,148 @@ async function fixturePage(browser, width, scale) {
   return {page, errors};
 }
 
+async function checkPersonConsolidation(browser) {
+  const {page, errors} = await fixturePage(browser,1280,1);
+  const loc = selector => page.locator(selector);
+  await page.goto(base+'/studio?profile=fixture');
+  await loc('#managed-files').waitFor({state:'attached'});
+  await loc('#library-management-toggle').click();
+  await loc('#person-preview summary').click();
+  await loc('#pp-name').fill('Sample');
+  await loc('#pp-sources select').selectOption('demo');
+  await loc('#pp-sources input').fill('set_1');
+  await loc('#pp-mode').selectOption('move');
+  await loc('#pp-target select').selectOption('demo_destination');
+  await loc('#pp-target input').fill('people/example');
+  const source = {root_id:'demo', name:'Source', available:true};
+  const destination = {root_id:'demo_destination', name:'Destination', available:true};
+  const alternate = {root_id:'alternate', name:'Alternate', available:true};
+  const refreshRoots = roots => page.evaluate(values => StudioPersonPreview.populate(values, {}), roots);
+  const acknowledgePreview = async () => {
+    await loc('#pp-start').click();
+    await loc('#pp-prepare-moves').waitFor({timeout:20000});
+    assert.ok(await loc('#pp-prepare-moves').isDisabled());
+    assert.match(await loc('#pp-prepare').innerText(), /7 files to review for moving/);
+    await loc('#pp-approve').check();
+  };
+  try {
+    for (const [roots, field, expected] of [
+      [[source], '#pp-target', 'demo'],
+      [[destination, alternate], '#pp-sources', ''],
+      [[source, {...destination, available:false}, alternate], '#pp-target', ''],
+    ]) {
+      await acknowledgePreview();
+      await refreshRoots(roots);
+      assert.equal(await loc(field + ' select').inputValue(), expected);
+      assert.ok(await loc('#pp-review').isHidden(), `${field} changed after refreshing roots`);
+      assert.ok(await loc('#pp-approve').isHidden());
+      assert.ok(await loc('#pp-prepare-moves').isHidden());
+      await loc('#pp-prepare-moves').dispatchEvent('click');
+      assert.ok(await loc('#pp-start').isEnabled());
+      assert.equal(await loc('#pp-status').textContent(), '');
+      await refreshRoots([source, destination]);
+      await loc('#pp-sources select').selectOption('demo');
+      await loc('#pp-target select').selectOption('demo_destination');
+    }
+
+    await acknowledgePreview();
+    await refreshRoots([destination, alternate, source]);
+    assert.equal(await loc('#pp-sources select').inputValue(), 'demo');
+    assert.equal(await loc('#pp-target select').inputValue(), 'demo_destination');
+    assert.ok(await loc('#pp-review').isVisible());
+    assert.ok(await loc('#pp-approve').isChecked());
+    assert.ok(await loc('#pp-prepare-moves').isEnabled());
+    await loc('#pp-prepare-moves').click();
+    await loc('#managed-apply').waitFor({timeout:30000});
+    assert.ok(await loc('#managed-apply').isDisabled());
+    assert.ok(!(await loc('#managed-confirm').isChecked()));
+    assert.match(await loc('#pp-status').textContent(), /Preparation backup verified/);
+    for (const expected of [/Preparation backup verified/, /No preparation backup needed/]) {
+      await loc('#pp-review').waitFor({state:'hidden',timeout:30000});
+      await loc('#pp-start').click();
+      await loc('#pp-prepare-moves').waitFor({timeout:20000});
+      assert.match(await loc('#pp-prepare').innerText(), /If a new inventory is needed/);
+      assert.ok(await loc('#pp-prepare-moves').isDisabled());
+      await loc('#pp-approve').check();
+      await loc('#pp-prepare-moves').click();
+      await loc('#pp-review').waitFor({state:'hidden',timeout:30000});
+      assert.match(await loc('#pp-status').textContent(), expected);
+      assert.ok(await loc('#managed-apply').isDisabled());
+      assert.ok(!(await loc('#managed-confirm').isChecked()));
+    }
+    assert.equal(await loc('#managed-preview-output article').count(),7);
+    assert.match(await loc('#managed-preview-output').innerText(),/new\.jpg/);
+    assert.doesNotMatch(await loc('#managed-preview-output').innerText(),/hold\.mp4/);
+    await loc('#managed-confirm').check();
+    await loc('#managed-apply').click();
+    await loc('#managed-status-name').filter({hasText: /^Complete$/}).waitFor({timeout:30000});
+  } catch(error) {
+    console.error(await loc('#pp-status').textContent(),await loc('#pp-notes').textContent(),
+      await loc('#pp-prepare').textContent(),await loc('#managed-message').textContent());
+    throw error;
+  }
+  assert.deepEqual(errors,[]);
+  await page.close();
+}
+
+async function checkPersonPreview(browser, width) {
+  const {page, errors} = await fixturePage(browser, width, 1);
+  await page.goto(base + '/studio?profile=fixture');
+  const loc = selector => page.locator(selector);
+  await loc('#library-management-toggle').click();
+  await loc('#person-preview summary').focus();
+  await page.keyboard.press('Enter');
+  await loc('#pp-name').fill('Sample');
+  await loc('#pp-sources input').fill('photos');
+  await loc('#pp-mode').selectOption('move');
+  assert.equal(await loc('#pp-target input').inputValue(), 'Sample');
+  await loc('#pp-target input').fill('Archive');
+  await loc('#pp-name').fill('Edited');
+  assert.equal(await loc('#pp-target input').inputValue(), 'Archive');
+  await loc('#pp-add').click();
+  assert.equal(await loc('#pp-sources input').count(), 2);
+  await loc('#pp-sources button').last().click();
+  const source = {root_id:'ingest_root', name:'Source', available:true};
+  const alternate = {root_id:'alternate', name:'Alternate', available:true};
+  await page.evaluate(roots => StudioPersonPreview.populate(roots, {}), [source, alternate]);
+  await loc('#pp-target select').selectOption('alternate');
+  await loc('#pp-mode').selectOption('here');
+  await loc('#pp-start').focus();
+  await page.keyboard.press('Enter');
+  await loc('#pp-items article').first().waitFor({timeout:20000});
+  const pager = await loc('#pp-pager').boundingBox();
+  const drawer = await loc('#library-management').boundingBox();
+  const heading = await loc('#library-management > .inspector-heading').boundingBox();
+  assert.ok(pager && drawer && heading && pager.y >= heading.y + heading.height && pager.y + pager.height <= drawer.y + drawer.height,
+    'Preview pager should be visible below the sticky heading inside the drawer viewport');
+  assert.equal(await loc('#pp-title').innerText(), 'Edited · 26 files');
+  assert.equal(await loc('#pp-items article').count(), 24);
+  assert.match(await loc('#pp-items article').first().innerText(), /of 26 in this inventory/);
+  await loc('#pp-next').click();
+  await loc('#pp-items > article:nth-child(2):last-child').waitFor();
+  await loc('#pp-counts button').filter({hasText:'Deferred'}).click();
+  await loc('#pp-items > article:only-child').waitFor();
+  assert.match(await loc('#pp-items').innerText(), /hold\.mp4/);
+  assert.ok(await loc('#library-management').evaluate(panel => panel.scrollWidth <= panel.clientWidth + 1));
+  await loc('#pp-edit').waitFor({state:'visible'});
+  assert.equal(await loc('#pp-name').inputValue(), 'Edited');
+  assert.equal(await loc('#pp-sources input').first().inputValue(), 'photos');
+  assert.equal(await loc('#pp-mode').inputValue(), 'here');
+  await page.evaluate(root => StudioPersonPreview.populate([root], {}), source);
+  assert.equal(await loc('#pp-target select').inputValue(), 'ingest_root');
+  assert.ok(await loc('#pp-review').isVisible());
+  await loc('#pp-edit').click();
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'pp-name');
+  assert.equal(await loc('#pp-sources input').first().inputValue(), 'photos');
+  await loc('#pp-name').fill('Changed');
+  assert.ok(await loc('#pp-review').isHidden());
+  await page.keyboard.press('Escape');
+  assert.ok(await loc('#library-management').isHidden());
+  assert.ok(await loc('#q').isVisible());
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
 async function checkGallery(browser, width, scale) {
   const {page, errors} = await fixturePage(browser, width, scale);
   // Upgrade from a browser profile that had collapsed the old toolbar.
@@ -154,9 +296,16 @@ async function checkGallery(browser, width, scale) {
   await waitGrid();
   assert.ok(await trigger.isVisible());
   assert.ok(await loc('#q').isVisible());
+  let historyRequests=0;
+  page.on('request',req=>{ if(new URL(req.url()).pathname.endsWith('/source-history')) historyRequests++; });
   await loc('#grid .photo-open').first().click();
   await loc('#inspector .identity-link').waitFor();
   assert.equal(await loc('#inspector .identity-link').innerText(), uuid);
+  const originHistory=loc('#inspector-content').getByRole('button',{name:'Show origin and history'});
+  assert.equal(historyRequests,0,'Origin history should load only when expanded');
+  await originHistory.click();
+  await loc('#inspector-content').getByText('No source context or recorded location history is available.').waitFor();
+  assert.equal(historyRequests,1);
   await page.keyboard.press('Escape');
   await loc('[data-view="people"]').click();
   await loc('#grid .portrait-open').first().waitFor();
@@ -487,7 +636,9 @@ async function checkManagedFiles(browser, width) {
   assert.equal(await loc('#managed-scope').innerText(),'2 files selected for review');
   assert.ok(await loc('#search-dropdown').isHidden());
   assert.equal(Math.round((await filters.boundingBox()).y),Math.round(position.y));
-  assert.equal(await loc('#managed-root option[value=unavailable]').evaluate(option => option.disabled),true);
+  // Check the option itself. Some Playwright versions report its enabled parent select.
+  assert.ok(await loc('#managed-root option[value=unavailable]').evaluate(
+    option => option.disabled && option.matches(':disabled')));
   await loc('#managed-root').selectOption('fixture-destination');
   await loc('#managed-folder').fill('new');
   await loc('#managed-create').check();
@@ -643,6 +794,11 @@ async function checkLiveManagedFiles(browser) {
   const history = await request('file-operations/history',{file_id:selected[0]});
   assert.ok(history.items.length>=2,'Expected both move and rename history');
   assert.ok(history.items.every(row => row.asset_id === renamed.asset_id && row.file_id === selected[0]));
+  await loc('#inspector-content').getByRole('button',{name:'Show origin and history'}).click();
+  await loc('#inspector-content .origin-history-item').first().waitFor();
+  assert.ok((await loc('#inspector-content').innerText()).includes(before[0].relative_path));
+  assert.ok((await loc('#inspector-content').innerText()).includes('Download time unknown'));
+  assert.ok(await loc('#inspector-content .origin-history-item button img').count());
   await loc('#inspector-content').getByRole('button',{name:'File location history'}).click();
   await loc('#managed-history .scan-result').first().waitFor();
   assert.ok((await loc('#managed-history .scan-result').count())>=2);
@@ -657,6 +813,11 @@ async function checkLiveManagedFiles(browser) {
   const browser = await chromium.launch({ executablePath: process.env.STUDIO_TEST_CHROMIUM, headless: true });
   try {
     if (process.argv.includes('--live-managed')) { await checkLiveManagedFiles(browser); return; }
+    if (process.argv.includes('--person-consolidation')) { await checkPersonConsolidation(browser); return; }
+    if (process.argv.includes('--person-preview')) {
+      for (const width of [1280, 390]) await checkPersonPreview(browser, width);
+      return;
+    }
     await checkGallery(browser, 1280, 1);
     await checkGallery(browser, 390, 1.5);
     await checkLibraryManagement(browser, 1280);

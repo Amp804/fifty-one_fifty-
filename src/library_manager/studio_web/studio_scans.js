@@ -48,6 +48,7 @@ const StudioScans = (() => {
   function populateRoots(roots = caps?.roots || []) {
     const root = $('#scan-root'), value = root.value;
     const applied = state.view === 'photos' && state.filters.root ? state.filters : {};
+    StudioPersonPreview.populate(roots, applied);
     const context = JSON.stringify([applied.root,applied.folder]);
     root.replaceChildren(element('option','Choose a configured root'));
     root.firstElementChild.value = '';
@@ -339,6 +340,7 @@ const StudioScans = (() => {
     }
   }
   function init() {
+    StudioPersonPreview.init();
     $('#library-management-toggle').onclick = () => dismiss() || open();
     $('#close-library-management').onclick = () => dismiss(true);
     $('#scan-full').onclick = () => start({root_id:null,folder:'',recursive:true});

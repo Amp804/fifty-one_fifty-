@@ -102,6 +102,26 @@ comparison identity are conflicts, including when a discovered peer has a
 recognized extension mismatch. Unsafe Windows names, traversal, namespace
 aliases and reparses remain blocked.
 
+## Source history during guarded registration
+
+Studio preview stays read-only. Only the separate controlled writer saves history. Registration never creates or migrates source tables. Catalogs without the three source tables retain their existing behavior. Requesting a specific source job on such a catalog blocks registration. Partial or altered schemas and unexpected triggers also block the operation. The installer is currently limited to disposable fixtures.
+
+For catalogs with the history schema, enable `compute_hashes` for preview and apply. Limit the inventory to 1,000 entries. The existing confirmation, provenance, workflow, root, digest, recovery, time and workload checks still apply.
+
+| Situation | What to review |
+| --- | --- |
+| Files already in place | Capturing the complete scoped inventory is automatic when new files will be registered. The job ID is `registration:<operation_id>`. Use a distinct operation ID for each new batch. Existing registered companions keep their IDs. Deferred items retain their source positions without a new file record. |
+| Files moved after an earlier capture | Set `source_history_job_id` in the writer API or `--source-history-job-id` in the CLI on both calls. Use the original inventory job ID. A pending destination blocks in-place capture. Each proposed insert must match an unlinked item in the selected job by database root, literal destination path, byte count and SHA-256. |
+
+A deferred or excluded observation in a new `inventory.v2` capture has no reservation. If the file later qualifies, a fresh registration records current bytes and links the new identity in a new inventory. Original observations and links remain intact. Explicit destinations stay reserved until guarded reconciliation.
+
+The inventory format uses the existing SQLite tables and manifest serialization. It requires no migration or backfill. Older `inventory.v1` records and prepared move seals remain readable. A legacy in-place registration can release a same-path hold when its original manifest proves that it recorded observations. Same-path legacy evidence that cannot establish intent keeps the destination blocked. Use the updated software for reconciliation or recovery of `inventory.v2` captures.
+| No new files | A fresh preview followed by an approved no-op creates no inventory or links. |
+
+Review `source_history.mode`, `job_id` and `planned_links` in the response. Counts refer to new registrations. The preview digest binds the inventory and the full set of proposed links, including rows beyond the report sample. Changing the source job requires a new review.
+
+After allocation the writer revalidates the source plan under the same SQLite writer lock. It links the assigned file ID and UUID to the exact source item and rechecks newly captured companions. Source records, file rows, UUIDs and location generation commit together. A failed link rolls back the entire batch. An earlier pre-move capture remains available for retry. Check `source_history.committed_links` on success. If rollback is unproven, follow the existing recovery procedure before retrying.
+
 ## Data Contract
 
 The service only inserts rows that are classified as `new` by the preflight layer. A complete apply batch is rejected if any retained row remains `path_conflict`, `unreadable`, `requires_hash_for_classification`, `changed_at_existing_path`, or `possible_replacement`. Resolved unchanged, exact-duplicate, unsupported, and missing-row observations remain non-mutating. It preserves canonical logical-root naming, the validated filesystem spelling in root-relative paths, and full private filesystem evidence already available from the inspected scope. It does not invent identity, NSFW, race/ethnicity, age, or watermark metadata.

@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>fifty_one_fifty · Library</title><link rel="stylesheet" href="/studio/assets/studio.css"><script src="/studio/assets/studio_drafts.js" defer></script><script src="/studio/assets/countries.js" defer></script><script src="/studio/assets/studio_search.js" defer></script><script src="/studio/assets/studio_scans.js" defer></script><script src="/studio/assets/studio_moves.js" defer></script><script src="/studio/assets/studio_people_attributes.js" defer></script><script src="/studio/assets/studio_people_editor.js" defer></script><script src="/studio/assets/studio_people_assign.js" defer></script><script src="/studio/assets/studio_attribute_filters.js" defer></script><script src="/studio/assets/studio_saved_searches.js" defer></script><script src="/studio/assets/studio_backup.js" defer></script><script src="/studio/assets/studio_attribute_manager.js" defer></script><script src="/studio/assets/studio.js" defer></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>fifty_one_fifty · Library</title><link rel="stylesheet" href="/studio/assets/studio.css"><script src="/studio/assets/studio_drafts.js" defer></script><script src="/studio/assets/countries.js" defer></script><script src="/studio/assets/studio_search.js" defer></script><script src="/studio/assets/studio_person_preview.js" defer></script><script src="/studio/assets/studio_scans.js" defer></script><script src="/studio/assets/studio_moves.js" defer></script><script src="/studio/assets/studio_people_attributes.js" defer></script><script src="/studio/assets/studio_people_editor.js" defer></script><script src="/studio/assets/studio_people_assign.js" defer></script><script src="/studio/assets/studio_attribute_filters.js" defer></script><script src="/studio/assets/studio_saved_searches.js" defer></script><script src="/studio/assets/studio_backup.js" defer></script><script src="/studio/assets/studio_attribute_manager.js" defer></script><script src="/studio/assets/studio.js" defer></script></head>
 <body>
 <section id="studio-start" aria-labelledby="start-title" style="max-width:34rem;margin:12vh auto;padding:2rem;background:#202628;color:#e8edeb;border-radius:12px;font:16px/1.55 'Segoe UI',sans-serif;color-scheme:dark">
   <h1 id="start-title">Open your local Studio</h1>
@@ -151,6 +151,42 @@
     <h2 id="library-management-heading">Library Management</h2>
     <button type="button" id="close-library-management" aria-label="Close Library Management">✕</button>
   </div>
+  <details id="person-preview">
+    <summary>Process Person <span>Read-only preview</span></summary>
+    <p>Check one person’s folders without moving, registering or analyzing files. A name does not confirm identity.</p>
+    <form id="pp-form">
+      <fieldset id="pp-fields">
+        <label>Person label<input id="pp-name" required maxlength="150" placeholder="Name or working label"></label>
+        <label>Location<select id="pp-mode">
+          <option value="here">Already in place</option>
+          <option value="move">Preview consolidation</option>
+        </select></label>
+        <div id="pp-sources"></div>
+        <button type="button" id="pp-add" hidden>+ Add source folder</button>
+        <div id="pp-target" hidden></div>
+        <label class="inline-check"><input type="checkbox" id="pp-recursive" checked>Include subfolders</label>
+        <small>Enter folders relative to the selected root. Limit 1,000 files and 2 GiB.</small>
+        <button class="primary" id="pp-start" type="submit">Preview files</button>
+      </fieldset>
+    </form>
+    <button id="pp-cancel" type="button" hidden>Cancel preview</button>
+    <p id="pp-status" role="status" aria-live="polite"></p>
+    <section id="pp-review" hidden aria-label="Preview results">
+      <div class="pp-heading">
+        <h3 id="pp-title" tabindex="-1"></h3>
+        <button id="pp-edit" type="button">Edit folders</button>
+      </div>
+      <div id="pp-counts" aria-label="Filter preview"></div>
+      <div id="pp-notes"></div>
+      <div id="pp-prepare"></div>
+      <div id="pp-pager">
+        <button id="pp-prev" type="button">Previous</button>
+        <small id="pp-range" aria-live="polite"></small>
+        <button id="pp-next" type="button">Next</button>
+      </div>
+      <div id="pp-items"></div>
+    </section>
+  </details>
   <section id="managed-files" hidden aria-labelledby="managed-heading">
     <h3 id="managed-heading">Managed file operations</h3>
     <p>Operations are enabled for this synthetic fixture.</p>

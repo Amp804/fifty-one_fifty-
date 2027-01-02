@@ -47,6 +47,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional source metadata for the proposed registration batch.",
     )
     parser.add_argument("--source-reference", help="Optional source reference metadata only.")
+    parser.add_argument("--source-history-job-id", help="Reconcile against this pre-move source inventory. Requires exact hashes.")
     parser.add_argument("--compute-hashes", action="store_true", help="Compute exact hashes only after candidate/byte limits pass; required for every apply targeting the canonically configured production database.")
     parser.add_argument("--max-files", type=int, default=DEFAULT_MAX_FILES, help="Hard cap on discovered filesystem entries.")
     parser.add_argument(
@@ -118,6 +119,7 @@ def main(argv: list[str] | None = None) -> int:
         recursive=args.recursive,
         source_type=args.source_type,
         source_reference=args.source_reference,
+        source_history_job_id=args.source_history_job_id,
         compute_hashes=args.compute_hashes,
         max_files=args.max_files,
         large_scan_threshold=args.large_scan_threshold,
@@ -208,6 +210,7 @@ def _summary(result: dict) -> dict:
         "reason": result.get("reason"),
         "source_type": result.get("source_type"),
         "source_reference": result.get("source_reference"),
+        "source_history": result.get("source_history"),
         "schema_compatible": result.get("schema_compatible"),
         "missing_required_columns": result.get("missing_required_columns", []),
         "incompatible_columns": result.get("incompatible_columns", []),

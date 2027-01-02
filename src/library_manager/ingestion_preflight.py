@@ -108,6 +108,7 @@ class IngestionPreflightService:
         self.config = config or load_config()
         self.root_resolver = LibraryRootResolver(db, self.config)
         self._clock = clock
+        self.entry_guard: Callable[[Path, os.stat_result | None], None] | None = None
 
     def preflight(
         self,
@@ -774,6 +775,8 @@ class IngestionPreflightService:
                             deadline,
                             "directory_enumeration",
                         )
+                        if self.entry_guard:
+                            self.entry_guard(Path(entry.path), None)
                         entries.append(entry)
                 entries.sort(key=lambda item: (item.name.casefold(), item.name))
                 self._assert_deadline(deadline, "directory_discovery")
@@ -796,6 +799,8 @@ class IngestionPreflightService:
                             )
                             continue
                         details = os.lstat(entry_path)
+                        if self.entry_guard:
+                            self.entry_guard(entry_path, details)
                         if _is_reparse_stat(details):
                             yield self._filesystem_issue_row(
                                 entry_path,

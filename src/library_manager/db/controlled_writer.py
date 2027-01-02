@@ -21,6 +21,7 @@ from library_manager.asset_identity import (
     require_asset_identity_write_ready,
 )
 from library_manager.image_io.formats import is_image_extension
+from library_manager.source_registration import SourceRegistration, SourceHistoryConflict, apply_registration
 from library_manager.file_location import (
     CurrentFileLocationError,
     VerifiedCurrentFileRead,
@@ -536,6 +537,8 @@ class ControlledSQLiteWriter:
         root_path: str | Path | None = None,
         expected_database_identity: dict[str, Any] | None = None,
         deadline: float | None = None,
+        source_plan: SourceRegistration | None = None,
+        writer_precondition: Callable[[], None] | None = None,
     ) -> ControlledWriteResult:
         if not rows:
             return ControlledWriteResult([], [], 0, 0, [], 0, [], 0, 0, 0.0, [], [])
@@ -580,6 +583,8 @@ class ControlledSQLiteWriter:
                 conn.execute("BEGIN IMMEDIATE")
                 self._assert_apply_deadline(deadline, "after_begin_immediate")
                 sqlite_stage = "after_begin_immediate"
+                if writer_precondition is not None:
+                    writer_precondition()
                 if expected_database_identity is not None:
                     self._assert_database_identity(
                         expected_database_identity,
@@ -729,6 +734,20 @@ class ControlledSQLiteWriter:
                     inserted_row["file_id"] = file_id
                     inserted_row["asset_id"] = asset_id
                     inserted_rows.append(inserted_row)
+
+                if source_plan is not None:
+                    sqlite_stage = "source_history"
+                    self._assert_apply_deadline(deadline, sqlite_stage)
+                    if root_path is None or expected_database_identity is None:
+                        raise SourceHistoryConflict("Source history requires guarded registration.")
+                    insert_queries += apply_registration(
+                        conn, source_plan, root_name, planned_inserts, identity_rows,
+                        check_deadline=lambda: self._assert_apply_deadline(deadline, "source_history"),
+                    )
+                    if source_plan.companion_checks and self._registration_filesystem_conflicts(
+                        source_plan.companion_checks, root_path=Path(root_path), deadline=deadline
+                    ):
+                        raise SourceHistoryConflict("A reviewed source companion changed before commit.")
 
                 if expected_database_identity is not None:
                     sqlite_stage = "before_commit_database_identity"
