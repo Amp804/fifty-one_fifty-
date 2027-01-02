@@ -25,6 +25,69 @@ for the repository, implementation, tests, or focused design documents.
 - Treat merged code, uncommitted work, historical evidence, disabled behavior, and
   proposed architecture as different states.
 
+## December development handoff
+
+The following milestones have implementation and fixture evidence. Track
+merge status in the corresponding pull requests. Production operations still
+require separate authorization, verified inputs, and the applicable guardrails.
+
+| Milestone | Review boundary |
+|---|---|
+| Production checkpoint-v2 managed moves | Same-volume, no-replace mover with a verified pre-operation backup, generation-bound recovery and immutable file IDs and UUIDs. The v1 route remains available. |
+| Checkpoint-v2 model inputs and controlled registration | Verified current location, UUID and bytes in both checkpoint schemas. Registration retains literal Unicode filenames, uses canonical collision keys, and holds unsupported inputs and exact duplicates for review. |
+| Reproducible SigLIP2 processing | Image-only feature extraction, explicit raw and L2 policies, fingerprinted recipes, reusable receipts and separate trusted and historical search selectors. This depends on the v2 model-input support for v2 catalogs. |
+| Metadata discovery | Bounded read-only ExifTool and XMP-sidecar observations with unconfirmed candidates. Operator review, persistence and field-level conflict resolution remain separate work. |
+
+### Core work and acceptance criteria
+
+- **Folder intake and metadata review.** Connect inventory, keep decisions,
+  controlled registration, and proposed metadata imports. An approved
+  selection must bind literal paths, bytes, exclusions and catalog identities.
+  A changed file or conflicting claim must stop its approval. Keep every
+  retained duplicate, distinguish its individual UUID, and expose aliases,
+  timestamps and person links as reviewable observations. Fixtures must prove
+  retry, partial failure recovery, safe collision handling and preservation of
+  existing records. Image processing remains optional during registration.
+- **Automated missing-analysis processing.** Plan bounded batches from
+  verified current files with missing results for a selected recipe. Schedule
+  registration-dependent steps after identity verification. Keep queues
+  resumable, enforce device capacity and concurrency limits, and emit
+  aggregate counts and actionable failure states. A restart must skip verified
+  receipts, recheck stale bindings, retry only eligible failures, and avoid
+  unnecessary inference. Reuse deterministic exact-content results only when
+  input and recipe evidence match. Keep per-file identities, annotations and
+  associations distinct. Qualify each executor with disposable fixtures
+  before authorizing a bounded live batch.
+- **Model reproducibility.** Each runnable recipe must pin the model or
+  checkpoint revision, weight and processor digests, orientation and input
+  transforms, feature selection, precision, normalization, output shape,
+  encoding and relevant dependencies. Record the recipe fingerprint and
+  runtime evidence in receipts. Require synthetic reference inputs and
+  documented numerical and ranking tolerances, including changed-input,
+  changed-recipe and receipt corruption tests. Preserve legacy outputs and
+  missing provenance. Qualify DINOv3, InsightFace, RTMW and YOLO separately.
+- **Routine backup architecture.** Measure backup duration, retention cost
+  and restore time on a disposable representative catalog. Record recovery
+  point and recovery time objectives. Compare consistent SQLite snapshots
+  with a verified incremental or deduplicated storage design. Published
+  recovery points must be self-contained or have a validated restore chain,
+  include committed WAL state, pass integrity and read-back checks, and
+  support periodic restore drills. Throttle or schedule backup I/O outside
+  interactive use. Keep the current guarded pre-operation checks until a
+  replacement is reviewed and demonstrates equivalent recovery guarantees.
+- **Video support is deferred.** Treat video as a reported unsupported input
+  for the current image workflows. A future proposal needs distinct identity
+  and container/codec handling, timestamps and frame sampling, bounded
+  resource estimates, and fixture-based playback and recovery acceptance.
+
+The [Studio acceptance criteria](STUDIO_ACCEPTANCE_CRITERIA.md) remain the
+desktop acceptance baseline. Optional AI search assistance, generation and
+embedding-conditioned research stay opt-in. Keep the [character and 3D research
+roadmap](CHARACTER_GENERATION_ROADMAP.md) separate from core delivery, including
+fictional-character revisions, camera and pose controls, meshes, rigs and
+engine export. Each experiment needs approved reference data, a pinned recipe,
+an explicit success measure, and storage isolated from the authoritative catalog.
+
 ## Identity-semantics compatibility status
 
 PR #46 establishes the repository-wide compatibility decision that `asset_id`
